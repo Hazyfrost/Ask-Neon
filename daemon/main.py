@@ -310,6 +310,7 @@ class AdvisorDaemon:
             initial_paused=config.paused_writes,
             audit_callback=self._audit_auth,
             public_url_provider=self._public_url,
+            state_path=self.home_dir / "remote_oauth_state.json",
         )
         self.kill_switch = self.remote_auth.kill_switch
         self.tunnel_manager = tunnel_manager or TunnelManager(

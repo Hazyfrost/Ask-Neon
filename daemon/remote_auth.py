@@ -18,16 +18,21 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from daemon.auth import secure_runtime_file
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -248,7 +253,7 @@ class OAuthClient:
     client_name: str
     redirect_uris: list[str]
     token_endpoint_auth_method: str
-    client_secret: str | None
+    client_secret_sha256: str | None
     created_at: int
 
 
@@ -307,11 +312,19 @@ def _append_query_params(uri: str, extra: Mapping[str, str]) -> str:
 
 
 class RemoteAuthManager:
-    """In-memory OAuth 2.1/PIN state machine and route handlers.
+    """OAuth 2.1/PIN state machine and route handlers.
 
-    Tokens intentionally live only in daemon memory: restarting the daemon
-    revokes all remote sessions and requires re-approval with a fresh PIN.
+    When ``state_path`` is provided, registered clients and active token
+    records (stored as SHA-256 hashes only) are persisted atomically so a
+    daemon restart does not force Gemini to re-run OAuth/PIN.
+    Short-lived authorization codes and the one-time PIN stay in memory.
     """
+
+    STATE_FILE_VERSION = 1
+
+    @staticmethod
+    def _sha256_text(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     def __init__(
         self,
@@ -323,6 +336,7 @@ class RemoteAuthManager:
         code_ttl: int = 120,
         audit_callback: Callable[[str, dict[str, Any]], None] | None = None,
         public_url_provider: Callable[[], str | None] | None = None,
+        state_path: str | os.PathLike[str] | None = None,
     ) -> None:
         if access_token_ttl <= 0 or refresh_token_ttl <= 0 or code_ttl <= 0:
             raise ValueError("token/code TTLs must be positive")
@@ -332,6 +346,7 @@ class RemoteAuthManager:
         self.code_ttl = int(code_ttl)
         self._audit_callback = audit_callback
         self._public_url_provider = public_url_provider
+        self.state_path = Path(state_path).expanduser() if state_path is not None else None
         self._lock = threading.RLock()
         self.kill_switch = KillSwitch(initial_paused)
 
@@ -340,6 +355,195 @@ class RemoteAuthManager:
         self._codes: dict[str, AuthCodeRecord] = {}
         self._access_tokens: dict[str, AccessTokenRecord] = {}
         self._refresh_tokens: dict[str, RefreshTokenRecord] = {}
+        self._load_state_locked()
+
+    # ------------------------------------------------------------------
+    # Persistent state (hashed tokens only, atomic write, 0600/icacls)
+    # ------------------------------------------------------------------
+    def _load_state_locked(self) -> None:
+        path = self.state_path
+        if path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            _LOGGER.warning("ignoring unreadable OAuth state file: %s", type(exc).__name__)
+            self._audit("state_load_failed", {"reason": type(exc).__name__})
+            return
+        if not isinstance(raw, dict) or raw.get("version") != self.STATE_FILE_VERSION:
+            return
+        now = self._clock()
+        clients_loaded = 0
+        raw_clients = raw.get("clients")
+        if isinstance(raw_clients, dict):
+            for cid, item in raw_clients.items():
+                if not isinstance(cid, str) or not isinstance(item, dict):
+                    continue
+                redirect_uris = item.get("redirect_uris")
+                if not isinstance(redirect_uris, list) or not all(isinstance(u, str) for u in redirect_uris):
+                    continue
+                auth_method = item.get("token_endpoint_auth_method")
+                if auth_method not in ("none", "client_secret_post"):
+                    continue
+                secret_hash = item.get("client_secret_sha256")
+                if secret_hash is not None and not isinstance(secret_hash, str):
+                    continue
+                try:
+                    created_at = int(item.get("created_at", 0))
+                except (TypeError, ValueError):
+                    created_at = 0
+                client_name = item.get("client_name")
+                if not isinstance(client_name, str) or not client_name:
+                    client_name = "Gemini Custom App"
+                self._clients[cid] = OAuthClient(
+                    client_id=cid,
+                    client_name=client_name,
+                    redirect_uris=list(redirect_uris),
+                    token_endpoint_auth_method=auth_method,
+                    client_secret_sha256=secret_hash,
+                    created_at=created_at,
+                )
+                clients_loaded += 1
+
+        access_loaded = 0
+        raw_access = raw.get("access_tokens")
+        if isinstance(raw_access, dict):
+            for key, item in raw_access.items():
+                if not isinstance(key, str) or not isinstance(item, dict):
+                    continue
+                client_id = item.get("client_id")
+                scope = item.get("scope")
+                if not isinstance(client_id, str) or client_id not in self._clients:
+                    continue
+                if not isinstance(scope, str) or not scope:
+                    continue
+                try:
+                    issued_at = float(item.get("issued_at", 0))
+                    expires_at = float(item.get("expires_at", 0))
+                except (TypeError, ValueError):
+                    continue
+                if now >= expires_at:
+                    continue
+                self._access_tokens[key] = AccessTokenRecord(
+                    token=key,
+                    client_id=client_id,
+                    scope=scope,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                )
+                access_loaded += 1
+
+        refresh_loaded = 0
+        raw_refresh = raw.get("refresh_tokens")
+        if isinstance(raw_refresh, dict):
+            for key, item in raw_refresh.items():
+                if not isinstance(key, str) or not isinstance(item, dict):
+                    continue
+                client_id = item.get("client_id")
+                scope = item.get("scope")
+                if not isinstance(client_id, str) or client_id not in self._clients:
+                    continue
+                if not isinstance(scope, str) or not scope:
+                    continue
+                try:
+                    issued_at = float(item.get("issued_at", 0))
+                    expires_at = float(item.get("expires_at", 0))
+                except (TypeError, ValueError):
+                    continue
+                if now >= expires_at:
+                    continue
+                self._refresh_tokens[key] = RefreshTokenRecord(
+                    token=key,
+                    client_id=client_id,
+                    scope=scope,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                )
+                refresh_loaded += 1
+
+        if clients_loaded or access_loaded or refresh_loaded:
+            self._audit(
+                "state_restored",
+                {
+                    "clients": clients_loaded,
+                    "access_tokens": access_loaded,
+                    "refresh_tokens": refresh_loaded,
+                },
+            )
+
+    def _persist_locked(self) -> bool:
+        path = self.state_path
+        if path is None:
+            return True
+        now = self._clock()
+        state: dict[str, Any] = {
+            "version": self.STATE_FILE_VERSION,
+            "clients": {
+                cid: {
+                    "client_name": client.client_name,
+                    "redirect_uris": list(client.redirect_uris),
+                    "token_endpoint_auth_method": client.token_endpoint_auth_method,
+                    "client_secret_sha256": client.client_secret_sha256,
+                    "created_at": client.created_at,
+                }
+                for cid, client in self._clients.items()
+            },
+            "access_tokens": {
+                key: {
+                    "client_id": rec.client_id,
+                    "scope": rec.scope,
+                    "issued_at": rec.issued_at,
+                    "expires_at": rec.expires_at,
+                }
+                for key, rec in self._access_tokens.items()
+                if now < rec.expires_at
+            },
+            "refresh_tokens": {
+                key: {
+                    "client_id": rec.client_id,
+                    "scope": rec.scope,
+                    "issued_at": rec.issued_at,
+                    "expires_at": rec.expires_at,
+                }
+                for key, rec in self._refresh_tokens.items()
+                if now < rec.expires_at
+            },
+        }
+        encoded = json.dumps(state, ensure_ascii=False, indent=2)
+        tmp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".oauth-state-",
+                suffix=".tmp",
+                dir=str(path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.write(fd, encoded.encode("utf-8"))
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            secure_runtime_file(tmp_path)
+            os.replace(tmp_path, path)
+            tmp_path = None
+            return True
+        except Exception as exc:
+            _LOGGER.warning("failed to persist OAuth state: %s", type(exc).__name__)
+            self._audit(
+                "state_persist_failed",
+                {"reason": f"{type(exc).__name__}: {exc}"[:200]},
+            )
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Audit helper
@@ -382,6 +586,7 @@ class RemoteAuthManager:
                 revoked_refresh = len(self._refresh_tokens)
                 self._access_tokens.clear()
                 self._refresh_tokens.clear()
+                self._persist_locked()
             result = {
                 "pin": self._pin,
                 "rotated": self._pin != old_pin,
@@ -413,6 +618,7 @@ class RemoteAuthManager:
             self._access_tokens.clear()
             self._refresh_tokens.clear()
             self._codes.clear()
+            self._persist_locked()
             if rotate_pin:
                 self._pin = self._new_pin_code()
             result = {
@@ -477,17 +683,19 @@ class RemoteAuthManager:
         client_secret = (
             secrets.token_urlsafe(32) if auth_method == "client_secret_post" else None
         )
+        client_secret_hash = self._sha256_text(client_secret) if client_secret else None
         now = self._clock()
         client = OAuthClient(
             client_id=client_id,
             client_name=client_name,
             redirect_uris=redirect_uris,
             token_endpoint_auth_method=auth_method,
-            client_secret=client_secret,
+            client_secret_sha256=client_secret_hash,
             created_at=int(now),
         )
         with self._lock:
             self._clients[client_id] = client
+            self._persist_locked()
         self._audit(
             "client_registered",
             {"client_id": client_id, "auth_method": auth_method, "redirect_uris_count": len(redirect_uris)},
@@ -633,25 +841,30 @@ class RemoteAuthManager:
     def _issue_tokens_locked(self, client_id: str, scope: str) -> dict[str, Any]:
         now = self._clock()
         access_token = secrets.token_urlsafe(32)
-        while access_token in self._access_tokens:
+        access_key = self._sha256_text(access_token)
+        while access_key in self._access_tokens:
             access_token = secrets.token_urlsafe(32)
+            access_key = self._sha256_text(access_token)
         refresh_token = secrets.token_urlsafe(32)
-        while refresh_token in self._refresh_tokens:
+        refresh_key = self._sha256_text(refresh_token)
+        while refresh_key in self._refresh_tokens:
             refresh_token = secrets.token_urlsafe(32)
-        self._access_tokens[access_token] = AccessTokenRecord(
-            token=access_token,
+            refresh_key = self._sha256_text(refresh_token)
+        self._access_tokens[access_key] = AccessTokenRecord(
+            token=access_key,
             client_id=client_id,
             scope=scope,
             issued_at=now,
             expires_at=now + self.access_token_ttl,
         )
-        self._refresh_tokens[refresh_token] = RefreshTokenRecord(
-            token=refresh_token,
+        self._refresh_tokens[refresh_key] = RefreshTokenRecord(
+            token=refresh_key,
             client_id=client_id,
             scope=scope,
             issued_at=now,
             expires_at=now + self.refresh_token_ttl,
         )
+        self._persist_locked()
         return {
             "access_token": access_token,
             "token_type": "Bearer",
@@ -670,7 +883,14 @@ class RemoteAuthManager:
             raise OAuthError("invalid_client", "unknown client_id")
         if client.token_endpoint_auth_method == "client_secret_post":
             secret = self._single_value(data, "client_secret")
-            if not secret or not client.client_secret or not hmac.compare_digest(secret, client.client_secret):
+            candidate_hash = (
+                self._sha256_text(secret) if isinstance(secret, str) and secret else None
+            )
+            if (
+                not candidate_hash
+                or not client.client_secret_sha256
+                or not hmac.compare_digest(candidate_hash, client.client_secret_sha256)
+            ):
                 raise OAuthError("invalid_client", "client authentication failed")
         return client
 
@@ -711,14 +931,18 @@ class RemoteAuthManager:
             if not refresh_value:
                 raise OAuthError("invalid_request", "missing refresh_token")
             now = self._clock()
+            refresh_key = self._sha256_text(refresh_value)
             with self._lock:
-                record = self._refresh_tokens.pop(refresh_value, None)
+                record = self._refresh_tokens.get(refresh_key)
                 if record is None:
                     raise OAuthError("invalid_grant", "refresh token is invalid or already rotated")
                 if now >= record.expires_at:
+                    self._refresh_tokens.pop(refresh_key, None)
+                    self._persist_locked()
                     raise OAuthError("invalid_grant", "refresh token has expired")
                 if record.client_id != client.client_id:
                     raise OAuthError("invalid_grant", "refresh token was issued to another client")
+                self._refresh_tokens.pop(refresh_key, None)
                 tokens = self._issue_tokens_locked(client.client_id, record.scope)
             self._audit(
                 "token_issued",
@@ -731,9 +955,12 @@ class RemoteAuthManager:
     def revoke_token(self, token: Any) -> bool:
         if not isinstance(token, str) or not token:
             return False
+        token_key = self._sha256_text(token)
         with self._lock:
-            removed_access = self._access_tokens.pop(token, None) is not None
-            removed_refresh = self._refresh_tokens.pop(token, None) is not None
+            removed_access = self._access_tokens.pop(token_key, None) is not None
+            removed_refresh = self._refresh_tokens.pop(token_key, None) is not None
+            if removed_access or removed_refresh:
+                self._persist_locked()
         if removed_access or removed_refresh:
             self._audit(
                 "token_revoked",
@@ -745,12 +972,14 @@ class RemoteAuthManager:
         if not isinstance(token, str) or not token:
             return None
         now = self._clock()
+        token_key = self._sha256_text(token)
         with self._lock:
-            record = self._access_tokens.get(token)
+            record = self._access_tokens.get(token_key)
             if record is None:
                 return None
             if now >= record.expires_at:
-                self._access_tokens.pop(token, None)
+                self._access_tokens.pop(token_key, None)
+                self._persist_locked()
                 return None
             return {
                 "client_id": record.client_id,
@@ -765,6 +994,8 @@ class RemoteAuthManager:
             expired = [tok for tok, rec in self._access_tokens.items() if now >= rec.expires_at]
             for tok in expired:
                 self._access_tokens.pop(tok, None)
+            if expired:
+                self._persist_locked()
             return len(self._access_tokens)
 
     def registered_client_count(self) -> int:

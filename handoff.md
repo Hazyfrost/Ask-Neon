@@ -23,7 +23,10 @@
   - `/oauth/token` 兼容 `client_secret_post` + PKCE，并写入 `auth: token_issued` / `auth: token_failed` 审计日志。
   - `/.well-known/oauth-authorization-server` 优先返回公网 HTTPS 隧道地址。
   - 已通过 Gemini Developer Mode 验证 Connected / Account linked 与 6 个远程工具挂载。
-- 测试结果（最近一次全量）：`pytest -v` → **82 passed**（退出码 0）。
+- OAuth 状态持久化免重复配置已完成：
+  - 动态注册客户端与 access/refresh token 以 SHA-256 哈希形式原子落盘到 `~/.ag-advisor/remote_oauth_state.json`（仅当前用户可读写；不保存明文 secret、token 或 PIN）。
+  - Daemon 重启自动恢复客户端与有效令牌，刷新轮换后继续持久化；单令牌撤销 / 全部吊销 / 带吊销的 PIN 重置仍会同步落盘。
+- 测试结果（最近一次全量）：`pytest -v` → **85 passed**（退出码 0）。
 - 已初始化 Git 仓库并提交当前稳定基线（见 `git log`）；运行时缓存与 `ag_env_report.json` 已在 `.gitignore` 中忽略。
 
 ## 2. 已完成的安装与本机配置
@@ -57,11 +60,11 @@ pytest -v                                                     # 全量测试
 - `ui/app.py`、`ui/orb_widget.py`、`ui/state_store.py`
 - `scripts/start_advisor.py`
 - `docs/AGENTS_TEMPLATE.md`、`docs/GEMINI_GEM_PROMPT.md`
-- `tests/test_l2_isolation.py`、`tests/test_oauth_redirect.py`
+- `tests/test_l2_isolation.py`、`tests/test_oauth_redirect.py`、`tests/test_oauth_persistence.py`
 
 ## 5. 运维提醒与待办
 
-1. **OAuth 凭据在 Daemon 内存中**：重启 Daemon 会使当前 Gemini Connected 授权失效，需要在 Gemini 开发者模式重新走一次 OAuth（PIN）授权；仅重启悬浮球 UI 不影响授权。
+1. **OAuth 凭据持久化**：Daemon 重启会自动从 `~/.ag-advisor/remote_oauth_state.json` 恢复已注册客户端与有效 access/refresh token（refresh token 有效期 30 天，轮换后自动更新落盘）；仅当令牌过期/被吊销、或在管理台重置 PIN 并吊销令牌时才需重新在 Gemini 开发者模式走一次 OAuth（PIN）授权。仅重启悬浮球 UI 不影响授权。
 2. **隧道闲置自动断开**：默认 30 分钟无合法远程 MCP 请求自动关闭；重新开启只需调用本机管理台/悬浮球“开启隧道”（或 `POST /api/tunnel/start`），固定域名不变，无需重新绑定 Gem MCP。
 3. **双端闭环验收**：在 Antigravity 调用 `advisor_push` 后，在全新 Gemini 对话发送 `/ag-advisor @antigravity-gemini-advisor-remote 审改动`（或 `查收件箱`），核对悬浮球 `GEMINI_READING`、管理台审计日志读取耗时，完成 `submit_verdict` 后由 Antigravity `advisor_pull` 拉取结构化裁决。
 4. **里程碑封存**：Gemini 侧执行封存（`session_fork_snapshot(action="save", ...)`）后，在本机悬浮球/管理台点击封存重置调用 `seal_cloud_chat`，返回 `safe_to_delete_cloud_chat=true` 后再删除旧云端对话。
