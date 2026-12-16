@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Antigravity × Gemini 顾问 · 本机管理台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel2: #172033;
+    --border: #283449;
+    --text: #e5edf8;
+    --muted: #93a4bd;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --blue: #818cf8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: linear-gradient(180deg, #0b1120 0%, #0f172a 100%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    min-height: 100vh;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: rgba(11, 17, 32, .94);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  header h1 { margin: 0; font-size: 17px; letter-spacing: .2px; }
+  header h1 span { color: var(--accent); }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 10px; font-size: 12px; color: var(--muted);
+    background: var(--panel);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(52, 211, 153, .7); }
+  .dot.warn { background: var(--amber); }
+  .dot.off { background: var(--muted); }
+  .dot.err { background: var(--red); }
+  main {
+    max-width: 1280px; margin: 0 auto; padding: 18px 22px 48px;
+    display: grid; gap: 16px;
+  }
+  section.card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px 18px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.18);
+  }
+  section.card h2 {
+    margin: 0 0 12px; font-size: 15px; display: flex; align-items: center;
+    justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .status-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .stat {
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .stat .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .stat .value { font-size: 15px; font-weight: 650; word-break: break-all; }
+  .stat .sub { color: var(--muted); font-size: 12px; margin-top: 5px; word-break: break-all; }
+  .pin-value { font-size: 26px; letter-spacing: .28em; color: var(--accent); font-family: ui-monospace, Consolas, monospace; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button, .btn-like {
+    border: 1px solid #36506f; background: #16263c; color: #dbeafe;
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+    font-family: inherit;
+  }
+  button:hover { border-color: var(--accent); background: #1a314d; }
+  button.primary { background: #0369a1; border-color: #0ea5e9; color: #f0f9ff; }
+  button.danger { background: #4c1d24; border-color: #b91c1c; color: #fecaca; }
+  button.warn { background: #422f08; border-color: #b45309; color: #fde68a; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=text] {
+    background: #0b1424; border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; min-width: 220px;
+    font-family: inherit;
+  }
+  input[type=text]:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+  form.inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
+  .list { display: grid; gap: 8px; }
+  .item {
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px;
+  }
+  .item-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .badge {
+    display: inline-block; border-radius: 999px; padding: 2px 8px; font-size: 11px;
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.green { color: #a7f3d0; border-color: #047857; background: #052e2b; }
+  .badge.amber { color: #fde68a; border-color: #b45309; background: #3b2a08; }
+  .badge.red { color: #fecaca; border-color: #b91c1c; background: #3b0d13; }
+  .badge.blue { color: #bfdbfe; border-color: #1d4ed8; background: #10254f; }
+  .badge.gray { color: #cbd5e1; border-color: #475569; background: #1e293b; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; position: sticky; top: 0; background: var(--panel); }
+  .table-wrap { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; color: var(--accent); font-size: 12.5px; }
+  .kv { display: grid; grid-template-columns: 190px 1fr; gap: 6px 10px; margin-top: 8px; font-size: 12.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; white-space: pre-wrap; word-break: break-word; }
+  #toast {
+    position: fixed; right: 18px; bottom: 18px; max-width: 420px; z-index: 50;
+    padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: #172033; color: var(--text); display: none; box-shadow: 0 10px 30px rgba(0,0,0,.4);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #toast.error { border-color: #b91c1c; background: #3b0d13; color: #fecaca; }
+  #toast.ok { border-color: #047857; background: #052e2b; color: #a7f3d0; }
+  #boot-error { display: none; margin: 40px auto; max-width: 560px; padding: 22px; }
+  a { color: var(--accent); }
+  code { background: #0b1424; padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Antigravity × Gemini <span>顾问本机管理台</span></h1>
+  <div class="header-right">
+    <span class="pill"><span id="daemon-dot" class="dot"></span><span id="daemon-label">Daemon: --</span></span>
+    <span class="pill"><span id="tunnel-dot" class="dot"></span><span id="tunnel-label">隧道: --</span></span>
+    <span class="pill"><span id="pause-dot" class="dot"></span><span id="pause-label">写入: --</span></span>
+  </div>
+</header>
+
+<div id="boot-error" class="card">
+  <h2>无法初始化管理台</h2>
+  <p>请通过 <code>http://127.0.0.1:28799/console</code> 打开本页面；本机令牌由守护进程动态注入，直接打开静态文件无法使用。</p>
+</div>
+
+<main id="app" style="display:none">
+  <section class="card">
+    <h2>顶部状态栏 <span class="muted small" id="last-refresh">尚未刷新</span></h2>
+    <div class="status-grid">
+      <div class="stat">
+        <div class="label">守护进程</div>
+        <div class="value" id="stat-daemon">--</div>
+        <div class="sub" id="stat-ports">--</div>
+      </div>
+      <div class="stat">
+        <div class="label">公网隧道（仅暴露远程 /mcp 端口）</div>
+        <div class="value" id="stat-tunnel">--</div>
+        <div class="sub mono" id="stat-remote-url">--</div>
+      </div>
+      <div class="stat">
+        <div class="label">当前一次性授权 PIN（6 位）</div>
+        <div class="value pin-value" id="stat-pin">------</div>
+        <div class="sub" id="stat-auth-meta">--</div>
+      </div>
+      <div class="stat">
+        <div class="label">待审 / 会话</div>
+        <div class="value" id="stat-pending">--</div>
+        <div class="sub" id="stat-sessions">--</div>
+      </div>
+      <div class="stat">
+        <div class="label">固定专属 Gem（default_gem_url）</div>
+        <div class="value mono" id="stat-default-gem" style="font-size:13px;word-break:break-all">--</div>
+        <div class="sub" id="stat-ephemeral-mode">--</div>
+      </div>
+      <div class="stat">
+        <div class="label">隧道闲置自动关闭倒计时</div>
+        <div class="value" id="stat-tunnel-idle">--</div>
+        <div class="sub" id="stat-tunnel-idle-meta">--</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-tunnel-toggle" class="primary">开启隧道</button>
+      <button id="btn-copy-mcp">复制远程 MCP 地址</button>
+      <button id="btn-pause-toggle" class="warn">暂停全部远程写入</button>
+      <button id="btn-pin-reset">重置 PIN</button>
+      <button id="btn-revoke" class="danger">吊销所有远程令牌</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>工作区白名单</h2>
+    <form id="ws-form" class="inline">
+      <input type="text" id="ws-input" placeholder="输入允许访问的绝对目录路径，例如 C:\Projects\MyRepo" autocomplete="off">
+      <button type="submit" class="primary">添加工作区</button>
+    </form>
+    <div id="ws-list" class="list" style="margin-top:12px"></div>
+  </section>
+
+  <section class="card">
+    <h2>待审收件箱 <span class="muted small" id="inbox-count"></span></h2>
+    <div id="inbox-list" class="list"></div>
+  </section>
+
+  <section class="card">
+    <h2>会话映射与 Fork 快照 <span class="muted small" id="sessions-count"></span></h2>
+    <div id="sessions-list" class="list"></div>
+  </section>
+
+  <section class="card">
+    <h2>工具审计与性能日志
+      <span class="actions" style="margin-top:0">
+        <button id="btn-logs-refresh">刷新日志</button>
+        <button id="btn-logs-cleanup" class="warn">清空过期日志</button>
+      </span>
+    </h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:180px">时间 (UTC)</th>
+            <th style="width:100px">类型</th>
+            <th style="width:220px">事件</th>
+            <th>详情</th>
+            <th style="width:80px">耗时</th>
+          </tr>
+        </thead>
+        <tbody id="logs-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+  window.__ADVISOR_BOOTSTRAP__ = /*__ADVISOR_BOOTSTRAP__*/ null;
+</script>
+<script>
+(function () {
+  "use strict";
+  const bootstrap = window.__ADVISOR_BOOTSTRAP__;
+  const $ = (id) => document.getElementById(id);
+  const state = { status: null, workspaces: [], sessions: [], inbox: [], logs: [], busy: false, idleBaseRemaining: null, idleCapturedAt: 0 };
+
+  if (!bootstrap || !bootstrap.localToken) {
+    $("boot-error").style.display = "block";
+    return;
+  }
+  $("app").style.display = "grid";
+
+  let toastTimer = null;
+  function toast(message, kind) {
+    const el = $("toast");
+    el.textContent = String(message);
+    el.className = kind || "";
+    el.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.style.display = "none"; }, 5000);
+  }
+
+  async function api(path, options) {
+    const opts = Object.assign({ method: "GET" }, options || {});
+    const headers = Object.assign(
+      { "Authorization": "Bearer " + bootstrap.localToken },
+      opts.headers || {}
+    );
+    if (opts.body !== undefined && typeof opts.body !== "string") {
+      opts.body = JSON.stringify(opts.body);
+      headers["Content-Type"] = "application/json";
+    }
+    opts.headers = headers;
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (err) {
+      throw new Error("请求失败: " + err.message);
+    }
+    let data = null;
+    try { data = await res.json(); } catch (err) { data = null; }
+    if (!res.ok || (data && data.ok === false)) {
+      const msg = (data && (data.message || data.error)) || ("HTTP " + res.status);
+      throw new Error(msg);
+    }
+    return data || {};
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function humanTime(iso) {
+    if (!iso) return "--";
+    return String(iso).replace("T", " ").replace("+00:00", "Z");
+  }
+
+  function badge(text, cls) {
+    return el("span", "badge " + (cls || "gray"), text);
+  }
+
+  function copyText(text) {
+    if (!text) { toast("当前没有可复制的远程 MCP 地址（请先开启隧道）", "error"); return; }
+    const fallback = () => {
+      const ta = document.createElement("textarea");
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); toast("已复制: " + text, "ok"); }
+      catch (e) { toast("复制失败，请手动复制: " + text, "error"); }
+      document.body.removeChild(ta);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => toast("已复制: " + text, "ok"))
+        .catch(fallback);
+    } else { fallback(); }
+  }
+
+  function renderStatus(st) {
+    state.status = st;
+    const d = st.daemon || {};
+    const t = st.tunnel || {};
+    $("daemon-dot").className = "dot " + (d.running ? "on" : "err");
+    $("daemon-label").textContent = d.running ? "Daemon: 运行中" : "Daemon: 未启动";
+    $("stat-daemon").textContent = d.running ? ("PID " + d.pid + " · boot " + String(d.boot_id || "").slice(0, 8)) : "未运行";
+    $("stat-ports").textContent = "本机 :" + d.local_port + " / 远程 :" + d.remote_port + " · 启动 " + humanTime(d.started_at);
+
+    $("tunnel-dot").className = "dot " + (t.running ? "on" : (t.available ? "off" : "err"));
+    $("tunnel-label").textContent = "隧道: " + (t.running ? (t.provider || "运行中") : "关闭");
+    const configuredProvider = t.configured_provider || null;
+    $("stat-tunnel").textContent = t.running
+      ? (t.provider + " · 已开启")
+      : (t.available
+        ? "已关闭（" + (configuredProvider || "隧道") + " 可按需开启）"
+        : (configuredProvider ? "未安装/不可用: " + configuredProvider : "未安装 tailscale / cloudflared"));
+    $("stat-remote-url").textContent = st.remote_mcp_url || (t.target_url ? "本地未暴露: " + t.target_url + "/mcp" : "--");
+    const tbtn = $("btn-tunnel-toggle");
+    tbtn.textContent = t.running ? "关闭隧道" : "开启隧道";
+    tbtn.disabled = !t.running && !t.available;
+    tbtn.className = t.running ? "danger" : "primary";
+    if (t.last_error) $("stat-tunnel").textContent += " · " + t.last_error;
+
+    const paused = !!st.paused_writes;
+    $("pause-dot").className = "dot " + (paused ? "warn" : "on");
+    $("pause-label").textContent = "写入: " + (paused ? "已暂停 (Kill Switch ON)" : "允许");
+    const pbtn = $("btn-pause-toggle");
+    pbtn.textContent = paused ? "恢复远程写入" : "暂停全部远程写入";
+    pbtn.className = paused ? "primary" : "warn";
+
+    $("stat-pin").textContent = st.pin || "------";
+    $("stat-auth-meta").textContent = "活跃令牌 " + (st.active_tokens ?? 0) + " · 已注册客户端 " + (st.registered_clients ?? 0);
+
+    $("stat-pending").textContent = (st.pending_trigger_count ?? 0) + " 待触发 · " + (st.gemini_reading_count ?? 0) + " 阅读中";
+    $("stat-sessions").textContent = "会话总数: " + (st.sessions_count ?? 0);
+    const gemUrl = typeof st.default_gem_url === "string" ? st.default_gem_url.trim() : "";
+    $("stat-default-gem").textContent = gemUrl || "未配置（请在 config.json 设置 default_gem_url）";
+    $("stat-default-gem").title = gemUrl || "";
+    $("stat-ephemeral-mode").textContent = "用完即删模式: " + (st.ephemeral_chat_mode ? "已启用" : "已关闭") + " · 闲置阈值: " + (st.tunnel_idle_timeout_minutes ?? 0) + " 分钟";
+    state.idleBaseRemaining = typeof t.idle_remaining_seconds === "number" ? t.idle_remaining_seconds : null;
+    state.idleCapturedAt = Date.now();
+    updateIdleCountdown();
+    $("last-refresh").textContent = "最后刷新: " + new Date().toLocaleTimeString();
+    $("btn-copy-mcp").disabled = !st.remote_mcp_url;
+  }
+
+  function updateIdleCountdown() {
+    const node = $("stat-tunnel-idle");
+    const meta = $("stat-tunnel-idle-meta");
+    if (!node || !meta) return;
+    const st = state.status || {};
+    const t = st.tunnel || {};
+    const minutes = Number(t.idle_timeout_minutes ?? st.tunnel_idle_timeout_minutes ?? 0);
+    if (!t.running) {
+      node.textContent = "未运行（开启隧道后开始计时）";
+      meta.textContent = minutes > 0 ? "闲置阈值 " + minutes + " 分钟" : "自动断开已关闭 (0)";
+      return;
+    }
+    if (minutes <= 0) {
+      node.textContent = "已关闭（阈值为 0）";
+      meta.textContent = "tunnel_idle_timeout_minutes = 0";
+      return;
+    }
+    if (typeof state.idleBaseRemaining !== "number") {
+      node.textContent = "--";
+    } else {
+      const elapsed = Math.max(0, Math.floor((Date.now() - state.idleCapturedAt) / 1000));
+      const rem = Math.max(0, state.idleBaseRemaining - elapsed);
+      const mm = Math.floor(rem / 60);
+      const ss = rem % 60;
+      node.textContent = rem <= 0
+        ? "闲置超时，等待自动关闭…"
+        : "剩余 " + mm + " 分 " + String(ss).padStart(2, "0") + " 秒";
+    }
+    meta.textContent = "阈值 " + minutes + " 分钟"
+      + (t.last_remote_activity_at ? " · 最近活动 " + humanTime(t.last_remote_activity_at) : "");
+  }
+
+  function renderWorkspaces(list) {
+    state.workspaces = list || [];
+    const box = $("ws-list");
+    clear(box);
+    if (!state.workspaces.length) {
+      box.appendChild(el("div", "muted small", "暂无工作区白名单"));
+      return;
+    }
+    state.workspaces.forEach((ws) => {
+      const item = el("div", "item item-head");
+      const left = el("div");
+      left.appendChild(el("div", "mono", ws.path));
+      left.appendChild(el("div", "small muted", "workspace_id: " + (ws.workspace_id || "--") + (ws.exists ? "" : " · 目录不存在")));
+      const right = el("div", "actions");
+      right.style.marginTop = "0";
+      const rm = el("button", "danger", "移除");
+      rm.type = "button";
+      rm.disabled = state.workspaces.length <= 1;
+      rm.addEventListener("click", async () => {
+        if (!confirm("确认从白名单移除该工作区？\n" + ws.path)) return;
+        try {
+          const res = await api("/api/workspaces", { method: "DELETE", body: { path: ws.path } });
+          renderWorkspaces(res.workspaces);
+          toast("已移除工作区", "ok");
+          refreshAll();
+        } catch (err) { toast(err.message, "error"); }
+      });
+      right.appendChild(rm);
+      item.appendChild(left);
+      item.appendChild(right);
+      box.appendChild(item);
+    });
+  }
+
+  function renderInbox(data) {
+    const items = (data && data.tasks) || [];
+    state.inbox = items;
+    $("inbox-count").textContent = "共 " + items.length + " 条";
+    const box = $("inbox-list");
+    clear(box);
+    if (!items.length) {
+      box.appendChild(el("div", "muted small", "当前没有待审任务。"));
+      return;
+    }
+    items.forEach((task) => {
+      const item = el("div", "item");
+      const head = el("div", "item-head");
+      const left = el("div");
+      left.appendChild(el("strong", "", task.task_id));
+      left.appendChild(el("span", "muted small", " · " + task.stage + " · gen " + task.generation));
+      const right = el("div");
+      const cls = task.review_state === "GEMINI_READING" ? "blue" : "amber";
+      right.appendChild(badge(task.review_state, cls));
+      head.appendChild(left);
+      head.appendChild(right);
+      item.appendChild(head);
+      item.appendChild(el("div", "mono small muted", "snapshot: " + task.snapshot_hash + " · AG: " + task.ag_session_id));
+      if (task.intent) item.appendChild(el("div", "small", "意图: " + task.intent));
+      if (task.question) item.appendChild(el("div", "small muted", "问题: " + task.question));
+      if (task.gemini_chat_url) {
+        const a = el("a", "small", task.gemini_chat_url);
+        a.href = task.gemini_chat_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+        item.appendChild(a);
+      }
+      box.appendChild(item);
+    });
+  }
+
+  function renderFork(fork) {
+    if (!fork) return null;
+    const details = el("details");
+    details.appendChild(el("summary", "", "查看 6 要素 Fork 快照 " + (fork.snapshot_id || "")));
+    const dl = el("dl", "kv");
+    const payload = fork.payload || {};
+    const labels = [
+      ["original_goal", "original_goal"],
+      ["completed_work", "completed_work"],
+      ["key_decisions_and_rejected", "key_decisions_and_rejected"],
+      ["important_files", "important_files"],
+      ["open_issues", "open_issues"],
+      ["prior_advice_and_resolution", "prior_advice_and_resolution"]
+    ];
+    labels.forEach(([key, label]) => {
+      dl.appendChild(el("dt", "", label));
+      let val = payload[key];
+      if (Array.isArray(val)) val = val.join("\n");
+      dl.appendChild(el("dd", "", val || "（空）"));
+    });
+    details.appendChild(dl);
+    details.appendChild(el("div", "small muted", "来源: " + (fork.source_type || "--") + " · 创建: " + humanTime(fork.created_at)));
+    return details;
+  }
+
+  function renderSessions(data) {
+    const sessions = (data && data.sessions) || [];
+    state.sessions = sessions;
+    $("sessions-count").textContent = "共 " + sessions.length + " 个会话";
+    const box = $("sessions-list");
+    clear(box);
+    if (!sessions.length) {
+      box.appendChild(el("div", "muted small", "还没有 AG 会话推送或 Fork 记录。"));
+      return;
+    }
+    sessions.forEach((s) => {
+      const item = el("div", "item");
+      const head = el("div", "item-head");
+      const left = el("div");
+      left.appendChild(el("strong", "", s.title || "未命名会话"));
+      left.appendChild(el("span", "muted small", " · " + s.advisor_session_id + " · AG " + s.ag_session_id));
+      const right = el("div");
+      right.appendChild(badge(s.workspace_id, "gray"));
+      if (s.has_valid_pass) right.appendChild(document.createTextNode(" "));
+      if (s.has_valid_pass) right.appendChild(badge("当前快照 PASS", "green"));
+      if (s.pending_count > 0) {
+        right.appendChild(document.createTextNode(" "));
+        right.appendChild(badge("待审 " + s.pending_count, "amber"));
+      }
+      head.appendChild(left); head.appendChild(right);
+      item.appendChild(head);
+      item.appendChild(el("div", "small muted", "工作区: " + s.workspace_path + " · current_generation: " + s.current_generation));
+      const task = s.latest_task;
+      if (task) {
+        item.appendChild(el("div", "mono small", "最新任务: " + task.task_id + " · gen " + task.generation + " · " + task.review_state + (task.verdict ? " / " + task.verdict : "") + " · " + task.snapshot_hash));
+      } else {
+        item.appendChild(el("div", "small muted", "尚无审阅任务"));
+      }
+
+      const urlRow = el("div", "actions");
+      if (s.gemini_chat_url) {
+        const a = el("a", "small", s.gemini_chat_url);
+        a.href = s.gemini_chat_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+        urlRow.appendChild(a);
+      } else {
+        urlRow.appendChild(el("span", "small muted", "尚未绑定 Gemini 对话链接"));
+      }
+      const bindInput = el("input");
+      bindInput.type = "text";
+      bindInput.placeholder = "https://gemini.google.com/app/...";
+      bindInput.style.minWidth = "280px";
+      const bindBtn = el("button", "", "绑定链接");
+      bindBtn.type = "button";
+      bindBtn.addEventListener("click", async () => {
+        const url = bindInput.value.trim();
+        if (!url) { toast("请输入 Gemini 对话链接", "error"); return; }
+        try {
+          await api("/api/sessions/" + encodeURIComponent(s.advisor_session_id) + "/bind-gemini", {
+            method: "POST", body: { gemini_chat_url: url }
+          });
+          toast("已绑定 Gemini 对话链接", "ok");
+          refreshAll();
+        } catch (err) { toast(err.message, "error"); }
+      });
+      urlRow.appendChild(bindInput);
+      urlRow.appendChild(bindBtn);
+      const sealBtn = el("button", "warn", "确认封存并重置云端绑定");
+      sealBtn.type = "button";
+      sealBtn.title = "确认 Gemini 已执行封存保存本地快照后，重置云端会话绑定";
+      sealBtn.addEventListener("click", async () => {
+        try {
+          await api("/api/sessions/" + encodeURIComponent(s.advisor_session_id) + "/seal_cloud_chat", {
+            method: "POST", body: { force: false }
+          });
+          toast("本地已存档，可安全删除旧云端对话", "ok");
+          refreshAll();
+        } catch (err) {
+          const msg = String(err.message || "");
+          if (msg.includes("封存") || msg.includes("快照")) {
+            toast("尚未封存快照，请先让 Gemini 执行「封存」后再重置云端绑定: " + msg, "error");
+          } else {
+            toast(msg, "error");
+          }
+        }
+      });
+      urlRow.appendChild(sealBtn);
+      item.appendChild(urlRow);
+
+      if (s.fork_snapshot) {
+        const f = renderFork(s.fork_snapshot);
+        if (f) item.appendChild(f);
+      }
+      box.appendChild(item);
+    });
+  }
+
+  function renderLogs(data) {
+    const logs = (data && data.logs) || [];
+    state.logs = logs;
+    const body = $("logs-body");
+    clear(body);
+    if (!logs.length) {
+      const tr = el("tr");
+      const td = el("td", "muted small", "暂无审计日志");
+      td.colSpan = 5;
+      tr.appendChild(td); body.appendChild(tr);
+      return;
+    }
+    logs.forEach((log) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono", humanTime(log.created_at)));
+      const typeTd = el("td");
+      typeTd.appendChild(badge(log.log_type || "log", "blue"));
+      tr.appendChild(typeTd);
+      tr.appendChild(el("td", "", log.title || ""));
+      const detailText = typeof log.detail === "string" ? log.detail : JSON.stringify(log.detail || {});
+      tr.appendChild(el("td", "mono", detailText.length > 700 ? detailText.slice(0, 700) + "…" : detailText));
+      tr.appendChild(el("td", "mono", (log.duration_ms ?? 0) + "ms"));
+      body.appendChild(tr);
+    });
+  }
+
+  async function refreshAll() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const [status, ws, inbox, sessions, logs] = await Promise.all([
+        api("/api/status"),
+        api("/api/workspaces"),
+        api("/api/inbox"),
+        api("/api/sessions"),
+        api("/api/audit/logs?limit=120")
+      ]);
+      renderStatus(status);
+      renderWorkspaces(ws.workspaces || []);
+      renderInbox(inbox);
+      renderSessions(sessions);
+      renderLogs(logs);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  $("btn-tunnel-toggle").addEventListener("click", async () => {
+    const running = !!(state.status && state.status.tunnel && state.status.tunnel.running);
+    const btn = $("btn-tunnel-toggle");
+    btn.disabled = true;
+    try {
+      if (running) {
+        await api("/api/tunnel/stop", { method: "POST" });
+        toast("隧道已关闭", "ok");
+      } else {
+        await api("/api/tunnel/start", { method: "POST" });
+        toast("隧道已开启", "ok");
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      refreshAll();
+    }
+  });
+
+  $("btn-copy-mcp").addEventListener("click", () => {
+    copyText(state.status && state.status.remote_mcp_url);
+  });
+
+  $("btn-pause-toggle").addEventListener("click", async () => {
+    const current = !!(state.status && state.status.paused_writes);
+    try {
+      const res = await api("/api/paused-writes", { method: "POST", body: { paused: !current } });
+      toast(res.paused_writes ? "已开启全局暂停写入（远程只读）" : "已恢复远程写入", "ok");
+      refreshAll();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("btn-pin-reset").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/remote/pin/reset", { method: "POST", body: { revoke_tokens: false } });
+      toast("PIN 已重置为: " + res.pin, "ok");
+      refreshAll();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("btn-revoke").addEventListener("click", async () => {
+    if (!confirm("确认吊销所有远程 MCP 访问令牌？已连接的 Gemini 需要重新输入 PIN 授权。")) return;
+    try {
+      const res = await api("/api/remote/revoke", { method: "POST", body: { rotate_pin: true } });
+      toast("已吊销 " + (res.revoked_access_tokens || 0) + " 个令牌，并重置 PIN", "ok");
+      refreshAll();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("ws-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const input = $("ws-input");
+    const value = input.value.trim();
+    if (!value) { toast("请输入目录路径", "error"); return; }
+    try {
+      const res = await api("/api/workspaces", { method: "POST", body: { path: value } });
+      input.value = "";
+      renderWorkspaces(res.workspaces || []);
+      toast("工作区已加入白名单", "ok");
+      refreshAll();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("btn-logs-refresh").addEventListener("click", refreshAll);
+  $("btn-logs-cleanup").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/audit/logs/cleanup", { method: "POST" });
+      toast("已清理 " + (res.deleted_count || 0) + " 条过期日志（TTL " + res.log_ttl_days + " 天）", "ok");
+      refreshAll();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  refreshAll();
+  setInterval(refreshAll, 5000);
+  setInterval(updateIdleCountdown, 1000);
+})();
+</script>
+</body>
+</html>

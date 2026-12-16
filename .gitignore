@@ -1,0 +1,15 @@
+# Python / test caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime / generated artifacts
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+ag_env_report.json
+.env
+.env.*
