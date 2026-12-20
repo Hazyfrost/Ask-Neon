@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Antigravity Advisor Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Advisor · Gemini PWA Bridge</h1>
+      <div id="status" class="status">检查中…</div>
+      <dl class="meta">
+        <dt>本地端口</dt>
+        <dd id="port">28799</dd>
+        <dt>活动会话</dt>
+        <dd id="session" class="mono">-</dd>
+        <dt>PWA 窗口</dt>
+        <dd id="pwa-window" class="small">-</dd>
+        <dt>默认 Gemini 地址</dt>
+        <dd id="gem-url" class="mono small">-</dd>
+        <dt>最近错误</dt>
+        <dd id="error" class="small">-</dd>
+      </dl>
+      <button id="reconnect" type="button">重新连接本地 Daemon</button>
+      <p class="hint">
+        在 Gemini 会话页保持本扩展启用。悬浮球发送的消息会自动填入并发送；
+        Gemini 的思考与回复会实时回传到 Antigravity 内嵌悬浮球。
+      </p>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Antigravity Advisor - Gemini PWA Bridge",
+  "version": "1.0.0",
+  "description": "Companion bridge between the local Advisor daemon (127.0.0.1:28799) and the Gemini PWA tab: auto-fill/send prompts, stream thinking/answers, and bind/fork chats.",
+  "permissions": ["tabs", "storage", "alarms", "scripting"],
+  "host_permissions": [
+    "http://127.0.0.1:28799/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/app*",
+        "https://gemini.google.com/u/*",
+        "https://gemini.google.com/gem/*"
+      ],
+      "js": ["binding_state.js", "content.js"],
+      "css": ["shell_focus.css"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["notification_guard.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ],
+  "action": {
+    "default_title": "Antigravity Advisor Bridge",
+    "default_popup": "popup.html"
+  }
+}

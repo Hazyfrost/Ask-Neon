@@ -1,0 +1,391 @@
+"""Strict Pydantic configuration and workspace whitelist enforcement."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+
+DEFAULT_GEM_URL_PLACEHOLDER = "【粘贴你的固定 Gem 链接】"
+GEMINI_APP_PREFIX = "https://gemini.google.com/"
+
+
+class ConfigError(ValueError):
+    """Raised when the advisor configuration is missing or invalid."""
+
+
+class WorkspaceNotAllowedError(PermissionError):
+    """Raised when a workspace or path escapes the configured whitelist."""
+
+
+def normalize_workspace_path(path: str | os.PathLike[str]) -> str:
+    """Expand and resolve a workspace path without requiring it to exist."""
+
+    raw = str(path).strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("workspace path is empty or contains a NUL byte")
+    expanded = os.path.expanduser(raw)
+    absolute = os.path.abspath(expanded)
+    return os.path.realpath(absolute)
+
+
+def compute_workspace_id(workspace_path: str | os.PathLike[str]) -> str:
+    """Deterministic workspace id: sha256(realpath.lower())[:16]."""
+
+    resolved = normalize_workspace_path(workspace_path)
+    normalized = os.path.normcase(resolved)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def is_path_within(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
+    """Return True only if realpath(path) is inside realpath(root)."""
+
+    try:
+        p = os.path.normcase(
+            os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+        )
+        r = os.path.normcase(
+            os.path.realpath(os.path.abspath(os.path.expanduser(str(root))))
+        )
+        return os.path.commonpath([p, r]) == r
+    except (ValueError, OSError):
+        return False
+
+
+class RedactorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    nonce_bytes: int = Field(default=16, ge=16, le=64)
+
+
+class GitContextConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    max_total_diff_lines: int = Field(default=800, ge=1, le=800)
+    max_single_file_tokens: int = Field(default=3000, ge=1, le=3000)
+    hunk_context_lines: int = Field(default=15, ge=0, le=50)
+
+
+class MemoryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    max_entry_chars: int = Field(default=600, ge=1, le=600)
+
+
+class ShellPromptMacroConfig(BaseModel):
+    """A user-defined prompt macro exposed to the PWA shell."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: str
+    label: str
+    template: str
+    attach_diff: bool = False
+
+
+class AdvisorConfig(BaseModel):
+    """Strict top-level daemon configuration (config.json)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    allowed_workspaces: list[str] = Field(min_length=1)
+    db_path: str = "~/.ag-advisor/advisor.sqlite3"
+    local_port: int = Field(default=28799, ge=1, le=65535)
+    remote_port: int = Field(default=28800, ge=1, le=65535)
+    tunnel_provider: Literal["tailscale", "cloudflared"] = "tailscale"
+    default_gem_url: str = ""
+    tunnel_idle_timeout_minutes: int = Field(default=30, ge=0)
+    auto_start_tunnel_on_push: bool = False
+    ephemeral_chat_mode: bool = True
+    paused_writes: bool = False
+    auto_submit_mode: Literal[
+        "off", "safe_auto", "full_auto", "auto", "key_only", "paused"
+    ] = "safe_auto"
+    auto_handoff_debounce_ms: int = Field(default=1500, ge=10, le=10000)
+    auto_handoff_cooldown_seconds: float = Field(default=5.0, ge=0.0, le=300.0)
+    auto_handoff_max_diff_lines: int = Field(default=600, ge=1, le=10000)
+    auto_handoff_max_auto_rounds: int = Field(default=2, ge=1, le=50)
+    auto_handoff_max_retries: int = Field(default=3, ge=1, le=20)
+    auto_handoff_retry_backoff_ms: int = Field(default=500, ge=10, le=10000)
+    auto_handoff_cache_ttl_seconds: int = Field(default=120, ge=1, le=3600)
+    log_ttl_days: int = Field(default=3, ge=1, le=365)
+    max_read_lines: int = Field(default=300, ge=1, le=300)
+    deep_loop_enabled: bool = True
+    deep_loop_mode_b_enabled: bool = False
+    deep_loop_workspace_strategy: Literal["inplace_savepoint", "shadow_copy"] = "inplace_savepoint"
+    deep_loop_shadow_root: str = "%LOCALAPPDATA%\\AgAdvisor\\shadows"
+    deep_loop_shadow_max_files: int = Field(default=10000, ge=1, le=2000000)
+    deep_loop_shadow_max_mb: int = Field(default=100, ge=1, le=102400)
+    deep_loop_shadow_conflict_policy: Literal["reject", "git_merge_file_clean_only"] = "reject"
+    deep_loop_shadow_retention_days: int = Field(default=7, ge=0, le=3650)
+    deep_loop_mode_b_runners: dict[str, Any] = Field(default_factory=dict)
+    deep_loop_mode_b_timeout_s: int = Field(default=240, ge=1, le=3600)
+    deep_loop_mode_b_max_output_bytes: int = Field(default=65536, ge=1024, le=10485760)
+    deep_loop_l3_flaky_rerun_once: bool = True
+    deep_loop_l3_missing_test_tolerance: int = Field(default=0, ge=0, le=100000)
+    deep_loop_max_escalations_per_phase: int = Field(default=2, ge=0, le=100)
+    deep_loop_tier1_probe_enabled: bool = False
+    deep_loop_tier1_probe_timeout_s: int = Field(default=15, ge=1, le=300)
+    deep_loop_auto_mode_a_enabled: bool = False
+    deep_loop_auto_mode_a_max_consecutive: int = Field(default=2, ge=0, le=100)
+    deep_loop_auto_mode_a_max_files: int = Field(default=3, ge=1, le=1000)
+    deep_loop_auto_mode_a_max_lines: int = Field(default=80, ge=1, le=100000)
+    deep_loop_blind_review_high_risk: bool = False
+    deep_loop_blind_review_mode: Literal["warn_only", "require"] = "warn_only"
+    deep_loop_gc_enabled: bool = True
+    deep_loop_gc_dry_run_default: bool = True
+    deep_loop_gc_savepoint_keep: int = Field(default=5, ge=0, le=10000)
+    deep_loop_gc_retention_days: int = Field(default=7, ge=0, le=3650)
+    deep_loop_gc_shadow_max_total_mb: int = Field(default=1024, ge=1, le=1048576)
+    dialog_shell_mode: Literal["overlay_proxy", "pwa_shell", "embedded_legacy"] = "overlay_proxy"
+    shell_dock_mode: Literal["popover", "dock_right"] = "popover"
+    shell_topmost: bool = False
+    shell_auto_show: bool = False
+    shell_dock_follow: Literal["visible_only", "always", "off"] = "visible_only"
+    shell_profile_mode: Literal["isolated", "default"] = "isolated"
+    shell_user_data_dir: str = ""
+    shell_browser_channel: Literal["auto", "chrome", "cft", "edge"] = "auto"
+    shell_hidden_mode: Literal["offscreen_toolwindow", "sw_hide"] = "offscreen_toolwindow"
+    shell_block_notifications: bool = True
+    shell_gpu_mode: Literal["disabled", "lite", "full"] = "lite"
+    shell_renderer_process_limit: int = Field(default=2, ge=1, le=8)
+    shell_disable_site_isolation: bool = True
+    shell_v8_heap_mb: int = Field(default=384, ge=0, le=2048)
+    shell_background_service_trim: bool = True
+    shell_focus_css: bool = True
+    shell_inactive_opacity: int = Field(default=192, ge=80, le=255)
+    shell_inactive_translucent: bool = True
+    shell_prompt_macros: list[ShellPromptMacroConfig] = Field(default_factory=list)
+    shell_width: int = Field(default=450, ge=380, le=900)
+    shell_height: int = Field(default=680, ge=420, le=1400)
+    shell_hide_taskbar: bool = False
+    chrome_executable: str = ""
+    overlay_auto_patch_enabled: bool = True
+    overlay_watch_interval_s: int = Field(default=20, ge=1, le=3600)
+    overlay_patch_settle_s: int = Field(default=10, ge=0, le=600)
+    overlay_patch_max_retries_per_hash: int = Field(default=3, ge=1, le=20)
+    redactor: RedactorConfig = Field(default_factory=RedactorConfig)
+    git_context: GitContextConfig = Field(default_factory=GitContextConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    # R27: unattended autonomy (opt-in, local-only enablement).
+    r27_unattended_enabled: bool = False
+    r27_default_max_phases: int = Field(default=12, ge=1, le=500)
+    r27_default_max_retries_per_phase: int = Field(default=2, ge=0, le=100)
+    r27_default_max_minutes: int = Field(default=90, ge=1, le=10080)
+    r27_default_keep_checkpoints: list[str] = Field(
+        default_factory=lambda: ["high_risk_accept", "mode_b_execute"]
+    )
+    r27_require_plan_hash_lock: bool = True
+    # R28: readable deep panel v2 (kept as a config flag for explicit rollback).
+    r28_panel_v2: bool = True
+    # R29: 2D plan graph micro-kernel.
+    r29_plan_graph_enabled: bool = False
+    r29_plan_graph_root: str = ""
+    r29_plan_graph_group_by: str = "phase"
+    r29_plan_graph_max_nodes_before_summary: int = Field(default=60, ge=1, le=100000)
+    r29_plan_graph_debounce_ms: int = Field(default=200, ge=0, le=10000)
+    r29_plan_graph_inject_token_budget: int = Field(default=250, ge=50, le=2000)
+    r29_plan_bindings: dict[str, Any] = Field(default_factory=dict)
+    # R30: optional isolated-context adversarial plan review.
+    r30_plan_review_enabled: bool = False
+    r30_max_concurrent: int = Field(default=1, ge=1, le=16)
+    r30_timeout_seconds: int = Field(default=90, ge=1, le=900)
+    r30_max_bundle_bytes: int = Field(default=24576, ge=1024, le=1048576)
+    r30_reviewer_kind: str = "subagent_hub"
+    r30_reviewer_id: str = ""
+    r30_reviewer_role: str = "plan-critic"
+    r30_reviewer_provider: str = ""
+    r30_subagent_hub_command: list[str] = Field(default_factory=list)
+    r30_subagent_hub_endpoint: str = ""
+
+    @field_validator("auto_handoff_cooldown_seconds", mode="before")
+    @classmethod
+    def _coerce_handoff_cooldown(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("auto_handoff_cooldown_seconds must be a number")
+        if isinstance(value, int):
+            return float(value)
+        return value
+
+    @field_validator("deep_loop_shadow_root")
+    @classmethod
+    def _validate_shadow_root(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise ValueError("deep_loop_shadow_root must be a non-empty path string")
+        return value.strip()
+
+    @field_validator("deep_loop_mode_b_runners")
+    @classmethod
+    def _validate_mode_b_runners(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("deep_loop_mode_b_runners must be an object")
+        for key, profile in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("deep_loop_mode_b_runners keys must be non-empty strings")
+            if not isinstance(profile, dict):
+                raise ValueError("deep_loop_mode_b_runners values must be objects")
+        return value
+
+    def resolve_shadow_root(self) -> str:
+        raw = (self.deep_loop_shadow_root or "").strip()
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if "%LOCALAPPDATA%" in raw:
+            if not local_app_data:
+                return os.path.abspath(os.path.expanduser("~/.ag-advisor/shadows"))
+            expanded = raw.replace("%LOCALAPPDATA%", local_app_data)
+        else:
+            expanded = os.path.expandvars(os.path.expanduser(raw))
+        if not expanded or "%" in expanded:
+            base = local_app_data or os.path.expanduser("~")
+            fallback = Path(base) / "AgAdvisor" / "shadows"
+            return os.path.abspath(str(fallback))
+        return os.path.abspath(expanded)
+
+    @field_validator("shell_prompt_macros")
+    @classmethod
+    def _validate_shell_prompt_macros(
+        cls, value: list[ShellPromptMacroConfig]
+    ) -> list[ShellPromptMacroConfig]:
+        if not isinstance(value, list):
+            raise ValueError("shell_prompt_macros must be a list")
+        cleaned: list[ShellPromptMacroConfig] = []
+        seen: set[str] = set()
+        for entry in value[:12]:
+            if isinstance(entry, ShellPromptMacroConfig):
+                macro_id = entry.id
+                label = entry.label
+                template = entry.template
+                attach_diff = entry.attach_diff
+            elif isinstance(entry, dict):
+                if set(entry) - {"id", "label", "template", "attach_diff"}:
+                    raise ValueError("shell_prompt_macros contains unknown fields")
+                macro_id, label = entry.get("id"), entry.get("label")
+                template, attach_diff = entry.get("template"), entry.get("attach_diff", False)
+            else:
+                raise ValueError("shell_prompt_macros entries must be objects")
+            if not isinstance(macro_id, str) or not macro_id.strip():
+                raise ValueError("shell_prompt_macro id must be a non-empty string")
+            macro_id = macro_id.strip()
+            if len(macro_id) > 40 or not re.fullmatch(r"[A-Za-z0-9_-]+", macro_id):
+                raise ValueError("shell_prompt_macro id must match [A-Za-z0-9_-]{1,40}")
+            if macro_id in seen:
+                raise ValueError(f"duplicate shell_prompt_macro id: {macro_id}")
+            seen.add(macro_id)
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError("shell_prompt_macro label must be a non-empty string")
+            label = label.strip()
+            if len(label) > 60:
+                label = label[:60]
+            if not isinstance(template, str) or not template.strip():
+                raise ValueError("shell_prompt_macro template must be a non-empty string")
+            template = template[:2000]
+            cleaned.append(
+                ShellPromptMacroConfig(
+                    id=macro_id, label=label, template=template, attach_diff=bool(attach_diff)
+                )
+            )
+        return cleaned
+
+    @field_validator("allowed_workspaces")
+    @classmethod
+    def _validate_allowed_workspaces(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw_path in value:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError("allowed_workspaces entries must be non-empty strings")
+            expanded = os.path.expanduser(raw_path.strip())
+            if not os.path.isabs(expanded):
+                raise ValueError(f"workspace path must be absolute: {raw_path!r}")
+            resolved = normalize_workspace_path(expanded)
+            key = os.path.normcase(resolved)
+            if key not in seen:
+                seen.add(key)
+                normalized.append(resolved)
+        if not normalized:
+            raise ValueError("allowed_workspaces must contain at least one path")
+        return normalized
+
+    @field_validator("db_path")
+    @classmethod
+    def _validate_db_path(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise ValueError("db_path must be a non-empty path string")
+        return os.path.abspath(os.path.expanduser(value.strip()))
+
+    @field_validator("default_gem_url")
+    @classmethod
+    def _validate_default_gem_url(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("default_gem_url must be a string")
+        if value == "" or value == DEFAULT_GEM_URL_PLACEHOLDER:
+            return value
+        if value != value.strip() or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError(
+                "default_gem_url must be empty or start with https://gemini.google.com/"
+            )
+        if not value.startswith(GEMINI_APP_PREFIX):
+            raise ValueError(
+                "default_gem_url must be empty or start with https://gemini.google.com/"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_ports(self) -> "AdvisorConfig":
+        if self.local_port == self.remote_port:
+            raise ValueError("local_port and remote_port must be different")
+        return self
+
+    def ensure_allowed_workspace(self, workspace_path: str | os.PathLike[str]) -> Path:
+        """Resolve and authorize a workspace path against the whitelist."""
+
+        raw = str(workspace_path).strip() if workspace_path is not None else ""
+        if not raw or "\x00" in raw:
+            raise WorkspaceNotAllowedError("workspace path is empty or invalid")
+        try:
+            resolved = Path(normalize_workspace_path(raw))
+        except (OSError, ValueError) as exc:
+            raise WorkspaceNotAllowedError(f"invalid workspace path: {workspace_path!r}") from exc
+        if not resolved.exists() or not resolved.is_dir():
+            raise WorkspaceNotAllowedError(f"workspace does not exist or is not a directory: {resolved}")
+        resolved_norm = os.path.normcase(str(resolved))
+        for allowed in self.allowed_workspaces:
+            allowed_norm = os.path.normcase(allowed)
+            try:
+                if os.path.commonpath([resolved_norm, allowed_norm]) == allowed_norm:
+                    return resolved
+            except ValueError:
+                continue
+        raise WorkspaceNotAllowedError(f"workspace is not in allowed_workspaces: {resolved}")
+
+    def workspace_id_for(self, workspace_path: str | os.PathLike[str]) -> str:
+        resolved = self.ensure_allowed_workspace(workspace_path)
+        return compute_workspace_id(resolved)
+
+
+def load_config(path: str | os.PathLike[str]) -> AdvisorConfig:
+    """Load and strictly validate config.json, raising ConfigError explicitly."""
+
+    config_path = Path(path).expanduser()
+    if not config_path.is_file():
+        raise ConfigError(f"CONFIG_NOT_FOUND: configuration file does not exist: {config_path}")
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"CONFIG_UNREADABLE: failed to read {config_path}: {exc}") from exc
+    try:
+        data: Any = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"CONFIG_INVALID_JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError("CONFIG_INVALID_ROOT: configuration root must be a JSON object")
+    try:
+        return AdvisorConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(f"CONFIG_VALIDATION_FAILED: {exc}") from exc
