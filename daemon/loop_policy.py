@@ -9,9 +9,10 @@ let remote callers override policy configuration.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from daemon.loop_verifier import is_protected_path
+from daemon.loop_verifier import is_high_risk_file, is_protected_path, is_sensitive_path
 
 AUTO_POLICY_MODES = ("manual", "auto_low_risk_a")
 
@@ -142,3 +143,176 @@ def evaluate_auto_order(
     if failed is None:
         return AutoPolicyDecision(True, "AUTO_ELIGIBLE", tuple(checks))
     return AutoPolicyDecision(False, str(failed["reason_code"]), tuple(checks))
+
+
+@dataclass(frozen=True)
+class BatchReadinessDecision:
+    ready: bool
+    reason_code: str
+    changed_files: tuple[str, ...] = ()
+    source_files: tuple[str, ...] = ()
+    test_files: tuple[str, ...] = ()
+    high_risk_files: tuple[str, ...] = ()
+    diff_lines: int = 0
+    max_files: int = 6
+    max_lines: int = 250
+    high_risk_immediate: bool = False
+    forced_threshold: bool = False
+    waiting_for: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ready": bool(self.ready),
+            "reason_code": self.reason_code,
+            "changed_files": list(self.changed_files),
+            "source_files": list(self.source_files),
+            "test_files": list(self.test_files),
+            "high_risk_files": list(self.high_risk_files),
+            "diff_lines": int(self.diff_lines),
+            "max_files": int(self.max_files),
+            "max_lines": int(self.max_lines),
+            "high_risk_immediate": bool(self.high_risk_immediate),
+            "forced_threshold": bool(self.forced_threshold),
+            "waiting_for": list(self.waiting_for),
+        }
+
+
+CODE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".sh",
+        ".ps1",
+    }
+)
+SECURITY_MARKERS = (
+    "security",
+    "auth",
+    "credential",
+    "secret",
+    "token",
+    "permission",
+    "policy",
+    "whitelist",
+    "allowlist",
+    "sandbox",
+    "redactor",
+    "kill_switch",
+)
+
+
+def _is_test_file(path: str) -> bool:
+    norm = path.replace("\\", "/").lower()
+    name = Path(norm).name
+    if norm.startswith("tests/") or "/tests/" in norm or norm.startswith("test/") or "/test/" in norm:
+        return True
+    if name.startswith("test_") or name.endswith("_test.py") or name.endswith("_test.js") or name.endswith("_test.mjs"):
+        return True
+    return ".test." in name or ".spec." in name
+
+
+def _is_high_risk_or_security(path: str) -> bool:
+    norm = path.replace("\\", "/").lstrip("./")
+    lower = norm.lower()
+    try:
+        if is_sensitive_path(norm) or is_high_risk_file(norm):
+            return True
+    except Exception:
+        pass
+    if lower.startswith("daemon/migrations/") or "/migrations/" in lower or lower.endswith(".sql"):
+        return True
+    name = Path(lower).name
+    if any(marker in lower or marker in name for marker in SECURITY_MARKERS):
+        return True
+    return False
+
+
+def evaluate_batch_readiness(
+    phase: Mapping[str, Any] | None,
+    changed_files: Sequence[str] | None,
+    diff_lines: int = 0,
+    *,
+    max_files: int = 6,
+    max_lines: int = 250,
+) -> BatchReadinessDecision:
+    """Decide whether a semantic batch is ready for one LLM review round."""
+
+    files: list[str] = []
+    seen: set[str] = set()
+    for raw in changed_files or []:
+        norm = str(raw or "").replace("\\", "/").strip().lstrip("./")
+        if norm and norm not in seen:
+            seen.add(norm)
+            files.append(norm)
+    try:
+        lines_value = max(0, int(diff_lines or 0))
+    except Exception:
+        lines_value = 0
+    phase_map = dict(phase or {}) if isinstance(phase, Mapping) else {}
+    high_risk = tuple(path for path in files if _is_high_risk_or_security(path))
+    test_files = tuple(path for path in files if _is_test_file(path))
+    source_files = tuple(
+        path
+        for path in files
+        if path not in test_files and Path(path).suffix.lower() in CODE_SUFFIXES
+    )
+    common = {
+        "changed_files": tuple(files),
+        "source_files": source_files,
+        "test_files": test_files,
+        "high_risk_files": high_risk,
+        "diff_lines": lines_value,
+        "max_files": int(max_files),
+        "max_lines": int(max_lines),
+    }
+
+    if high_risk:
+        return BatchReadinessDecision(
+            True, "BATCH_HIGH_RISK_IMMEDIATE", high_risk_immediate=True, **common
+        )
+    if len(files) >= int(max_files) or lines_value >= int(max_lines):
+        return BatchReadinessDecision(
+            True, "BATCH_FORCE_THRESHOLD", forced_threshold=True, **common
+        )
+    if not files:
+        return BatchReadinessDecision(False, "BATCH_EMPTY", waiting_for=("changed_files",), **common)
+    if not source_files:
+        reason = "BATCH_TEST_ONLY_READY" if test_files else "BATCH_NON_CODE_READY"
+        return BatchReadinessDecision(True, reason, **common)
+    if test_files:
+        return BatchReadinessDecision(True, "BATCH_SEMANTIC_READY", **common)
+
+    waived = bool(
+        phase_map.get("tests_not_applicable")
+        or phase_map.get("allow_without_tests")
+        or phase_map.get("docs_only")
+        or str(phase_map.get("batch_policy") or "").lower() in ("no_tests", "tests_waived")
+    )
+    if waived:
+        return BatchReadinessDecision(True, "BATCH_TESTS_WAIVED", **common)
+    return BatchReadinessDecision(
+        False,
+        "BATCH_WAITING_TESTS",
+        waiting_for=("related_test_files",),
+        **common,
+    )

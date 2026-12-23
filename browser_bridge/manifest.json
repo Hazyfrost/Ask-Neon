@@ -25,7 +25,7 @@
     },
     {
       "matches": ["https://gemini.google.com/*"],
-      "js": ["notification_guard.js"],
+      "js": ["notification_guard.js", "media_guard.js"],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false

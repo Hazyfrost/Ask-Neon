@@ -1,4 +1,5 @@
 import React from "react";
+import { DecisionBadge, decisionPointsForPhase } from "./LoopDecisionCard.jsx";
 
 function toneClass(tone) {
   return `r24-tone-${tone || "default"}`;
@@ -75,6 +76,10 @@ export function LoopR24PrimaryCard({
   const tone = action.tone || "default";
   const isWait = action.kind === "wait" || action.kind === "wait_roadmap" || action.kind === "wait_plan_gate" || action.kind === "none";
   const disabled = Boolean(action.disabled || busy || (!connectionOnline && action.kind !== "wait" && !isWait));
+  const disabledReason =
+    action.disabledReason ||
+    action.hint ||
+    (busy ? "操作处理中，请稍候" : !connectionOnline ? "Daemon 离线/重连中，操作将在连接恢复后可用" : "当前操作暂不可用");
   return (
     <section className={`r24-primary-card ${toneClass(tone)}`} data-loop-pending-cta="true" data-primary-action={action.kind}>
       <div className="r24-primary-head">
@@ -114,12 +119,18 @@ export function LoopR24PrimaryCard({
             type="button"
             className={`r24-btn ${tone === "warn" ? "r24-btn-warn" : tone === "danger" ? "r24-btn-danger" : "r24-btn-primary"}`}
             disabled={disabled || (action.requiresInput === "loopGoal" && !String(goalInput || "").trim())}
+            title={disabled ? disabledReason : action.label}
             onClick={() => onAction && onAction(action)}
           >
             {busy ? "处理中…" : action.label}
           </button>
         )}
       </div>
+      {disabled && !isWait ? (
+        <div className="r24-inline-note" data-r24-disabled-reason="true">
+          不可点原因：{disabledReason}
+        </div>
+      ) : null}
       {!connectionOnline && !isWait ? (
         <div className="r24-inline-note">连接尚未恢复，按钮已暂禁；恢复鉴权后才可执行本地确认。</div>
       ) : null}
@@ -137,6 +148,16 @@ export function LoopR24RoadmapView({
 }) {
   const arm = loopState?.release_arm || null;
   const approved = Boolean(loopState?.roadmap?.approved_by_user) || String(loopState?.roadmap?.status || "").toLowerCase() === "approved";
+  const decisionPoints = Array.isArray(loopState?.decision_points) ? loopState.decision_points : [];
+  const minPhaseSeq = nodes.length
+    ? Math.min(...(nodes.map((n) => Number(n.phase_seq || 0)).filter((v) => v > 0).length ? nodes.map((n) => Number(n.phase_seq || 0)).filter((v) => v > 0) : [1]))
+    : 1;
+  const allDecisionPending = decisionPoints.filter((d) =>
+    ["pending", "waiting_user"].includes(String(d?.status || ""))
+  ).length;
+  const allDecisionDecided = decisionPoints.filter((d) =>
+    ["decided", "auto_recommended_applied"].includes(String(d?.status || ""))
+  ).length;
   return (
     <section className="r24-roadmap-view" data-loop-roadmap="true">
       <div className="r24-roadmap-head">
@@ -150,6 +171,7 @@ export function LoopR24RoadmapView({
           <span className={`r24-chip ${approved ? "r24-chip-ok" : "r24-chip-warn"}`}>
             {approved ? "已批准" : "待批准"}
           </span>
+          <DecisionBadge pendingCount={allDecisionPending} decidedCount={allDecisionDecided} compact />
           {progress ? <span className="r24-chip">{progress}</span> : null}
           {arm?.armed ? <span className="r24-chip r24-chip-warn">待放行</span> : null}
         </div>
@@ -175,6 +197,13 @@ export function LoopR24RoadmapView({
       <div className="r24-roadmap-list">
         {nodes.map((n) => {
           const expanded = expandedId === n.phase_id;
+          const phaseDecisions = decisionPointsForPhase(decisionPoints, n.phase_seq, minPhaseSeq);
+          const phasePending = phaseDecisions.filter((d) =>
+            ["pending", "waiting_user"].includes(String(d?.status || ""))
+          ).length;
+          const phaseDecided = phaseDecisions.filter((d) =>
+            ["decided", "auto_recommended_applied"].includes(String(d?.status || ""))
+          ).length;
           return (
             <article
               key={n.phase_id || `phase-${n.phase_seq}`}
@@ -200,6 +229,15 @@ export function LoopR24RoadmapView({
                     ))}
                   </span>
                 ) : null}
+                {phaseDecisions.length > 0 ? (
+                  <span
+                    className="r24-blocked-row"
+                    data-roadmap-decision-badge={phasePending > 0 ? "pending" : "decided"}
+                    data-phase-seq={n.phase_seq}
+                  >
+                    <DecisionBadge pendingCount={phasePending} decidedCount={phaseDecided} compact />
+                  </span>
+                ) : null}
                 <span className="r24-phase-expand-hint">{expanded ? "收起完整信息" : "查看完整"}</span>
               </button>
               {expanded ? (
@@ -218,6 +256,22 @@ export function LoopR24RoadmapView({
                     <div><dt>最近验收</dt><dd>{n.latest_acceptance ? `${n.latest_acceptance.decision || n.latest_acceptance.status || "-"}` : "无"}</dd></div>
                     {n.notes ? <div><dt>备注</dt><dd>{n.notes}</dd></div> : null}
                     {n.rollback_note ? <div><dt>回滚说明</dt><dd>{n.rollback_note}</dd></div> : null}
+                    {phaseDecisions.length > 0 ? (
+                      <div>
+                        <dt>重大决策点（{phaseDecisions.length}）</dt>
+                        <dd>
+                          {phaseDecisions
+                            .map((d) => {
+                              const pending = ["pending", "waiting_user"].includes(String(d?.status || ""));
+                              const state = pending
+                                ? "待确认"
+                                : `已选 ${d?.chosen_label || d?.chosen_option_id || d?.status || "已决策"}`;
+                              return `${d?.title || d?.decision_id}（${state}）`;
+                            })
+                            .join("；")}
+                        </dd>
+                      </div>
+                    ) : null}
                   </dl>
                 </div>
               ) : null}
@@ -413,7 +467,9 @@ export function LoopR24Advanced({ open, onToggle, children, hint }) {
         <span>更多 / 高级</span>
         <span className="r24-advanced-sub">{hint || "策略、时间线、恢复、封存与旧版界面"}</span>
       </summary>
-      <div className="r24-advanced-body">{children}</div>
+      <div className="r24-advanced-body" data-r24-advanced-body="true">
+        {open ? children : null}
+      </div>
     </details>
   );
 }

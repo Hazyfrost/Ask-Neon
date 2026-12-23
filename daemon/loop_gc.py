@@ -286,6 +286,60 @@ class LoopGC:
             )
         return candidates
 
+    def _collect_context_archive_candidates(
+        self,
+        *,
+        cutoff: datetime,
+        keep: int = 3,
+        skipped: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        try:
+            rows = self.store._fetchall(
+                "SELECT * FROM loop_context_archives "
+                "ORDER BY phase_id ASC, created_at DESC, archive_id DESC"
+            )
+        except Exception:
+            return []
+        if not rows:
+            return []
+        keep_n = max(0, int(keep))
+        counts: dict[str, int] = {}
+        safe_root = self.shadow_root.parent.resolve()
+        candidates: list[dict[str, Any]] = []
+        for row in rows:
+            phase_key = str(row.get("phase_id") or row.get("loop_run_id") or "")
+            rank = counts.get(phase_key, 0) + 1
+            counts[phase_key] = rank
+            created = _parse_utc(row.get("created_at"))
+            expired = bool(created is not None and created < cutoff)
+            if rank <= keep_n or not expired:
+                skipped["context_archive_kept"] = int(skipped.get("context_archive_kept") or 0) + 1
+                continue
+            raw_path = str(row.get("content_path_or_blob") or "")
+            safe_path = ""
+            if raw_path and not raw_path.startswith("blob:") and not raw_path.startswith("inline:"):
+                try:
+                    candidate = Path(raw_path)
+                    if not candidate.is_absolute():
+                        candidate = safe_root / candidate
+                    candidate = candidate.resolve()
+                    if self._within(safe_root, candidate) and not self._has_link_component(safe_root, candidate):
+                        safe_path = str(candidate)
+                except Exception:
+                    safe_path = ""
+            candidates.append(
+                {
+                    "id": str(row.get("archive_id") or ""),
+                    "kind": "context_archive",
+                    "path": safe_path,
+                    "bytes": int(row.get("byte_size") or 0),
+                    "created_at": str(row.get("created_at") or ""),
+                    "phase_id": phase_key,
+                    "record": row,
+                }
+            )
+        return candidates
+
     def run(
         self,
         *,
@@ -334,7 +388,10 @@ class LoopGC:
             savepoint_candidates = self._collect_savepoint_candidates(
                 cutoff=cutoff, keep=keep, skipped=skipped
             )
-            candidates = shadow_candidates + savepoint_candidates
+            archive_candidates = self._collect_context_archive_candidates(
+                cutoff=cutoff, keep=3, skipped=skipped
+            )
+            candidates = shadow_candidates + savepoint_candidates + archive_candidates
             public_candidates = [
                 {k: v for k, v in c.items() if k != "record"} for c in candidates
             ]
@@ -345,6 +402,24 @@ class LoopGC:
                         target = Path(str(cand["path"]))
                         if cand["kind"] == "shadow":
                             removed = self.shadow_manager.remove_shadow_dir(cand.get("record") or target)
+                        elif cand["kind"] == "context_archive":
+                            removed = False
+                            raw_path = str(cand.get("path") or "")
+                            if raw_path:
+                                target = Path(raw_path)
+                                if target.exists():
+                                    if target.is_dir():
+                                        shutil.rmtree(target, onerror=_clear_readonly_and_retry)
+                                    else:
+                                        target.unlink()
+                                    removed = True
+                            archive_id = str((cand.get("record") or {}).get("archive_id") or cand.get("id") or "")
+                            if archive_id and archive_id != "None":
+                                changed_rows = self.store._execute(
+                                    "DELETE FROM loop_context_archives WHERE archive_id = ?",
+                                    (archive_id,),
+                                )
+                                removed = bool(changed_rows) or removed
                         else:
                             if not target.exists():
                                 removed = False

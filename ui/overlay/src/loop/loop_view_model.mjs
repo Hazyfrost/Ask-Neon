@@ -183,6 +183,7 @@ function makeAction(kind, label, hint, extra = {}) {
     hint,
     tone: extra.tone || "default",
     disabled: Boolean(extra.disabled),
+    disabledReason: extra.disabledReason || (extra.disabled ? hint || "当前步骤暂不可操作" : ""),
     command: extra.command || null,
     payload: extra.payload || null,
     requiresModal: Boolean(extra.requiresModal),
@@ -201,10 +202,19 @@ function makeAction(kind, label, hint, extra = {}) {
 export function derivePrimaryLoopAction(loopState, opts = {}) {
   const offline = opts.connected === false;
   const finish = (action) => {
-    if (!offline || action.disabled || action.kind === "wait" || action.kind === "none") return action;
+    if (!offline || action.disabled || action.kind === "wait" || action.kind === "none") {
+      if (action.disabled) {
+        return {
+          ...action,
+          disabledReason: action.disabledReason || action.hint || "当前步骤暂不可操作",
+        };
+      }
+      return action;
+    }
     return {
       ...action,
       disabled: true,
+      disabledReason: "Daemon 离线/重连中，连接恢复后可用",
       hint: `${action.hint || ""}${action.hint ? " " : ""}（连接恢复后可用）`.trim(),
     };
   };
@@ -212,6 +222,16 @@ export function derivePrimaryLoopAction(loopState, opts = {}) {
     loopState && (loopState.loop_run_id || loopState.loop) || opts.activeLoopId
   );
   if (!hasActive) {
+    if (opts.collabMode && normalizeCollabMode(opts.collabMode) === "gemini_lead") {
+      return finish(
+        makeAction(
+          "gemini_lead_idle",
+          "Gemini 主导中",
+          "Gemini 提出指令后需在本地确认；切回深度合作以手动启动任务",
+          { disabled: true }
+        )
+      );
+    }
     if (opts.deepLoopEnabled === false) {
       return finish(makeAction("none", "深度合作已禁用", "deep_loop_enabled=false", { disabled: true }));
     }
@@ -416,6 +436,451 @@ export function derivePrimaryLoopAction(loopState, opts = {}) {
       phaseId,
     })
   );
+}
+
+export const PENDING_ACTION_CODES = Object.freeze({
+  ROADMAP_PENDING_APPROVAL: "ROADMAP_PENDING_APPROVAL",
+  ORDER_PENDING_CONFIRM: "ORDER_PENDING_CONFIRM",
+  PHASE_PENDING_ACCEPT: "PHASE_PENDING_ACCEPT",
+  DATA_REQUEST_PENDING: "DATA_REQUEST_PENDING",
+  ESCALATION_PENDING: "ESCALATION_PENDING",
+  DECISION_POINT_PENDING: "DECISION_POINT_PENDING",
+  WORKSPACE_NOT_ALLOWED: "WORKSPACE_NOT_ALLOWED",
+});
+
+function pendingAction(
+  input,
+  { offline = false, offlineReason = "Daemon 离线/重连中，操作将在连接恢复后可用" } = {}
+) {
+  const base = {
+    key: input.key || input.label || "pending",
+    kind: input.kind || "loop_command",
+    label: input.label || "执行",
+    tone: input.tone || "default",
+    command: input.command || null,
+    payload: input.payload || null,
+    modalStep: input.modalStep || null,
+    action_id: input.action_id || null,
+    option_id: input.option_id || null,
+    requiresConfirm: Boolean(input.requiresConfirm),
+    disabled: Boolean(input.disabled),
+    disabledReason: input.disabledReason || "",
+    keepEnabledWhenOffline: Boolean(input.keepEnabledWhenOffline),
+  };
+  if (offline && !base.keepEnabledWhenOffline && !base.disabled) {
+    base.disabled = true;
+    base.disabledReason = base.disabledReason || offlineReason;
+  }
+  return base;
+}
+
+/**
+ * R23 unified pending-action aggregator.
+ * Maps all 7 blocking states into one deterministic top banner + exact orb count.
+ */
+export function collectPendingActions(loopState, opts = {}) {
+  const offline = opts.connected === false || opts.online === false;
+  const offlineReason = "Daemon 离线/重连中，操作将在连接恢复后可用";
+  const hasActive = Boolean(
+    loopState && (loopState.loop_run_id || loopState.loop) || opts.activeLoopId
+  );
+  const blocking = Array.isArray(loopState?.blocking) ? loopState.blocking : [];
+  const codes = new Set(blocking.map((b) => String(b?.code || "")));
+  const roadmap = loopState?.roadmap || null;
+  const phase = pickCurrentPhase(loopState);
+  const phaseId = phase?.phase_id || loopState?.current_phase_id || null;
+  const state = normState(phase?.state || loopState?.loop?.status || "");
+  const items = [];
+  const pushItem = (item) => {
+    if (!item || !item.code) return;
+    const actions = Array.isArray(item.actions) ? item.actions : [];
+    const everyDisabled = actions.length > 0 && actions.every((a) => a.disabled);
+    const disabledReason =
+      item.disabledReason || (everyDisabled ? actions[0]?.disabledReason || "" : "");
+    items.push({
+      key: item.key || item.code,
+      code: item.code,
+      title: item.title || "待确认操作",
+      detail: item.detail || "",
+      nextStep: item.nextStep || "",
+      count: Math.max(1, Number(item.count) || 1),
+      disabledReason,
+      actions,
+    });
+  };
+
+  if (hasActive && roadmap && !(Boolean(roadmap.approved_by_user) || normState(roadmap.status || "") === "APPROVED")) {
+    const task = loopState?.plan_gate_task || null;
+    const verdict = normState(task?.verdict);
+    const reviewState = normState(task?.review_state);
+    const planGateBlocked = verdict === "BLOCK";
+    const planGatePassed = verdict === "PASS" || verdict === "WARN";
+    const planGateStale = verdict === "STALE";
+    const approveDisabledReason = offline
+      ? offlineReason
+      : planGateBlocked
+      ? "Plan Gate 结论为 BLOCK，请先修改路线图并重新审阅"
+      : !planGatePassed
+      ? "请先点击「审方案」并等待 Plan Gate 返回 PASS/WARN"
+      : "";
+    pushItem({
+      key: "ROADMAP_PENDING_APPROVAL",
+      code: PENDING_ACTION_CODES.ROADMAP_PENDING_APPROVAL,
+      title: "路线图待本地审批",
+      detail: `Plan Gate：${verdict || "未返回"}${
+        reviewState ? `（${reviewState}）` : ""
+      }${planGateBlocked ? " · 当前路线图存在阻断问题" : planGateStale ? " · 审阅结论已过期" : planGatePassed ? " · 已通过审阅，等待本地确认放行" : " · 尚未完成审阅"}`,
+      nextStep: planGateBlocked
+        ? "先修改路线图并重新审方案，再批准并放行"
+        : planGatePassed
+        ? "点击「批准并放行」完成本地显式确认"
+        : "点击「审方案」获取 Plan Gate 结论",
+      actions: [
+        pendingAction(
+          {
+            key: "review_plan",
+            label: planGateBlocked || planGateStale ? "重新审方案" : "审方案",
+            tone: !planGatePassed ? "primary" : "default",
+            command: "review_plan",
+            payload: { ...(phaseId ? { phase_id: phaseId } : {}) },
+            disabled: offline || Boolean(reviewState && reviewState !== "PENDING_TRIGGER" && !planGateBlocked && !planGateStale && !planGatePassed),
+            disabledReason: offline ? offlineReason : reviewState && reviewState !== "PENDING_TRIGGER" ? "Plan Gate 审阅中，请等待返回结果" : "",
+          },
+          { offline, offlineReason }
+        ),
+        pendingAction(
+          {
+            key: "approve_and_release",
+            label: "批准并放行",
+            tone: "primary",
+            kind: "open_modal",
+            modalStep: "CONFIRM_PLAN_AND_RELEASE",
+            requiresConfirm: true,
+            disabled: offline || !planGatePassed,
+            disabledReason: approveDisabledReason,
+          },
+          { offline, offlineReason }
+        ),
+      ],
+    });
+  }
+
+  if (hasActive) {
+    const stagedOrder =
+      phase && phase.latest_order && normState(phase.latest_order.status) === "STAGED"
+        ? phase.latest_order
+        : null;
+    const orderPending =
+      codes.has("ORDER_PENDING_USER_CONFIRM") ||
+      ["ORDER_PENDING_CONFIRM", "ORDER_STAGED"].includes(state) ||
+      Boolean(stagedOrder);
+    if (orderPending) {
+      const modeBDisabled = Boolean(opts.modeBDisabled || opts.orderModeBDisabled);
+      const modeBReason =
+        opts.modeBDisabledReason || "Mode B 已关闭，请拆分为 Mode A 或将工单改为 Mode A";
+      const orderId = stagedOrder?.order_id || null;
+      pushItem({
+        key: "ORDER_PENDING_CONFIRM",
+        code: PENDING_ACTION_CODES.ORDER_PENDING_CONFIRM,
+        title: `当前工单待放行${orderId ? ` · ${orderId}` : ""}`,
+        detail: modeBDisabled
+          ? "当前工单需要 Mode B 沙箱放行，但配置中已关闭 Mode B。"
+          : "订单已暂存，尚未写入或执行；必须由本地用户显式确认后才会开始执行。",
+        nextStep: modeBDisabled
+          ? "在高级恢复中改用 Mode A 或重新提交工单"
+          : "点击「放行执行」进行本地确认并开始执行当前工单",
+        actions: [
+          pendingAction(
+            {
+              key: "confirm_order",
+              label: "放行执行",
+              tone: "primary",
+              command: "confirm_order",
+              payload: {
+                user_confirmed: true,
+                ...(orderId ? { order_id: orderId } : {}),
+              },
+              requiresConfirm: true,
+              disabled: offline || modeBDisabled,
+              disabledReason: offline ? offlineReason : modeBDisabled ? modeBReason : "",
+            },
+            { offline, offlineReason }
+          ),
+        ],
+      });
+    }
+
+    const diffAwaiting =
+      codes.has("PHASE_AWAITING_DIFF_GATE_OR_ACCEPTANCE") ||
+      codes.has("PHASE_WAITING_DIFF_GATE") ||
+      ["TESTS_PASSED", "DIFF_GATE_PENDING"].includes(state);
+    const acceptAwaiting =
+      codes.has("PHASE_AWAITING_USER_ACCEPTANCE") || state === "WAIT_USER_ACCEPT";
+    if (diffAwaiting || acceptAwaiting) {
+      const actions = [];
+      if (diffAwaiting) {
+        actions.push(
+          pendingAction(
+            {
+              key: "request_diff_gate",
+              label: state === "DIFF_GATE_PENDING" ? "重新请求审改动" : "审改动",
+              tone: "primary",
+              command: "request_diff_gate",
+              payload: { ...(phaseId ? { phase_id: phaseId } : {}) },
+              disabled: offline,
+              disabledReason: offline ? offlineReason : "",
+            },
+            { offline, offlineReason }
+          )
+        );
+      }
+      if (acceptAwaiting) {
+        const diffBlocked = codes.has("DIFF_GATE_BLOCKED");
+        actions.push(
+          pendingAction(
+            {
+              key: "accept_phase",
+              label: "验收阶段",
+              tone: "primary",
+              kind: "open_modal",
+              modalStep: "CONFIRM_ACCEPT_PHASE",
+              requiresConfirm: true,
+              disabled: offline || diffBlocked,
+              disabledReason: offline
+                ? offlineReason
+                : diffBlocked
+                ? "Diff Gate 结论为 BLOCK，请先打回修正"
+                : "",
+            },
+            { offline, offlineReason }
+          )
+        );
+      }
+      pushItem({
+        key: "PHASE_PENDING_ACCEPT",
+        code: PENDING_ACTION_CODES.PHASE_PENDING_ACCEPT,
+        title: diffAwaiting ? "阶段改动待审阅/验收" : "阶段待人工验收",
+        detail: diffAwaiting
+          ? "本地测试已通过；请先请求 Diff Gate，再进行人工验收。"
+          : "Diff Gate 已完成，请核对 L1/L2/L3、改动统计与警告后验收或打回。",
+        nextStep: diffAwaiting
+          ? "点击「审改动」请求 Diff Gate，通过后点击「验收阶段」"
+          : "点击「验收阶段」逐项核对并本地确认",
+        actions,
+      });
+    }
+
+    const escalationPending =
+      codes.has("PHASE_ESCALATED") ||
+      codes.has("ESCALATED") ||
+      state === "ESCALATED" ||
+      Boolean(loopState?.escalation_bundle_id);
+    if (escalationPending) {
+      pushItem({
+        key: "ESCALATION_PENDING",
+        code: PENDING_ACTION_CODES.ESCALATION_PENDING,
+        title: "阶段已升级，需要恢复决策",
+        detail: "当前阶段已触发升级恢复；请查看诊断包并选择修正工单、重置连错或人工接管。",
+        nextStep: "打开「更多 / 高级」中的升级恢复区块，由本地用户确认恢复动作",
+        actions: [
+          pendingAction(
+            {
+              key: "open_advanced",
+              label: "打开高级恢复",
+              tone: "warn",
+              kind: "open_advanced",
+              keepEnabledWhenOffline: true,
+            },
+            { offline, offlineReason }
+          ),
+        ],
+      });
+    }
+
+    const decisionPoints = Array.isArray(loopState?.decision_points) ? loopState.decision_points : [];
+    const pendingDecisions = decisionPoints.filter((d) =>
+      ["pending", "waiting_user"].includes(String(d?.status || "").toLowerCase())
+    );
+    if (pendingDecisions.length > 0) {
+      for (const d of pendingDecisions) {
+        const did = String(d?.decision_id || d?.title || "decision");
+        pushItem({
+          key: `DECISION_POINT_PENDING:${did}`,
+          code: PENDING_ACTION_CODES.DECISION_POINT_PENDING,
+          title: `重大决策点待确认 · ${String(d?.title || did)}`,
+          detail: String(d?.summary || d?.question || d?.description || "该决策点涉及未来关键走向或后期难以修改的阶段。").slice(0, 220),
+          nextStep: "在主面板「重大决策点」卡片中选择方案并本地确认，或显式授权采用推荐项",
+          actions: [
+            pendingAction(
+              {
+                key: "focus_decisions",
+                label: "查看决策点",
+                tone: "primary",
+                kind: "focus_decisions",
+                keepEnabledWhenOffline: true,
+              },
+              { offline, offlineReason }
+            ),
+          ],
+        });
+      }
+    } else {
+      const pendingDecisionCount = Number(loopState?.pending_decision_count || 0) || 0;
+      if (pendingDecisionCount > 0 || codes.has("DECISION_POINT_PENDING")) {
+        pushItem({
+          key: "DECISION_POINT_PENDING",
+          code: PENDING_ACTION_CODES.DECISION_POINT_PENDING,
+          title: "重大决策点待确认",
+          detail: `有 ${pendingDecisionCount || 1} 个重大决策点等待本地确认。`,
+          nextStep: "查看「重大决策点」卡片并本地选择方案",
+          count: pendingDecisionCount || 1,
+          actions: [
+            pendingAction(
+              {
+                key: "focus_decisions",
+                label: "查看决策点",
+                kind: "focus_decisions",
+                keepEnabledWhenOffline: true,
+              },
+              { offline, offlineReason }
+            ),
+          ],
+        });
+      }
+    }
+  }
+
+  const openActions = Array.isArray(opts.openActions) ? opts.openActions : [];
+  openActions
+    .filter((card) => card && card.kind === "data_request")
+    .forEach((card, idx) => {
+      const detail = card.detail && typeof card.detail === "object" ? card.detail : {};
+      const rawOptions = Array.isArray(card.options) ? card.options : [];
+      const seen = new Set();
+      const actions = [];
+      for (const opt of rawOptions) {
+        const label = typeof opt === "string" ? opt : opt?.label || opt?.id || "确认";
+        const optionId = typeof opt === "string" ? opt : opt?.id || label;
+        const idKey = String(optionId);
+        if (seen.has(idKey)) continue;
+        seen.add(idKey);
+        const lower = idKey.toLowerCase();
+        const isDeny = ["deny", "reject", "拒绝"].includes(lower);
+        actions.push(
+          pendingAction(
+            {
+              key: `data:${optionId}`,
+              label,
+              tone: isDeny ? "warn" : opt?.primary === true || lower === "allow_once" ? "primary" : "default",
+              kind: "resolve_action",
+              action_id: card.id || detail.request_id || null,
+              option_id: optionId,
+              disabled: offline || !(card.id || detail.request_id),
+              disabledReason: offline ? offlineReason : "数据请求卡片缺少 action_id",
+            },
+            { offline, offlineReason }
+          )
+        );
+      }
+      if (!seen.has("allow_once")) {
+        actions.unshift(
+          pendingAction(
+            {
+              key: "data:allow_once",
+              label: "允许本次",
+              tone: "primary",
+              kind: "resolve_action",
+              action_id: card.id || detail.request_id || null,
+              option_id: "allow_once",
+              disabled: offline || !(card.id || detail.request_id),
+              disabledReason: offline ? offlineReason : "数据请求卡片缺少 action_id",
+            },
+            { offline, offlineReason }
+          )
+        );
+      }
+      if (!seen.has("deny") && !seen.has("reject")) {
+        actions.push(
+          pendingAction(
+            {
+              key: "data:deny",
+              label: "拒绝",
+              tone: "warn",
+              kind: "resolve_action",
+              action_id: card.id || detail.request_id || null,
+              option_id: "deny",
+              disabled: offline || !(card.id || detail.request_id),
+              disabledReason: offline ? offlineReason : "数据请求卡片缺少 action_id",
+            },
+            { offline, offlineReason }
+          )
+        );
+      }
+      const detailParts = [];
+      if (detail.purpose) detailParts.push(`用途：${String(detail.purpose).slice(0, 140)}`);
+      if (detail.reason) detailParts.push(`原因：${String(detail.reason).slice(0, 140)}`);
+      if (detail.targets_summary) detailParts.push(`范围：${String(detail.targets_summary).slice(0, 180)}`);
+      pushItem({
+        key: `DATA_REQUEST_PENDING:${card.id || detail.request_id || idx}`,
+        code: PENDING_ACTION_CODES.DATA_REQUEST_PENDING,
+        title: String(card.title || "Gemini 请求读取数据"),
+        detail: detailParts.join("；") || "Gemini 发起 request_more_data 请求，需要本地用户在本悬浮窗批准或拒绝。",
+        nextStep: "点击「允许本次」「本会话同范围允许」或「拒绝」；不会自动扩大授权范围",
+        actions,
+      });
+    });
+
+  const workspaceView = opts.workspaceView || null;
+  if (workspaceView && typeof workspaceView === "object") {
+    const wsPath = typeof workspaceView.path === "string" ? workspaceView.path.trim() : "";
+    const wsStatus = String(workspaceView.status || "");
+    const notAllowed =
+      !workspaceView.allowed &&
+      wsPath &&
+      (Boolean(workspaceView.canConfirm) ||
+        workspaceView.reason_code === "WORKSPACE_NOT_ALLOWED" ||
+        workspaceView.reason_code === "WORKSPACE_TOO_BROAD" ||
+        wsStatus === "path_missing" ||
+        wsStatus === "can_add");
+    if (notAllowed) {
+      const disabled = !workspaceView.canConfirm || offline;
+      const disabledReason =
+        workspaceView.disabledReason ||
+        (offline ? offlineReason : "当前工作区不可加入白名单");
+      pushItem({
+        key: "WORKSPACE_NOT_ALLOWED",
+        code: PENDING_ACTION_CODES.WORKSPACE_NOT_ALLOWED,
+        title: "当前会话工作区未加入白名单",
+        detail: `目录：${wsPath} · 状态：${workspaceView.label || wsStatus || "未放行"}${
+          workspaceView.reason_message ? ` · ${workspaceView.reason_message}` : ""
+        }`,
+        nextStep: workspaceView.canConfirm && !offline
+          ? "点击「加入白名单」在本机弹窗中确认放行该目录"
+          : disabledReason || "请处理工作区路径或配置后重试",
+        actions: [
+          pendingAction(
+            {
+              key: "workspace_add_current",
+              label: workspaceView.actionLabel || "将当前工作区加入白名单",
+              tone: "primary",
+              kind: "workspace_add",
+              requiresConfirm: true,
+              disabled,
+              disabledReason,
+            },
+            { offline, offlineReason }
+          ),
+        ],
+      });
+    }
+  }
+
+  const count = items.reduce((sum, item) => sum + (Number(item.count) || 1), 0);
+  const byCode = {};
+  for (const item of items) {
+    byCode[item.code] = (byCode[item.code] || 0) + (Number(item.count) || 1);
+  }
+  return { items, count, byCode, codes: Object.keys(byCode) };
 }
 
 /**
@@ -962,6 +1427,51 @@ export function computeR32PanelRect({ x = 0, y = 0, size = {}, viewport = {}, ma
   return { left, width, bottom, height: finalHeight, maxHeight: avail, placement: "above", maximized: false };
 }
 
+export function normalizeCollabMode(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (raw === "gemini_lead" || raw === "gemini-lead" || raw === "gemini lead" || raw === "lead") {
+    return "gemini_lead";
+  }
+  if (raw === "deep") return "deep";
+  return "daily";
+}
+
+export function planCollabModeSelect({
+  targetMode,
+  currentMode = "daily",
+  deepLoopEnabled = true,
+  loopHasActive = false,
+  killSwitchActive = false,
+  draftText = "",
+  loopRunning = false,
+} = {}) {
+  const target = normalizeCollabMode(targetMode);
+  const current = normalizeCollabMode(currentMode);
+  if (target === current) {
+    return { action: "noop", mode: current, fromMode: current, command: null, payload: null };
+  }
+  if (target === "gemini_lead") {
+    return {
+      action: "enter_gemini_lead",
+      mode: "gemini_lead",
+      command: "set_collab_mode",
+      payload: { mode: "gemini_lead" },
+      openDrawer: false,
+      closeDrawer: true,
+      fromMode: current,
+    };
+  }
+  const plan = planDeepSwitchToggle({
+    enabled: target === "deep",
+    deepLoopEnabled,
+    loopHasActive,
+    killSwitchActive,
+    draftText,
+    loopRunning,
+  });
+  return { ...plan, fromMode: current };
+}
+
 export function planDeepSwitchToggle({
   enabled = false,
   deepLoopEnabled = true,
@@ -1026,4 +1536,59 @@ export function planDeepSwitchToggle({
     payload: { mode: "daily" },
     keepLoopRunning: Boolean(loopRunning || loopHasActive),
   };
+}
+
+export const FORK_SNAPSHOT_SIX_FIELDS = Object.freeze([
+  ["original_goal", "原始目标"],
+  ["completed_work", "已完成工作"],
+  ["key_decisions_and_rejected", "关键决策与已否决方案"],
+  ["important_files", "重要文件"],
+  ["open_issues", "未决问题"],
+  ["prior_advice_and_resolution", "既往建议与处理"],
+]);
+
+function formatForkValue(value) {
+  if (value == null) return "（未填写）";
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => formatForkValue(item)).filter(Boolean);
+    return parts.length ? parts.join("；") : "（未填写）";
+  }
+  if (typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch (e) {
+      return String(value);
+    }
+  }
+  const text = String(value).trim();
+  return text || "（未填写）";
+}
+
+export function formatForkSnapshotSixFields(snapshot) {
+  const src = snapshot && typeof snapshot === "object" ? snapshot : {};
+  let payload =
+    src.payload && typeof src.payload === "object"
+      ? src.payload
+      : src.summary6 && typeof src.summary6 === "object"
+        ? src.summary6
+        : src.snapshot && src.snapshot.payload && typeof src.snapshot.payload === "object"
+          ? src.snapshot.payload
+          : {};
+  if (typeof payload === "string") {
+    try {
+      const parsed = JSON.parse(payload);
+      payload = parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      payload = {};
+    }
+  }
+  const lines = FORK_SNAPSHOT_SIX_FIELDS.map(
+    ([key, label]) => `${label}：${formatForkValue(payload[key])}`
+  );
+  const id = src.fork_snapshot_id || src.snapshot_id || src.snapshot?.snapshot_id || "";
+  const sourceType = src.source_type || src.snapshot?.source_type || "";
+  if (id || sourceType) {
+    lines.unshift(`快照：${id || "-"}${sourceType ? ` · 类型 ${sourceType}` : ""}`);
+  }
+  return lines.join("\n");
 }

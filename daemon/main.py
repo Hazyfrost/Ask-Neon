@@ -182,6 +182,12 @@ from daemon.db import (
     OptimisticLockError,
     RecordNotFoundError,
 )
+from daemon.fact_gate import (
+    FactGateError,
+    FactGateService,
+    build_fact_correction_prompt,
+)
+from daemon.fact_checker import extract_runtime_facts, lint_advisory_response
 from daemon.fork_engine import (
     ForkEngine,
     ForkError,
@@ -192,11 +198,26 @@ from daemon.fork_engine import (
 from daemon.git_context import GitContextBuilder
 from daemon.hook_filter import HookFilter, HookFilterError
 from daemon.loop_executor import LoopExecutor
+from daemon.advisor_lead import AdvisorHubError, AdvisorLeadManager, discover_hub_runtime
+from daemon.directive_store import DirectiveError, DirectiveStore, normalize_collab_mode
 from daemon.loop_orchestrator import LoopError, LoopOrchestrator
 from daemon.loop_store import LoopStore
 from daemon.loop_workspace import LoopWorkspace
 from daemon.memory_store import MemoryNotFoundError, MemoryStore, MemoryValidationError
+from daemon.model_policy import build_model_policy
 from daemon.overlay_hub import OverlayHub, now_iso as overlay_now_iso
+from daemon import panel_console
+from daemon.project_context import (
+    ProjectContextError,
+    collect_submitted_files,
+    load_file_index,
+    normalize_file_manifest,
+)
+from daemon.planning_indexer import (
+    PlanningIndexError,
+    planning_freshness,
+    sync_planning_docs,
+)
 from daemon.turn_scheduler import (
     AUTO_CONNECT_BACKOFF_SECONDS,
     DEFAULT_CANCEL_BARRIER_TIMEOUT_SECONDS,
@@ -739,6 +760,7 @@ class PushBody(StrictModel):
     intent: str = ""
     question: str = ""
     changed_files: list[str] = Field(default_factory=list)
+    file_manifest: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PullBody(StrictModel):
@@ -758,6 +780,7 @@ class ShadowPushBody(StrictModel):
     intent: str = ""
     question: str = ""
     changed_files: list[str] = Field(default_factory=list)
+    file_manifest: list[dict[str, Any]] = Field(default_factory=list)
     force: bool = False
 
 
@@ -801,8 +824,22 @@ class PausedBody(StrictModel):
     paused_writes: bool | None = None
 
 
+class PlanningSyncBody(StrictModel):
+    workspace_path: str
+    mode: str = "check"
+    expected_sha256: str | None = None
+
+
 class WorkspaceAddBody(StrictModel):
     path: str
+
+
+class WorkspaceAddCurrentBody(StrictModel):
+    advisor_session_id: str | None = None
+    ag_session_id: str | None = None
+    expected_workspace_path: str | None = None
+    user_confirmed: bool = False
+    client_action_id: str | None = None
 
 
 class WorkspaceRemoveBody(StrictModel):
@@ -828,6 +865,21 @@ class RevokeBody(StrictModel):
 class SessionModeBody(StrictModel):
     mode: str | None = None
     collab_mode: str | None = None
+
+
+class ClaimDirectiveBody(StrictModel):
+    claimedAt: str | None = None
+
+
+class ReportDirectiveBody(StrictModel):
+    status: str
+    code: str | None = None
+    summary: str = ""
+    modifiedPaths: list[str] | None = None
+
+
+class RejectDirectiveBody(StrictModel):
+    reason: str = ""
 
 
 class LoopStartBody(StrictModel):
@@ -1028,6 +1080,20 @@ class LoopPlanReviewDecisionBody(StrictModel):
     decision_note: str = ""
 
 
+class LoopDecisionResolveBody(StrictModel):
+    option_id: str
+    rationale: str = ""
+    reason: str = ""
+    user_confirmed: bool = False
+    client_action_id: str | None = None
+    roadmap_version: int | None = None
+
+
+class LoopDecisionAutoRecommendBody(StrictModel):
+    user_confirmed: bool = False
+    client_action_id: str | None = None
+
+
 class AgentControlBody(StrictModel):
     action: str
     category: str = "auto"
@@ -1042,11 +1108,28 @@ class AgentControlBody(StrictModel):
     expected_version: int | str | None = None
     expected_snapshot_hash: str | None = None
     session_id: str | None = None
+    file_manifest: list[dict[str, Any]] | None = None
     conversation_authorized: bool = False
     authorization_summary: str = ""
     # Rejected explicitly with 403 REMOTE_MUTATION_FORBIDDEN by AgentControl.
     user_confirmed: bool | None = None
     auto_approved: bool | None = None
+
+
+class FactGateBody(StrictModel):
+    action: str
+    workspace_path: str = ""
+    workspace_id: str = ""
+    advisor_session_id: str | None = None
+    ag_session_id: str | None = None
+    task_id: str | None = None
+    gate_id: str | None = None
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    dispatch: bool = True
+    no_factual_conflict: bool = False
+    confirmation_text: str = ""
+    revised_plan_summary: str = ""
 
 
 class LoopShadowApplyBody(StrictModel):
@@ -1160,6 +1243,7 @@ _TURN_INJECT_ONLY_TIMEOUT_S = 12.0
 _TURN_STREAM_IDLE_TIMEOUT_S = 120.0
 _TURN_STOP_TIMEOUT_S = 5.0
 _TURN_TERMINAL_LIMIT = 512
+DAEMON_BUILD_ID = "0.3.0+r42"
 
 
 _SAFE_READONLY_REMOTE_TOOLS = frozenset(
@@ -1167,16 +1251,69 @@ _SAFE_READONLY_REMOTE_TOOLS = frozenset(
         "get_review_inbox",
         "get_review_package",
         "read_workspace_file",
-        "request_more_data",
         "get_data_request_status",
         "loop_read_op",
+        "list_planning_docs",
+        "get_project_context",
+        "search_workspace",
+        "get_boss_facts",
     }
 )
 _WRITE_REMOTE_TOOLS = frozenset(
-    {"submit_verdict", "session_fork_snapshot", "project_memory_op", "loop_write_op"}
+    {
+        "write_planning_doc",
+        "request_more_data",
+        "submit_verdict",
+        "session_fork_snapshot",
+        "project_memory_op",
+        "loop_write_op",
+        "propose_ag_directive",
+    }
 )
 _MAX_PERMISSION_RULES = 200
 _PERMISSION_POLICY_FILENAME = "permission_policy.json"
+_PERMISSION_CARD_TTL_S = 120.0
+_PERMISSION_PROMPT_DEDUP_WINDOW_S = 30.0
+_PERMISSION_CLICK_FAIL_THRESHOLD = 3
+_PERMISSION_BREAKER_COOLDOWN_S = 60.0
+_PERMISSION_PROMPT_TEXT_RE = re.compile(
+    r"(要允许|是否允许|允许.{0,40}(?:使用|调用|访问)|allow\s+gemini\s+to\s+(?:use|call|access)|permission\s+(?:to\s+)?(?:use|call|access))",
+    re.I,
+)
+_PERMISSION_QUESTION_LABEL_RE = re.compile(
+    r"(要允许|是否允许|允许.{0,40}(?:使用|调用|访问)|allow\s+gemini\s+to\s+(?:use|call|access)|\?\s*$|？\s*$)",
+    re.I,
+)
+
+
+def _looks_like_permission_prompt_text(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text or len(text) > 2500:
+        return False
+    if not _PERMISSION_PROMPT_TEXT_RE.search(text):
+        return False
+    has_allow = bool(re.search(r"(允许|allow|approve|同意|确认)", text, re.I))
+    has_deny = bool(re.search(r"(拒绝|不允许|deny|disallow|block|cancel|取消)", text, re.I))
+    return has_allow and has_deny
+
+
+def _is_permission_question_label(value: Any) -> bool:
+    label = str(value or "").strip()
+    if not label:
+        return False
+    return bool(_PERMISSION_QUESTION_LABEL_RE.search(label))
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
 
 
 def _normalize_tool_name(raw: Any) -> str:
@@ -1293,6 +1430,7 @@ class AdvisorDaemon:
         self.snapshot_manager = SnapshotManager(config)
         self.git_context = GitContextBuilder(config, self.snapshot_manager)
         self.memory_store = MemoryStore(self.db, config)
+        self.fact_gate = FactGateService(self)
         self.fork_engine = ForkEngine(self.db, self.snapshot_manager, config)
         self.verdict_validator = VerdictValidator(self.db, self.snapshot_manager)
         self.op_lock = threading.RLock()
@@ -1312,6 +1450,8 @@ class AdvisorDaemon:
             state_path=self.home_dir / "remote_oauth_state.json",
         )
         self.kill_switch = self.remote_auth.kill_switch
+        self.directive_store = DirectiveStore(self.db)
+        self.advisor_lead = AdvisorLeadManager(self)
         self.tunnel_manager = tunnel_manager or TunnelManager(
             local_port=config.local_port,
             remote_port=config.remote_port,
@@ -1396,6 +1536,9 @@ class AdvisorDaemon:
         self._permission_lock = threading.RLock()
         self._permission_rules: dict[str, dict[str, Any]] = {}
         self._permission_pending: dict[str, dict[str, Any]] = {}
+        self._permission_failures: dict[str, list[float]] = {}
+        self._permission_breaker_until: dict[str, float] = {}
+        self._permission_turn_wait: dict[str, dict[str, Any]] = {}
         self._load_permission_policy()
         self._data_request_lock = threading.RLock()
         self._data_requests: dict[str, dict[str, Any]] = {}
@@ -1463,6 +1606,170 @@ class AdvisorDaemon:
         rows = self.db.list_events(boot_id=self.boot_id, after_seq=0, limit=10000)
         return int(rows[-1]["seq"]) if rows else 0
 
+    def _advisor_lead_status_for(
+        self,
+        session: Mapping[str, Any] | None = None,
+        *,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        manager = getattr(self, "advisor_lead", None)
+        if manager is None:
+            return None
+        try:
+            return manager.get_status(session, workspace_id=workspace_id)
+        except Exception:
+            return None
+
+    def _update_session_collab_mode_local(
+        self, advisor_session_id: str, collab_mode: str
+    ) -> dict[str, Any] | None:
+        for _ in range(3):
+            current = self.db.get_session(str(advisor_session_id))
+            if current is None:
+                return None
+            try:
+                return self.db.update_session_fields(
+                    str(advisor_session_id),
+                    expected_version=int(current.get("version") or 1),
+                    collab_mode=collab_mode,
+                )
+            except OptimisticLockError:
+                continue
+            except Exception:
+                return self.db.get_session(str(advisor_session_id))
+        return self.db.get_session(str(advisor_session_id))
+
+    def _publish_collab_mode_changed(
+        self,
+        session: Mapping[str, Any],
+        previous_mode: str,
+        *,
+        reason: str,
+    ) -> None:
+        adv_sid = str(session.get("advisor_session_id") or "")
+        if not adv_sid:
+            return
+        try:
+            self._overlay_publish(
+                {
+                    "type": "collab_mode_changed",
+                    "step": "collab_mode_changed",
+                    "advisor_session_id": adv_sid,
+                    "ag_session_id": session.get("ag_session_id"),
+                    "collab_mode": normalize_collab_mode(
+                        session.get("collab_mode") or "daily"
+                    ),
+                    "previous_mode": previous_mode,
+                    "reason": reason,
+                    "advisor_lead": self._advisor_lead_status_for(session),
+                },
+                target_session_id=adv_sid,
+            )
+        except Exception:
+            pass
+
+    def _register_lead_fork_best_effort(
+        self,
+        parent_ag_session_id: str,
+        fork_ag_session_id: str,
+        workspace_path: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            manager = getattr(self, "advisor_lead", None)
+            if manager is None:
+                return {"registered": False, "reason": "unavailable"}
+            parent_ag = str(parent_ag_session_id or "").strip()
+            fork_ag = str(fork_ag_session_id or "").strip()
+            if not parent_ag or not fork_ag or parent_ag == fork_ag:
+                return {"registered": False, "reason": "invalid_session"}
+            parent = self.db.get_session_by_ag(parent_ag)
+            fork = self.db.get_session_by_ag(fork_ag)
+            if parent is None or fork is None:
+                return {"registered": False, "reason": "session_not_found"}
+            res = manager.register_fork(parent, fork, workspace_path=workspace_path)
+            if isinstance(res, dict) and res.get("registered"):
+                updated = self._update_session_collab_mode_local(
+                    str(fork.get("advisor_session_id") or ""), "gemini_lead"
+                )
+                if updated is not None:
+                    self._publish_collab_mode_changed(
+                        updated, "daily", reason="LEAD_FORK_REGISTERED"
+                    )
+                    try:
+                        self.emit_event(
+                            "advisor_lead_fork_registered",
+                            {
+                                "parent_ag_session_id": parent_ag,
+                                "fork_ag_session_id": fork_ag,
+                                "workspace_id": res.get("workspace_id"),
+                                "scope_session_ids": res.get("scope_session_ids"),
+                            },
+                            workspace_id=res.get("workspace_id"),
+                            advisor_session_id=str(fork.get("advisor_session_id") or "") or None,
+                        )
+                    except Exception:
+                        pass
+                res = {**res, "collab_mode": "gemini_lead"}
+            return res if isinstance(res, dict) else {"registered": False}
+        except Exception:
+            return {"registered": False, "reason": "exception"}
+
+    def handle_advisor_directive_op(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        origin_surface: str = "local_bridge",
+    ) -> dict[str, Any]:
+        manager = getattr(self, "advisor_lead", None)
+        if manager is None:
+            raise ApiError(503, "ADVISOR_UNAVAILABLE", "advisor lead manager is not initialized")
+        if not isinstance(payload, Mapping):
+            raise ApiError(400, "INVALID_REQUEST", "payload must be an object")
+        resolved = None
+        ws_id = None
+        ws_raw = payload.get("workspace_path") or payload.get("workspacePath")
+        if isinstance(ws_raw, str) and ws_raw.strip():
+            try:
+                resolved, ws_id = self._resolve_workspace(ws_raw.strip())
+            except ApiError:
+                raise
+            except Exception as exc:
+                raise ApiError(400, "INVALID_WORKSPACE", str(exc)) from exc
+        try:
+            result = manager.handle_directive_op(
+                payload,
+                origin_surface=origin_surface,
+                resolved_workspace=resolved,
+                canonical_workspace_id=ws_id,
+            )
+        except DirectiveError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+        except AdvisorHubError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+        try:
+            if isinstance(result, dict) and isinstance(result.get("directive"), Mapping):
+                directive = result["directive"]
+                adv_sid = str(directive.get("advisor_session_id") or "")
+                if not adv_sid:
+                    ag_sid = str(directive.get("sessionId") or "")
+                    sess = self.db.get_session_by_ag(ag_sid) if ag_sid else None
+                    adv_sid = str((sess or {}).get("advisor_session_id") or "")
+                if adv_sid:
+                    sess = self.db.get_session(adv_sid)
+                    self._overlay_publish(
+                        {
+                            "type": "advisor_directive_pending",
+                            "advisor_session_id": adv_sid,
+                            "ag_session_id": (sess or {}).get("ag_session_id"),
+                            "directive": directive,
+                            "advisor_lead": self._advisor_lead_status_for(sess),
+                        },
+                        target_session_id=adv_sid,
+                    )
+        except Exception:
+            pass
+        return result
+
     def build_auth_ok_message(self) -> dict[str, Any]:
         with self.op_lock:
             sessions = self.list_sessions_payload()["sessions"]
@@ -1490,6 +1797,7 @@ class AdvisorDaemon:
                 "ephemeral_chat_mode": self.config.ephemeral_chat_mode,
                 "tunnel_idle_timeout_minutes": self.config.tunnel_idle_timeout_minutes,
                 "paused_writes": self.kill_switch.is_paused(),
+                "advisor_lead": self._advisor_lead_status_for(active),
                 "bundle_version": _overlay_bundle_version(),
                 "server_time": _utc_server_time(),
             }
@@ -1529,6 +1837,7 @@ class AdvisorDaemon:
                 "ephemeral_chat_mode": self.config.ephemeral_chat_mode,
                 "tunnel_idle_timeout_minutes": self.config.tunnel_idle_timeout_minutes,
                 "paused_writes": self.kill_switch.is_paused(),
+                "advisor_lead": self._advisor_lead_status_for(active),
             }
 
     def _enrich_task_payload(
@@ -2809,6 +3118,84 @@ class AdvisorDaemon:
             if isinstance(bubble, dict):
                 self._persist_overlay_bubble_db(advisor_session_id, bubble)
 
+    def _advisory_runtime_facts(self) -> dict[str, Any]:
+        patch_raw: dict[str, Any] = {}
+        watcher = getattr(self, "patch_watcher", None)
+        if watcher is not None:
+            try:
+                status = watcher.get_status()
+                if isinstance(status, dict):
+                    patch_raw = status
+            except Exception:
+                patch_raw = {}
+        if not patch_raw.get("state") and getattr(self, "_started", False):
+            try:
+                raw = self.get_patch_status()
+                if isinstance(raw, dict):
+                    patch_raw = raw
+            except Exception:
+                patch_raw = {}
+        paused: bool | None = None
+        try:
+            kill_switch = getattr(self, "kill_switch", None)
+            if kill_switch is not None and hasattr(kill_switch, "is_paused"):
+                paused = bool(kill_switch.is_paused())
+        except Exception:
+            paused = None
+        return extract_runtime_facts(patch_raw, paused_writes=paused)
+
+    def _compute_fact_warnings(
+        self, advisor_session_id: str | None, turn_id: str | None, answer_text: str
+    ) -> list[dict[str, Any]]:
+        if not isinstance(answer_text, str) or not answer_text.strip():
+            return []
+        sid = str(advisor_session_id or "").strip()
+        session: dict[str, Any] | None = None
+        db = getattr(self, "db", None)
+        if db is not None and sid:
+            try:
+                loaded = db.get_session(sid)
+                if isinstance(loaded, dict):
+                    session = loaded
+            except Exception:
+                session = None
+        workspace_id = str((session or {}).get("workspace_id") or "").strip()
+        workspace_path = str((session or {}).get("workspace_path") or "").strip() or None
+        corpus = ""
+        buffer = getattr(self, "_remote_tool_evidence", None)
+        if buffer is not None and workspace_id and hasattr(buffer, "recent_text"):
+            try:
+                corpus = str(buffer.recent_text(workspace_id, advisor_session_id=sid) or "")
+            except Exception:
+                corpus = ""
+        warnings = lint_advisory_response(
+            answer_text,
+            runtime_facts=self._advisory_runtime_facts(),
+            tool_evidence_corpus=corpus,
+            workspace_root=workspace_path,
+        )
+        if warnings:
+            try:
+                audit_ws = workspace_id
+                if not audit_ws:
+                    audit_getter = getattr(self, "_audit_workspace_id", None)
+                    if callable(audit_getter):
+                        audit_ws = str(audit_getter() or "")
+                self.log(
+                    audit_ws or "workspace_unknown",
+                    "fact_check",
+                    "advisory_fact_warnings",
+                    {
+                        "turn_id": str(turn_id or "")[:120],
+                        "count": len(warnings),
+                        "codes": sorted({str(item.get("code") or "") for item in warnings}),
+                    },
+                    advisor_session_id=sid or None,
+                )
+            except Exception:
+                pass
+        return warnings
+
     def _overlay_add_action(
         self,
         advisor_session_id: str | None,
@@ -3157,6 +3544,7 @@ class AdvisorDaemon:
                 "server_time": _utc_server_time(),
                 "paused_writes": self.kill_switch.is_paused(),
                 "collab_mode": collab_mode,
+                "advisor_lead": self._advisor_lead_status_for(active),
                 "active_loop_id": active_loop_id,
                 "deep_loop_enabled": bool(getattr(self.config, "deep_loop_enabled", True)),
                 "loop_state": loop_state,
@@ -3166,6 +3554,10 @@ class AdvisorDaemon:
                 "shell_visible": bool(shell_state.get("visible")),
                 "overlay_patch": self.get_patch_status(),
                 "unread_state": self._overlay_unread_snapshot(sid if isinstance(sid, str) else None),
+                "workspace_info": self.resolve_session_workspace_info(
+                    sid if isinstance(sid, str) else None,
+                    active.get("ag_session_id") if isinstance(active, dict) else None,
+                ),
             }
 
     def build_bridge_ready_message(self) -> dict[str, Any]:
@@ -3256,6 +3648,9 @@ class AdvisorDaemon:
                 session["workspace_path"], parent_ag.strip(), ag_id
             )
             fork_snapshot_id = result.get("fork_snapshot_id") or fork_snapshot_id
+            self._register_lead_fork_best_effort(
+                parent_ag.strip(), ag_id, session.get("workspace_path")
+            )
         except Exception as exc:
             try:
                 fallback_snap = self.fork_engine.get_fork_snapshot(
@@ -3352,22 +3747,33 @@ class AdvisorDaemon:
         task_id = str(task.get("task_id") or "")
         stage = str(task.get("stage") or "review")
         snap = str(task.get("snapshot_hash") or "")[:12]
+        reality_suffix = (
+            " 必读纪律：提出任何新文件、IPC、接口、符号、字段或状态机前，必须先通过 "
+            "get_project_context / search_workspace / read_workspace_file 核实本地仓内已有实现与 "
+            "docs/planning/ 文档；未经本轮工具核实的符号、通道、字段、文件路径、数值门槛/预算、"
+            "运行态结论（如 patched/running/版本/开关状态）与日期，均不得写成确定性结论或施工指令，必须标注 [待本地核实]；"
+            "事实源优先级：本轮实时运行态与工具返回源码 > docs/planning/* > requirements.md（历史描述可能过期）> 聊天历史（禁止沿用旧数字与旧判断）；"
+            "若收到结构化《事实纠错单》或实时 fact_warnings 中的 STATUS_CONFLICT，必须先逐条确认纠错并提交修订后的无冲突方案，否则不得下发实现指令。"
+        )
         if mode == "shadow":
             return (
                 f"/ag-advisor @antigravity-gemini-advisor-remote 影子预审 task {task_id}"
                 f"（stage {stage}，snapshot {snap}）。请调用 get_review_package 读取任务包并快速给出"
                 "风险提示，完成后调用 submit_verdict（必须带 user_confirmed=true）。"
+                + reality_suffix
             )
         if mode == "deep":
             return (
                 f"/ag-advisor @antigravity-gemini-advisor-remote 深度审阅 task {task_id}"
                 f"（stage {stage}，snapshot {snap}）。请调用 get_review_package 读取任务包，重点检查架构、"
                 "边界条件、回归风险与安全约束，并调用 submit_verdict（必须带 user_confirmed=true）。"
+                + reality_suffix
             )
         return (
             f"/ag-advisor @antigravity-gemini-advisor-remote 审阅 task {task_id}"
             f"（stage {stage}，snapshot {snap}）。请调用 get_review_package 读取任务包并按 /ag-advisor "
             "流程调用 submit_verdict（必须带 user_confirmed=true）。"
+            + reality_suffix
         )
 
     def _ensure_turn_state(self) -> None:
@@ -3520,6 +3926,74 @@ class AdvisorDaemon:
             db.update_turn_queue(turn_id, state=state, **fields)
         except Exception:
             pass
+
+    def _reconcile_turn_queue_for_bridge_event(
+        self,
+        sid: str,
+        ag_id: Any,
+        turn_id: Any,
+        payload: dict[str, Any] | None = None,
+        *,
+        state: str = "ACTIVE",
+    ) -> bool:
+        if not isinstance(sid, str) or not sid or not isinstance(turn_id, str) or not turn_id.strip():
+            return False
+        self._ensure_turn_state()
+        tid = turn_id.strip()
+        final_state = state if state in ("COMPLETE", "FAILED", "INTERRUPTED") else "ACTIVE"
+        db = getattr(self, "db", None)
+        existing_row = None
+        if db is not None and hasattr(db, "get_turn_queue"):
+            try:
+                existing_row = db.get_turn_queue(tid)
+            except Exception:
+                existing_row = None
+        reconciled_ids = getattr(self, "_reconciled_turn_queue_ids", None)
+        if not isinstance(reconciled_ids, set):
+            reconciled_ids = set()
+            self._reconciled_turn_queue_ids = reconciled_ids
+        with self._turn_lock:
+            active = getattr(self, "_active_turn", None)
+            active_match = isinstance(active, dict) and active.get("turn_id") == tid
+            queued_match = any(
+                isinstance(item, dict) and item.get("turn_id") == tid
+                for item in (getattr(self, "_turn_queue", []) or [])
+            )
+            if active_match or queued_match or (existing_row is not None and tid not in reconciled_ids):
+                return False
+            if existing_row is not None and tid in reconciled_ids:
+                self._update_turn_queue_state(
+                    tid,
+                    final_state,
+                    completed_at=overlay_now_iso() if final_state != "ACTIVE" else None,
+                )
+                return True
+            seq = self._next_queue_seq_locked()
+            entry = {
+                "turn_id": tid,
+                "advisor_session_id": sid,
+                "ag_session_id": str(ag_id or (payload or {}).get("ag_session_id") or sid).strip() or sid,
+                "queue_seq": seq,
+                "request_id": (payload or {}).get("request_id")
+                if isinstance((payload or {}).get("request_id"), str)
+                else None,
+                "task_id": (payload or {}).get("task_id")
+                if isinstance((payload or {}).get("task_id"), str)
+                else None,
+                "payload_base": {
+                    "reconciled_from_bridge_event": True,
+                    "turn_id": tid,
+                },
+            }
+            reconciled_ids.add(tid)
+        self._persist_turn_queue_entry(
+            entry,
+            final_state,
+            created_at=overlay_now_iso(),
+            dispatched_at=overlay_now_iso() if final_state == "ACTIVE" else None,
+            completed_at=overlay_now_iso() if final_state != "ACTIVE" else None,
+        )
+        return True
 
     def _restore_turn_queue_from_db(self) -> None:
         db = getattr(self, "db", None)
@@ -4134,17 +4608,26 @@ class AdvisorDaemon:
                 if isinstance(sid, str) and sid
                 else {}
             )
-        if ui_prefs:
-            if isinstance(session, dict):
-                if not ui_prefs.get("model") and session.get("preferred_model"):
-                    ui_prefs["model"] = session.get("preferred_model")
-                if not ui_prefs.get("thinking") and session.get("preferred_thinking"):
-                    ui_prefs["thinking"] = session.get("preferred_thinking")
-            payload["ui_prefs"] = ui_prefs
-            if ui_prefs.get("model"):
-                payload["requested_model"] = ui_prefs["model"]
-            if ui_prefs.get("thinking"):
-                payload["requested_thinking"] = ui_prefs["thinking"]
+        if isinstance(session, dict):
+            if not ui_prefs.get("model") and session.get("preferred_model"):
+                ui_prefs["model"] = session.get("preferred_model")
+            if not ui_prefs.get("thinking") and session.get("preferred_thinking"):
+                ui_prefs["thinking"] = session.get("preferred_thinking")
+        policy_state = self._gemini_ui_state_payload(sid) if sid else {}
+        model_policy = build_model_policy(
+            policy_state,
+            config=getattr(self, "config", None),
+            explicit_model=ui_prefs.get("model") or None,
+            explicit_thinking=ui_prefs.get("thinking") or None,
+        )
+        ui_prefs["model"] = model_policy.get("target_model")
+        ui_prefs["thinking"] = model_policy.get("target_thinking")
+        payload["ui_prefs"] = ui_prefs
+        payload["model_policy"] = model_policy
+        if ui_prefs.get("model"):
+            payload["requested_model"] = ui_prefs["model"]
+        if ui_prefs.get("thinking"):
+            payload["requested_thinking"] = ui_prefs["thinking"]
         entry: dict[str, Any] = {
             "turn_id": self._new_turn_id_locked(),
             "advisor_session_id": sid,
@@ -5637,6 +6120,434 @@ class AdvisorDaemon:
     def _permission_pending_key(sid: str, request_id: str) -> str:
         return f"{sid}:{request_id}"
 
+    def _ensure_permission_state(self) -> None:
+        if getattr(self, "_permission_lock", None) is None:
+            self._permission_lock = threading.RLock()
+        if not hasattr(self, "_permission_pending"):
+            self._permission_pending = {}
+        if not hasattr(self, "_permission_failures"):
+            self._permission_failures = {}
+        if not hasattr(self, "_permission_breaker_until"):
+            self._permission_breaker_until = {}
+        if not hasattr(self, "_permission_turn_wait"):
+            self._permission_turn_wait = {}
+
+    def _permission_fingerprint(
+        self,
+        sid: str,
+        chat_url: Any,
+        tool_name: str,
+        buttons: list[dict[str, str]] | None,
+        provided: Any = None,
+    ) -> str:
+        fp = str(provided or "").strip()[:240]
+        if fp:
+            return fp
+        labels = "|".join(
+            sorted(
+                f"{item.get('kind', '')}:{item.get('label', '')}"
+                for item in (buttons or [])
+                if isinstance(item, dict)
+            )
+        )
+        raw = f"{sid}|{tool_name}|{labels}|{str(chat_url or '').strip()}"
+        return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:24]
+
+    def _permission_current_turn_id(
+        self, sid: str, payload: dict[str, Any] | None = None
+    ) -> str | None:
+        raw = (payload or {}).get("turn_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()[:120]
+        try:
+            self._ensure_turn_state()
+            active = self._active_turn_snapshot()
+        except Exception:
+            active = None
+        if isinstance(active, dict):
+            if str(active.get("advisor_session_id") or "") == sid or str(
+                active.get("ag_session_id") or ""
+            ) == sid:
+                tid = active.get("turn_id")
+                if isinstance(tid, str) and tid.strip():
+                    return tid.strip()[:120]
+        return None
+
+    def _permission_breaker_remaining(self, key: str, now_ts: float | None = None) -> float:
+        self._ensure_permission_state()
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._permission_lock:
+            until = float(self._permission_breaker_until.get(key) or 0.0)
+        return max(0.0, until - now)
+
+    def _permission_note_failure(self, key: str, request_id: str, code: str) -> bool:
+        self._ensure_permission_state()
+        now = time.time()
+        fired = False
+        failures = 0
+        with self._permission_lock:
+            history = [
+                ts
+                for ts in self._permission_failures.get(key, [])
+                if now - ts < _PERMISSION_BREAKER_COOLDOWN_S
+            ]
+            history.append(now)
+            self._permission_failures[key] = history[-32:]
+            failures = len(history)
+            if failures >= _PERMISSION_CLICK_FAIL_THRESHOLD:
+                self._permission_breaker_until[key] = now + _PERMISSION_BREAKER_COOLDOWN_S
+                fired = True
+        if fired:
+            self._log_permission_decision(
+                self._audit_workspace_id(),
+                {
+                    "key": key[:200],
+                    "request_id": request_id,
+                    "code": str(code or "")[:80],
+                    "failures": failures,
+                    "cooldown_s": _PERMISSION_BREAKER_COOLDOWN_S,
+                },
+                action="permission_breaker_open",
+            )
+            self._overlay_publish(
+                {
+                    "type": "permission_breaker_open",
+                    "key": key[:200],
+                    "request_id": request_id,
+                    "code": str(code or "")[:80],
+                    "cooldown_s": _PERMISSION_BREAKER_COOLDOWN_S,
+                    "timestamp": overlay_now_iso(),
+                }
+            )
+        return fired
+
+    def _permission_clear_failures(self, key: str) -> None:
+        self._ensure_permission_state()
+        with self._permission_lock:
+            self._permission_failures.pop(key, None)
+            self._permission_breaker_until.pop(key, None)
+
+    def _mark_permission_turn_waiting(
+        self,
+        sid: str,
+        ag_id: str | None,
+        request_id: str,
+        tool_name: str,
+        fingerprint: str,
+        *,
+        turn_id: str | None = None,
+        chat_url: str | None = None,
+        action_id: str | None = None,
+    ) -> None:
+        self._ensure_permission_state()
+        now = time.time()
+        wait = {
+            "advisor_session_id": sid,
+            "ag_session_id": ag_id,
+            "request_id": request_id,
+            "tool_name": tool_name,
+            "fingerprint": fingerprint,
+            "turn_id": turn_id,
+            "chat_url": chat_url,
+            "action_id": action_id,
+            "since": now,
+            "expires_at": now + max(_PERMISSION_CARD_TTL_S, 240.0),
+        }
+        with self._permission_lock:
+            self._permission_turn_wait[sid] = wait
+        try:
+            self._ensure_turn_state()
+            with self._turn_lock:
+                active = getattr(self, "_active_turn", None)
+                if isinstance(active, dict) and (
+                    str(active.get("advisor_session_id") or "") == sid
+                    or str(active.get("ag_session_id") or "") == sid
+                    or (ag_id and str(active.get("ag_session_id") or "") == str(ag_id))
+                ):
+                    active["waiting_permission"] = True
+                    active["waiting_permission_request_id"] = request_id
+                    active["waiting_permission_tool"] = tool_name
+        except Exception:
+            pass
+        self._overlay_publish(
+            {
+                "type": "gemini_permission_waiting",
+                "advisor_session_id": sid,
+                "ag_session_id": ag_id,
+                "request_id": request_id,
+                "tool_name": tool_name,
+                "fingerprint": fingerprint,
+                "turn_id": turn_id,
+                "action_id": action_id,
+                "state": "WAITING_PERMISSION",
+                "timestamp": overlay_now_iso(),
+            }
+        )
+
+    def _clear_permission_turn_wait(
+        self, sid: str, request_id: str | None = None, *, reason: str = "resolved"
+    ) -> None:
+        self._ensure_permission_state()
+        removed: dict[str, Any] | None = None
+        with self._permission_lock:
+            current = self._permission_turn_wait.get(sid)
+            if isinstance(current, dict) and (
+                request_id is None
+                or not current.get("request_id")
+                or str(current.get("request_id")) == str(request_id)
+            ):
+                removed = self._permission_turn_wait.pop(sid, None)
+        try:
+            self._ensure_turn_state()
+            with self._turn_lock:
+                active = getattr(self, "_active_turn", None)
+                if isinstance(active, dict) and (
+                    str(active.get("advisor_session_id") or "") == sid
+                    or str(active.get("ag_session_id") or "") == sid
+                ):
+                    active_wait_id = active.get("waiting_permission_request_id")
+                    if request_id is None or active_wait_id in (None, request_id):
+                        active.pop("waiting_permission", None)
+                        active.pop("waiting_permission_request_id", None)
+                        active.pop("waiting_permission_tool", None)
+        except Exception:
+            pass
+        if removed:
+            self._overlay_publish(
+                {
+                    "type": "gemini_permission_cleared",
+                    "advisor_session_id": sid,
+                    "request_id": removed.get("request_id"),
+                    "reason": reason,
+                    "timestamp": overlay_now_iso(),
+                }
+            )
+
+    def _permission_blocks_completion(self, sid: str, turn_id: str | None = None) -> bool:
+        self._ensure_permission_state()
+        now = time.time()
+        with self._permission_lock:
+            wait = dict(self._permission_turn_wait.get(sid) or {})
+        if not wait:
+            return False
+        if float(wait.get("expires_at") or 0.0) < now:
+            self._clear_permission_turn_wait(sid, wait.get("request_id"), reason="expired")
+            return False
+        wait_turn = str(wait.get("turn_id") or "")
+        if isinstance(turn_id, str) and turn_id and wait_turn and wait_turn != turn_id:
+            return False
+        return True
+
+    def _expire_permission_card(
+        self, sid: str, card: dict[str, Any], reason: str = "stale_permission_card"
+    ) -> None:
+        action_id = str(card.get("id") or "")
+        if not action_id:
+            return
+        detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
+        request_id = str(detail.get("request_id") or "")
+        try:
+            expired = self.overlay_hub.store.resolve_action(sid, action_id, status="expired")
+        except Exception:
+            expired = None
+        if expired is None:
+            return
+        if request_id:
+            self._ensure_permission_state()
+            with self._permission_lock:
+                self._permission_pending.pop(self._permission_pending_key(sid, request_id), None)
+            self._clear_permission_turn_wait(sid, request_id, reason=reason)
+        self._overlay_publish(
+            {
+                "type": "action_resolved",
+                "advisor_session_id": sid,
+                "action_id": action_id,
+                "status": "expired",
+                "option_id": "expired",
+                "reason": reason[:80],
+                "card": expired,
+                "timestamp": overlay_now_iso(),
+            }
+        )
+        try:
+            self._broadcast_overlay_actions_sync(sid)
+        except Exception:
+            pass
+        self._log_permission_decision(
+            str(detail.get("workspace_id") or self._audit_workspace_id()),
+            {
+                "request_id": request_id or None,
+                "tool_name": _normalize_tool_name(detail.get("tool_name")),
+                "status": "expired",
+                "reason": reason[:80],
+                "fingerprint": detail.get("fingerprint"),
+                "turn_id": detail.get("turn_id"),
+            },
+            advisor_session_id=sid,
+            action="permission_card_expired",
+        )
+
+    def _expire_stale_permission_cards(
+        self,
+        sid: str,
+        *,
+        keep_request_id: str | None = None,
+        turn_id: str | None = None,
+        now_ts: float | None = None,
+    ) -> int:
+        self._ensure_permission_state()
+        now = time.time() if now_ts is None else float(now_ts)
+        try:
+            actions = self.overlay_hub.store.get_actions(sid, limit=100)
+        except Exception:
+            actions = []
+        expired_count = 0
+        for card in actions:
+            if not isinstance(card, dict):
+                continue
+            if str(card.get("status") or "") != "open":
+                continue
+            detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
+            kind = str(card.get("kind") or "")
+            if kind != "permission_confirm" and not (
+                detail.get("request_id") and detail.get("tool_name")
+            ):
+                continue
+            request_id = str(detail.get("request_id") or "")
+            if keep_request_id and request_id == keep_request_id:
+                continue
+            stale = False
+            reason = "stale_permission_card"
+            expires_ts = float(detail.get("expires_at_ts") or 0.0) if detail.get("expires_at_ts") not in (None, "") else (
+                _parse_iso_timestamp(detail.get("expires_at")) or 0.0
+            )
+            created_ts = float(detail.get("created_at_ts") or 0.0) if detail.get("created_at_ts") not in (None, "") else (
+                _parse_iso_timestamp(card.get("created_at"))
+                or _parse_iso_timestamp(detail.get("created_at"))
+                or 0.0
+            )
+            if expires_ts and expires_ts < now:
+                stale = True
+                reason = "permission_card_expired"
+            elif created_ts and now - created_ts > _PERMISSION_CARD_TTL_S:
+                stale = True
+                reason = "permission_card_ttl_expired"
+            elif turn_id and detail.get("turn_id") and str(detail.get("turn_id")) != str(turn_id):
+                stale = True
+                reason = "permission_card_turn_mismatch"
+            elif request_id:
+                with self._permission_lock:
+                    rec = self._permission_pending.get(
+                        self._permission_pending_key(sid, request_id)
+                    )
+                if not rec:
+                    stale = True
+                    reason = "permission_card_orphaned"
+            if stale:
+                self._expire_permission_card(sid, card, reason=reason)
+                expired_count += 1
+        return expired_count
+
+    def _reset_session_permissions_on_mode_change(
+        self, sid: str, *, reason: str = "mode_changed"
+    ) -> int:
+        self._ensure_permission_state()
+        expired_count = 0
+        try:
+            actions = self.overlay_hub.store.get_actions(sid, limit=100)
+        except Exception:
+            actions = []
+        for card in actions:
+            if not isinstance(card, dict) or str(card.get("status") or "") != "open":
+                continue
+            detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
+            if str(card.get("kind") or "") != "permission_confirm" and not (
+                detail.get("request_id") and detail.get("tool_name")
+            ):
+                continue
+            self._expire_permission_card(sid, card, reason=reason)
+            expired_count += 1
+        with self._permission_lock:
+            for key, rec in list(self._permission_pending.items()):
+                if isinstance(rec, dict) and rec.get("advisor_session_id") == sid:
+                    self._permission_pending.pop(key, None)
+            for key in list(self._permission_failures.keys()):
+                if str(key).startswith(f"{sid}|"):
+                    self._permission_failures.pop(key, None)
+                    self._permission_breaker_until.pop(key, None)
+        self._clear_permission_turn_wait(sid, reason=reason)
+        return expired_count
+
+    def _validate_permission_card(
+        self, session: dict[str, Any], card: dict[str, Any], option_id: Any = None
+    ) -> dict[str, Any] | None:
+        detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
+        request_id = str(detail.get("request_id") or "").strip()
+        tool_name = _normalize_tool_name(detail.get("tool_name"))
+        sid = str(session.get("advisor_session_id") or "")
+        ag_id = str(session.get("ag_session_id") or "")
+
+        def _err(code: str, message: str, status: str = "expired") -> dict[str, Any]:
+            return {
+                "ok": False,
+                "error": code,
+                "message": message,
+                "advisor_session_id": sid,
+                "ag_session_id": ag_id,
+                "action_id": card.get("id"),
+                "option_id": option_id,
+                "status": status,
+                "card": card,
+            }
+
+        if not request_id or not tool_name:
+            self._expire_permission_card(sid, card, "permission_card_invalid")
+            return _err("PERMISSION_CARD_INVALID", "permission card is missing request metadata")
+        now = time.time()
+        expires_ts = float(detail.get("expires_at_ts") or 0.0) if detail.get("expires_at_ts") not in (None, "") else (
+            _parse_iso_timestamp(detail.get("expires_at")) or 0.0
+        )
+        created_ts = float(detail.get("created_at_ts") or 0.0) if detail.get("created_at_ts") not in (None, "") else (
+            _parse_iso_timestamp(detail.get("created_at"))
+            or _parse_iso_timestamp(card.get("created_at"))
+            or 0.0
+        )
+        if (expires_ts and expires_ts < now) or (
+            created_ts and now - created_ts > _PERMISSION_CARD_TTL_S
+        ):
+            self._expire_permission_card(sid, card, "permission_card_expired")
+            return _err("PERMISSION_CARD_EXPIRED", "permission card expired; wait for a fresh prompt")
+        active_turn = self._permission_current_turn_id(sid)
+        if active_turn and detail.get("turn_id") and str(detail.get("turn_id")) != active_turn:
+            self._expire_permission_card(sid, card, "permission_card_turn_mismatch")
+            return _err("PERMISSION_CARD_STALE", "permission card belongs to an older turn")
+        self._ensure_permission_state()
+        with self._permission_lock:
+            rec = self._permission_pending.get(self._permission_pending_key(sid, request_id))
+        if not isinstance(rec, dict):
+            self._expire_permission_card(sid, card, "permission_card_orphaned")
+            return _err("PERMISSION_CARD_STALE", "permission request is no longer pending")
+        if rec.get("action_id") and str(rec.get("action_id")) != str(card.get("id")):
+            self._expire_permission_card(sid, card, "permission_card_mismatch")
+            return _err("PERMISSION_CARD_MISMATCH", "permission card does not match pending request")
+        if rec.get("tool_name") and tool_name and str(rec.get("tool_name")) != tool_name:
+            self._expire_permission_card(sid, card, "permission_card_mismatch")
+            return _err("PERMISSION_CARD_MISMATCH", "permission card tool does not match pending request")
+        if detail.get("fingerprint") and rec.get("fingerprint") and str(detail.get("fingerprint")) != str(
+            rec.get("fingerprint")
+        ):
+            self._expire_permission_card(sid, card, "permission_card_mismatch")
+            return _err("PERMISSION_CARD_MISMATCH", "permission card fingerprint does not match pending request")
+        breaker_key = f"{sid}|{rec.get('fingerprint') or detail.get('fingerprint') or tool_name}"
+        remaining = self._permission_breaker_remaining(breaker_key, now)
+        if remaining > 0:
+            return _err(
+                "PERMISSION_BREAKER_OPEN",
+                f"permission retry cooldown active for {int(remaining)}s",
+                status="open",
+            )
+        return None
+
     def _permission_policy_path(self) -> Path:
         return self.home_dir / _PERMISSION_POLICY_FILENAME
 
@@ -5792,6 +6703,10 @@ class AdvisorDaemon:
             else:
                 removed = len(self._permission_rules)
                 self._permission_rules.clear()
+            if removed:
+                for key, rec in list(self._permission_pending.items()):
+                    if rec.get("auto_allowed") and (not tool or rec.get("tool_name") == tool):
+                        self._permission_pending.pop(key, None)
         if removed:
             self._save_permission_policy()
         return removed
@@ -5850,9 +6765,37 @@ class AdvisorDaemon:
 
     def _gemini_ui_state_payload(self, sid: str | None) -> dict[str, Any]:
         with self._gemini_ui_lock:
-            state = dict(self._gemini_ui_state.get(sid) or {}) if sid else {}
-            prefs = dict(self._gemini_ui_prefs.get(sid) or {}) if sid else {}
-            received_at = self._gemini_ui_received_at.get(sid) if sid else None
+            state_map = getattr(self, "_gemini_ui_state", None)
+            prefs_map = getattr(self, "_gemini_ui_prefs", None)
+            received_map = getattr(self, "_gemini_ui_received_at", None)
+            state = (
+                dict(state_map.get(sid) or {})
+                if sid and isinstance(state_map, dict)
+                else {}
+            )
+            prefs = (
+                dict(prefs_map.get(sid) or {})
+                if sid and isinstance(prefs_map, dict)
+                else {}
+            )
+            received_at = (
+                received_map.get(sid)
+                if sid and isinstance(received_map, dict)
+                else None
+            )
+        if sid and (not prefs.get("model") or not prefs.get("thinking")):
+            db = getattr(self, "db", None)
+            session_row = None
+            if db is not None:
+                try:
+                    session_row = db.get_session(sid)
+                except Exception:
+                    session_row = None
+            if isinstance(session_row, dict):
+                if not prefs.get("model") and session_row.get("preferred_model"):
+                    prefs["model"] = str(session_row.get("preferred_model"))
+                if not prefs.get("thinking") and session_row.get("preferred_thinking"):
+                    prefs["thinking"] = str(session_row.get("preferred_thinking"))
         age_ms: int | None = None
         if state:
             if received_at is None:
@@ -5885,6 +6828,18 @@ class AdvisorDaemon:
         state["advisor_session_id"] = sid
         state["requested_model"] = prefs.get("model")
         state["requested_thinking"] = prefs.get("thinking")
+        policy = build_model_policy(
+            state,
+            config=getattr(self, "config", None),
+            explicit_model=prefs.get("model") or None,
+            explicit_thinking=prefs.get("thinking") or None,
+        )
+        state["model_policy"] = policy
+        state["available_models"] = list(policy.get("candidate_models") or [])
+        state["recommended_model"] = policy.get("target_model")
+        state["recommended_thinking"] = policy.get("target_thinking")
+        state["model_auto_promoted"] = bool(policy.get("model_auto_promoted"))
+        state["model_policy_reason"] = policy.get("model_reason")
         return state
 
     def request_gemini_ui_state(
@@ -5999,6 +6954,17 @@ class AdvisorDaemon:
                     "option_id": str(option_id),
                 }
         is_plan_handoff = pre_card is not None and str(pre_card.get("kind") or "") == "plan_handoff"
+        if pre_card is not None and (
+            str(pre_card.get("kind") or "") == "permission_confirm"
+            or (
+                isinstance(pre_card.get("detail"), dict)
+                and pre_card["detail"].get("request_id")
+                and pre_card["detail"].get("tool_name")
+            )
+        ):
+            stale_error = self._validate_permission_card(session, pre_card, option_id=option_id)
+            if stale_error:
+                return stale_error
         if is_plan_handoff and option_id and str(option_id) in ("confirm_execute", "confirm_context_only"):
             ws_path = session.get("workspace_path")
             if not isinstance(ws_path, str) or not ws_path.strip():
@@ -6203,6 +7169,10 @@ class AdvisorDaemon:
                     source="overlay_card",
                 )
                 bridge_connected = self.ws_hub.has_role("pwa_bridge")
+                self._clear_permission_turn_wait(sid, request_id or None, reason=decision)
+                self._permission_clear_failures(
+                    f"{sid}|{detail.get('fingerprint') or tool_name}"
+                )
                 if not bridge_connected:
                     self._overlay_system_message(sid, "Gemini PWA 伴生扩展离线，授权决定未送达。")
                 self._log_permission_decision(
@@ -6259,6 +7229,7 @@ class AdvisorDaemon:
             if request_id:
                 with self._permission_lock:
                     self._permission_pending.pop(self._permission_pending_key(sid, request_id), None)
+                self._clear_permission_turn_wait(sid, request_id, reason="dismissed")
             self._publish_permission_decision(
                 sid=sid,
                 ag_id=ag_id,
@@ -6405,12 +7376,16 @@ class AdvisorDaemon:
             "接续": "resume_loop",
             "daily": "set_collab_mode",
             "deep": "set_collab_mode",
+            "gemini_lead": "set_collab_mode",
+            "gemini-lead": "set_collab_mode",
+            "gemini lead": "set_collab_mode",
             "mode": "set_collab_mode",
             "set_mode": "set_collab_mode",
             "start": "start_loop",
+            "list_decision_points": "list_decisions",
         }
         action = alias.get(action_raw, action_raw)
-        if action_raw in ("daily", "deep"):
+        if action_raw in ("daily", "deep", "gemini_lead", "gemini-lead", "gemini lead"):
             payload = {**payload, "mode": action_raw}
         if not action:
             return self._overlay_ack(
@@ -6471,6 +7446,7 @@ class AdvisorDaemon:
                 "get_events",
                 "get_metrics",
                 "get_policy",
+                "list_decisions",
             ):
                 res = orch.handle_read_op(
                     action,
@@ -6511,6 +7487,56 @@ class AdvisorDaemon:
                     workspace_strategy=payload.get("workspace_strategy"),
                     client_action_id=payload.get("client_action_id"),
                 )
+            elif action in ("list_directives", "get_advisor_lead", "confirm_directive", "reject_directive"):
+                if action in ("list_directives", "get_advisor_lead"):
+                    inbox = self.advisor_lead.list_inbox(
+                        workspace_id=session.get("workspace_id"),
+                        advisor_session_id=str(sid),
+                        limit=20,
+                    )
+                    res = {
+                        "ok": True,
+                        "directives": inbox.get("directives", []),
+                        "advisor_lead": self._advisor_lead_status_for(session),
+                    }
+                else:
+                    directive_id = str(
+                        payload.get("directive_id") or payload.get("directiveId") or ""
+                    ).strip()
+                    if not directive_id:
+                        raise LoopError(
+                            "DIRECTIVE_ID_REQUIRED",
+                            "directive_id is required",
+                            status_code=400,
+                        )
+                    try:
+                        if action == "confirm_directive":
+                            changed = self.advisor_lead.confirm_directive(directive_id)
+                        else:
+                            changed = self.advisor_lead.reject_directive(
+                                directive_id, reason=str(payload.get("reason") or "")
+                            )
+                    except DirectiveError as exc:
+                        raise LoopError(
+                            exc.code, exc.message, status_code=exc.status_code, details=exc.details
+                        ) from None
+                    except AdvisorHubError as exc:
+                        raise LoopError(
+                            exc.code, exc.message, status_code=exc.status_code, details=exc.details
+                        ) from None
+                    inbox = self.advisor_lead.list_inbox(
+                        workspace_id=session.get("workspace_id"),
+                        advisor_session_id=str(sid),
+                        limit=20,
+                    )
+                    res = {
+                        "ok": True,
+                        "directive": changed.get("directive"),
+                        "wake_sent": changed.get("wake_sent"),
+                        "wake": changed.get("wake"),
+                        "directives": inbox.get("directives", []),
+                        "advisor_lead": self._advisor_lead_status_for(session),
+                    }
             elif action == "start_loop":
                 if str(session.get("collab_mode") or "daily") != "deep":
                     orch.set_session_mode(str(sid), "deep", actor="user")
@@ -6540,7 +7566,40 @@ class AdvisorDaemon:
                     if loop
                     else (str(loop_hint) if loop_hint else None)
                 )
-                if action == "approve_roadmap":
+                if action == "resolve_decision_point":
+                    if not loop_id:
+                        raise LoopError("LOOP_NOT_FOUND", "no active loop for this session", status_code=404)
+                    decision_id = str(payload.get("decision_id") or "").strip()
+                    option_id = str(payload.get("option_id") or "").strip()
+                    if not decision_id:
+                        raise LoopError("DECISION_ID_REQUIRED", "decision_id is required", status_code=400)
+                    if not option_id:
+                        raise LoopError("OPTION_ID_REQUIRED", "option_id is required", status_code=400)
+                    res = orch.resolve_decision_point(
+                        loop_id,
+                        decision_id,
+                        option_id=option_id,
+                        rationale=str(payload.get("rationale") or payload.get("reason") or ""),
+                        user_confirmed=payload.get("user_confirmed") is True,
+                        actor="local_user",
+                        auth_source="local_user",
+                        client_action_id=payload.get("client_action_id"),
+                        roadmap_version=payload.get("roadmap_version"),
+                    )
+                elif action in ("authorize_decision_auto_recommended", "auto_recommend_decision"):
+                    if not loop_id:
+                        raise LoopError("LOOP_NOT_FOUND", "no active loop for this session", status_code=404)
+                    decision_id = str(payload.get("decision_id") or "").strip()
+                    if not decision_id:
+                        raise LoopError("DECISION_ID_REQUIRED", "decision_id is required", status_code=400)
+                    res = orch.authorize_decision_auto_recommended(
+                        loop_id,
+                        decision_id,
+                        user_confirmed=payload.get("user_confirmed") is True,
+                        actor="local_user",
+                        client_action_id=payload.get("client_action_id"),
+                    )
+                elif action == "approve_roadmap":
                     if not loop_id:
                         raise LoopError("LOOP_NOT_FOUND", "no active loop for this session", status_code=404)
                     res = orch.approve_roadmap(
@@ -6989,6 +8048,23 @@ class AdvisorDaemon:
             fields.setdefault("advisor_session_id", sid)
             fields.setdefault("ag_session_id", ag_sid)
             return self._overlay_ack(ctype, **fields)
+        except LoopError as exc:
+            current_session = None
+            try:
+                current_session = self.db.get_session(str(sid))
+            except Exception:
+                current_session = None
+            return self._overlay_ack(
+                ctype,
+                ok=False,
+                error=exc.code,
+                code=exc.code,
+                message=exc.message,
+                action=action,
+                advisor_session_id=sid,
+                ag_session_id=ag_sid,
+                advisor_lead=self._advisor_lead_status_for(current_session),
+            )
         except Exception as exc:
             return self._overlay_ack(
                 ctype,
@@ -7022,6 +8098,9 @@ class AdvisorDaemon:
             "plan_graph_get",
             "get_plan_graph",
             "review_plan",
+            "list_decisions",
+            "list_directives",
+            "get_advisor_lead",
         }
     )
 
@@ -7046,6 +8125,8 @@ class AdvisorDaemon:
     @staticmethod
     def _loop_ack_text(action: str, result: Mapping[str, Any]) -> tuple[str, str]:
         if action == "set_collab_mode":
+            if result.get("collab_mode") == "gemini_lead":
+                return ("已开启 Gemini 主导", "Gemini 将提出指令，需你在本地确认后执行")
             if result.get("auto_started"):
                 return ("已开启深度合作并自动启动任务", "等待 Gemini 提交路线图；重大节点仍需你确认")
             if result.get("resumed"):
@@ -7078,6 +8159,8 @@ class AdvisorDaemon:
             "cancel_release_arm": "一键放行已取消",
             "cancel_phase_authorization": "阶段授权已撤销",
             "save_roadmap": "路线图已保存",
+            "resolve_decision_point": "重大决策已确认",
+            "authorize_decision_auto_recommended": "已授权按推荐项自动执行重大决策",
             "stage_order": (
                 f"阶段 {phase_id} 已暂存执行订单" if phase_id else "执行订单已暂存"
             ),
@@ -7106,6 +8189,8 @@ class AdvisorDaemon:
             "request_diff_gate": "等待 Diff Gate 结果后验收",
             "cancel_release_arm": "可重新暂存订单",
             "save_roadmap": "请求 Plan Gate 审查并批准路线图",
+            "resolve_decision_point": "继续当前阶段或确认订单",
+            "authorize_decision_auto_recommended": "可随时继续当前阶段或查看计划图",
             "stage_order": "确认订单或批准放行",
             "enable_autonomy": "可随时暂停或取消；遇到人工阻塞会自动停下",
             "pause_autonomy": "在本地悬浮窗恢复或取消授权",
@@ -7439,6 +8524,7 @@ class AdvisorDaemon:
                         chunk_index=payload.get("chunk_index", 0),
                         chunk_total=payload.get("chunk_total", 1),
                         data_b64=payload.get("data_b64"),
+                        file_manifest=payload.get("file_manifest"),
                     )
             except AttachmentError as exc:
                 return self._overlay_ack(
@@ -7461,6 +8547,92 @@ class AdvisorDaemon:
                     advisor_session_id=sid,
                     bridge_connected=self.ws_hub.has_role("pwa_bridge"),
                 )
+            assembled = dict(assembled)
+            raw_manifest = (
+                payload.get("file_manifest")
+                if payload.get("file_manifest") is not None
+                else assembled.get("file_manifest")
+            )
+            raw_rel_path = payload.get("relative_path") or payload.get("path")
+            if raw_manifest is not None or (
+                isinstance(raw_rel_path, str) and raw_rel_path.strip()
+            ):
+                try:
+                    root_allowed = self.config.ensure_allowed_workspace(
+                        str(session.get("workspace_path") or "")
+                    )
+                    workspace_root = Path(str(root_allowed))
+                    rel_path_input = (
+                        raw_rel_path.strip()
+                        if isinstance(raw_rel_path, str) and raw_rel_path.strip()
+                        else assembled.get("name")
+                    )
+                    uploaded_at = str(payload.get("uploaded_at") or _utc_server_time())
+                    try:
+                        explicit_entries = (
+                            normalize_file_manifest(raw_manifest, workspace_root=workspace_root)
+                            if raw_manifest is not None
+                            else []
+                        )
+                        manifest_entries = collect_submitted_files(
+                            workspace_root,
+                            file_manifest=explicit_entries,
+                            attachments=[
+                                {
+                                    "path": rel_path_input,
+                                    "name": assembled.get("name"),
+                                    "role": payload.get("role"),
+                                    "key_exports": payload.get("key_exports"),
+                                    "uploaded_at": uploaded_at,
+                                }
+                            ],
+                            uploaded_at=uploaded_at,
+                            file_index=load_file_index(workspace_root),
+                        )
+                    except ProjectContextError as exc:
+                        return self._overlay_ack(
+                            ctype,
+                            ok=False,
+                            error=exc.code,
+                            message=exc.message,
+                            upload_id=assembled.get("upload_id"),
+                            advisor_session_id=sid,
+                        )
+                    assembled["file_manifest"] = manifest_entries
+                    current_entry = next(
+                        (
+                            item
+                            for item in manifest_entries
+                            if str(item.get("name") or "") == str(assembled.get("name") or "")
+                        ),
+                        manifest_entries[0] if manifest_entries else {},
+                    )
+                    rel_path_display = str(current_entry.get("path") or rel_path_input or "")
+                    try:
+                        upload_workspace_id = compute_workspace_id(workspace_root)
+                    except Exception:
+                        upload_workspace_id = None
+                    self.log(
+                        upload_workspace_id,
+                        "auth_event",
+                        "overlay proxy upload_attachment",
+                        {
+                            "action": "proxy_upload_attachment",
+                            "uploaded_file": True,
+                            "relative_path": rel_path_display,
+                            "path": rel_path_display,
+                            "name": assembled.get("name"),
+                            "role": current_entry.get("role") or "unannotated",
+                            "key_exports": current_entry.get("key_exports"),
+                            "uploaded_at": uploaded_at,
+                            "file_manifest": manifest_entries,
+                            "advisor_session_id": sid,
+                        },
+                        advisor_session_id=sid,
+                    )
+                except Exception:
+                    # Optional manifest enrichment must never break the legacy upload path.
+                    pass
             bridge_connected = self.ws_hub.has_role("pwa_bridge")
             if not bridge_connected:
                 return self._overlay_ack(
@@ -8686,6 +9858,9 @@ class AdvisorDaemon:
                                 parent_fork = self.fork_engine.fork_session(
                                     session["workspace_path"], parent_ag_clean, ag_id
                                 )
+                                self._register_lead_fork_best_effort(
+                                    parent_ag_clean, ag_id, session.get("workspace_path")
+                                )
                                 if isinstance(parent_fork, dict):
                                     fork_snapshot_id = parent_fork.get("fork_snapshot_id")
                             except Exception:
@@ -8712,8 +9887,17 @@ class AdvisorDaemon:
                 }
                 with self._gemini_ui_lock:
                     ui_prefs = dict(self._gemini_ui_prefs.get(sid) or {}) if sid else {}
-                if ui_prefs:
-                    fork_payload["ui_prefs"] = ui_prefs
+                fork_policy = build_model_policy(
+                    self._gemini_ui_state_payload(sid) if sid else {},
+                    config=getattr(self, "config", None),
+                    explicit_model=ui_prefs.get("model") or None,
+                    explicit_thinking=ui_prefs.get("thinking") or None,
+                )
+                fork_prefs = dict(ui_prefs)
+                fork_prefs["model"] = fork_policy.get("target_model")
+                fork_prefs["thinking"] = fork_policy.get("target_thinking")
+                fork_payload["ui_prefs"] = fork_prefs
+                fork_payload["model_policy"] = fork_policy
                 if bridge_connected:
                     self.ws_hub.publish(fork_payload, roles={"pwa_bridge"})
                     self._fork_requested_sessions.add(sid)
@@ -8868,6 +10052,7 @@ class AdvisorDaemon:
                         error="SESSION_NOT_FOUND",
                         message="no active advisor session",
                     )
+                deferred_bridge_apply = False
                 if name in ("set_gemini_model", "set_gemini_thinking"):
                     busy = self._active_turn_busy(sid, ag_id)
                     if busy:
@@ -8882,6 +10067,12 @@ class AdvisorDaemon:
                             blocking_session_id=busy.get("blocking_session_id"),
                             active_turn_id=busy.get("active_turn_id"),
                         )
+                    with self._turn_lock:
+                        active_turn = getattr(self, "_active_turn", None)
+                        if isinstance(active_turn, dict) and self._turn_session_matches(
+                            active_turn, sid, ag_id
+                        ):
+                            deferred_bridge_apply = True
                 bridge_connected = self.ws_hub.has_role("pwa_bridge")
                 gemini_url = session.get("gemini_chat_url")
                 if name == "set_gemini_model":
@@ -8963,13 +10154,17 @@ class AdvisorDaemon:
                         "created_at": overlay_now_iso(),
                     }
                 queued = False
-                if bridge_connected:
+                if bridge_connected and not deferred_bridge_apply:
                     try:
                         self.ws_hub.publish(command_payload, roles={"pwa_bridge"})
                         queued = True
                     except Exception:
                         queued = False
-                elif name in ("set_gemini_model", "set_gemini_thinking") and sid:
+                elif (
+                    not bridge_connected
+                    and name in ("set_gemini_model", "set_gemini_thinking")
+                    and sid
+                ):
                     self._overlay_system_message(
                         sid,
                         "模型/思考偏好已保存；Gemini PWA 伴生扩展连接后将自动应用。",
@@ -8983,6 +10178,7 @@ class AdvisorDaemon:
                     ag_session_id=ag_id,
                     bridge_connected=bridge_connected,
                     queued=queued,
+                    deferred=deferred_bridge_apply,
                     model=payload.get("model") if name == "set_gemini_model" else None,
                     thinking=payload.get("thinking") if name == "set_gemini_thinking" else None,
                     gemini_ui_state=ui_state,
@@ -8992,6 +10188,175 @@ class AdvisorDaemon:
             if name == "open_console":
                 url = f"http://127.0.0.1:{self.config.local_port}/console"
                 return self._overlay_ack(ctype, ok=True, action=name, url=url)
+
+            if name in ("get_workspace_info", "workspace_status"):
+                info = self.resolve_session_workspace_info(sid, ag_id)
+                return self._overlay_ack(
+                    ctype,
+                    ok=True,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    workspace_info=info,
+                    workspace=info,
+                )
+
+            if name in ("workspace_add_current", "add_current_workspace"):
+                expected_path = payload.get("expected_workspace_path")
+                client_action_id = payload.get("client_action_id")
+                if not isinstance(client_action_id, str) or not client_action_id.strip():
+                    client_action_id = None
+                else:
+                    client_action_id = client_action_id.strip()[:128]
+                try:
+                    result = self.workspace_add_current(
+                        advisor_session_id=sid,
+                        ag_session_id=ag_id,
+                        expected_workspace_path=expected_path if isinstance(expected_path, str) else None,
+                        user_confirmed=payload.get("user_confirmed") is True,
+                        audit_source="overlay_local",
+                        client_action_id=client_action_id,
+                    )
+                except ApiError as exc:
+                    extra_info = exc.extra.get("workspace_info") if isinstance(exc.extra, dict) else None
+                    info = extra_info if isinstance(extra_info, dict) else self.resolve_session_workspace_info(sid, ag_id)
+                    return self._overlay_ack(
+                        ctype,
+                        ok=False,
+                        action=name,
+                        error=exc.code,
+                        message=exc.message,
+                        advisor_session_id=sid,
+                        ag_session_id=ag_id,
+                        workspace_info=info,
+                        workspace=info,
+                        client_action_id=client_action_id,
+                    )
+                return self._overlay_ack(
+                    ctype,
+                    ok=True,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    workspace_info=result.get("workspace_info"),
+                    workspace=result.get("workspace_info"),
+                    workspaces=result.get("workspaces"),
+                    workspace_path=result.get("workspace_path"),
+                    client_action_id=client_action_id,
+                )
+
+            if name in ("list_workspaces", "get_workspaces"):
+                result = self.overlay_list_workspaces(sid, ag_id)
+                return self._overlay_ack(
+                    ctype,
+                    ok=True,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    client_action_id=payload.get("client_action_id") if isinstance(payload, dict) else None,
+                    **result,
+                )
+
+            if name in (
+                "project_memory_op",
+                "project_memory_list",
+                "project_memory_add",
+                "project_memory_deactivate",
+            ):
+                result = self.overlay_project_memory_op(
+                    name,
+                    payload,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                )
+                ok = bool(result.pop("ok", False))
+                result.pop("action", None)
+                return self._overlay_ack(
+                    ctype,
+                    ok=ok,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    client_action_id=payload.get("client_action_id") if isinstance(payload, dict) else None,
+                    **result,
+                )
+
+            if name in (
+                "session_fork_snapshot",
+                "session_fork_snapshot_get",
+                "session_fork_snapshot_seal",
+                "session_fork_snapshot_continue",
+            ):
+                result = self.overlay_session_fork_snapshot(
+                    name,
+                    payload,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                )
+                ok = bool(result.pop("ok", False))
+                result.pop("action", None)
+                return self._overlay_ack(
+                    ctype,
+                    ok=ok,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    client_action_id=payload.get("client_action_id") if isinstance(payload, dict) else None,
+                    **result,
+                )
+
+            if name in ("approve_data_request", "deny_data_request"):
+                request_id = payload.get("request_id") if isinstance(payload, dict) else None
+                if not isinstance(request_id, str) or not request_id.strip():
+                    return self._overlay_ack(
+                        ctype,
+                        ok=False,
+                        action=name,
+                        error="INVALID_REQUEST",
+                        message="request_id is required",
+                    )
+                if name == "approve_data_request":
+                    option_id = payload.get("option_id") if isinstance(payload, dict) else "allow_once"
+                    if not isinstance(option_id, str) or option_id.strip().lower() not in (
+                        "allow_once",
+                        "allow",
+                        "once",
+                        "allow_scope_session",
+                        "allow_session",
+                        "session",
+                    ):
+                        option_id = "allow_once"
+                else:
+                    option_id = "deny"
+                card = {"kind": "data_request", "detail": {"request_id": request_id.strip()}}
+                result = self._handle_data_request_action(
+                    card,
+                    sid=sid,
+                    option_id=option_id,
+                    dismissed=False,
+                )
+                result = dict(result) if isinstance(result, dict) else {
+                    "ok": False,
+                    "error": "DATA_REQUEST_FAILED",
+                    "message": "data request action failed",
+                }
+                ok = bool(result.get("ok", False))
+                ack_fields: dict[str, Any] = {
+                    "data_request": result,
+                    "result": result,
+                }
+                if not ok:
+                    ack_fields["error"] = result.get("error") or "DATA_REQUEST_FAILED"
+                    ack_fields["message"] = result.get("message") or result.get("error") or "数据请求处理失败"
+                return self._overlay_ack(
+                    ctype,
+                    ok=ok,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    client_action_id=payload.get("client_action_id") if isinstance(payload, dict) else None,
+                    **ack_fields,
+                )
 
             if name in ("revoke_data_grants", "clear_data_grants", "revoke_data_grant"):
                 if session is None:
@@ -9484,11 +10849,30 @@ class AdvisorDaemon:
                     wtype = str(item.get("window_type") or "").strip().lower()
                     if key == "windows" and wtype:
                         window_types.append(wtype)
-                    if wtype in ("app", "panel", "popup"):
+                    if key == "candidate_windows":
+                        # Any accepted candidate window came from a PWA-capable
+                        # scan (normal windows without PWA display mode are skipped).
+                        if wtype:
+                            has_app = True
+                        continue
+                    if wtype in ("app", "panel"):
                         has_app = True
+                    elif wtype == "popup":
+                        # Ordinary Chrome profiles often have unrelated popup
+                        # windows (e.g. a Google sign-in popup). Only count a
+                        # popup as a PWA app when it actually hosts Gemini.
+                        try:
+                            gemini_tab_count = int(item.get("gemini_tab_count") or 0)
+                        except (TypeError, ValueError):
+                            gemini_tab_count = 0
+                        gemini_tabs = item.get("gemini_tabs")
+                        if gemini_tab_count > 0 or (
+                            isinstance(gemini_tabs, list) and len(gemini_tabs) > 0
+                        ):
+                            has_app = True
             if pwa_window_id is not None or has_app:
                 observed = "pwa_app"
-            elif window_types and all(wtype == "normal" for wtype in window_types):
+            elif window_types:
                 observed = "normal_browser"
         elif ctype == "bridge_health":
             if pwa_window_id is not None or payload.get("app_window_present") is True:
@@ -10278,6 +11662,19 @@ class AdvisorDaemon:
             )
             if not gate.get("ok"):
                 return self._reject_bridge_turn(ctype=ctype, sid=sid, ag=ag_id, result=gate)
+            if self._permission_blocks_completion(
+                sid, payload.get("turn_id") if isinstance(payload.get("turn_id"), str) else None
+            ):
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "waiting_permission": True,
+                    "ignored": True,
+                    "timestamp": overlay_now_iso(),
+                }
             raw_turn = payload.get("turn_id")
             turn_id = (
                 raw_turn.strip()
@@ -10291,7 +11688,28 @@ class AdvisorDaemon:
             delta = raw_delta if isinstance(raw_delta, str) else ""
             if len(delta) > 8000:
                 delta = delta[:8000]
+            if phase == "answer" and (
+                _looks_like_permission_prompt_text(delta)
+                or _looks_like_permission_prompt_text(payload.get("final_answer"))
+            ):
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "ignored": True,
+                    "reason": "permission_prompt_text",
+                    "timestamp": overlay_now_iso(),
+                }
             is_final = bool(payload.get("is_final", False))
+            self._reconcile_turn_queue_for_bridge_event(
+                sid,
+                ag_id,
+                turn_id,
+                payload,
+                state="COMPLETE" if is_final else "ACTIVE",
+            )
             task_id = payload.get("task_id") if isinstance(payload.get("task_id"), str) else None
             replace_text = bool(payload.get("replace", False))
             raw_final_thinking = payload.get("final_thinking")
@@ -10367,7 +11785,12 @@ class AdvisorDaemon:
                 }
             )
             if is_final:
-                completed = self.overlay_hub.store.mark_turn_complete(sid, turn_id)
+                fact_warnings = self._compute_fact_warnings(
+                    sid, turn_id, str(applied.get("answer") or "")
+                )
+                completed = self.overlay_hub.store.mark_turn_complete(
+                    sid, turn_id, fact_warnings=fact_warnings
+                )
                 self._persist_turn_messages_db(sid, turn_id)
                 self._overlay_publish(
                     {
@@ -10384,6 +11807,7 @@ class AdvisorDaemon:
                         or applied.get("thinking_level"),
                         "event_seq": (completed or {}).get("event_seq") or applied.get("event_seq"),
                         "bubbles": (completed or {}).get("bubbles", []),
+                        "fact_warnings": fact_warnings,
                         "created_at": overlay_now_iso(),
                     }
                 )
@@ -10424,7 +11848,33 @@ class AdvisorDaemon:
             )
             if not turn_id:
                 return None
-            completed = self.overlay_hub.store.mark_turn_complete(sid, turn_id)
+            if self._permission_blocks_completion(sid, turn_id):
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "waiting_permission": True,
+                    "ignored": True,
+                    "timestamp": overlay_now_iso(),
+                }
+            self._reconcile_turn_queue_for_bridge_event(sid, ag_id, turn_id, payload, state="COMPLETE")
+            existing_messages = self.overlay_hub.store.get_messages(sid, limit=300)
+            answer_text = ""
+            for item in existing_messages:
+                if (
+                    isinstance(item, dict)
+                    and item.get("turn_id") == turn_id
+                    and item.get("role") == "gemini"
+                    and item.get("kind") == "answer"
+                ):
+                    answer_text = str(item.get("text") or "")
+                    break
+            fact_warnings = self._compute_fact_warnings(sid, turn_id, answer_text)
+            completed = self.overlay_hub.store.mark_turn_complete(
+                sid, turn_id, fact_warnings=fact_warnings
+            )
             self._persist_turn_messages_db(sid, turn_id)
             self._overlay_publish(
                 {
@@ -10439,6 +11889,7 @@ class AdvisorDaemon:
                     "thinking_level": (completed or {}).get("thinking_level") or (payload.get("thinking_level") if isinstance(payload.get("thinking_level"), str) else None),
                     "event_seq": (completed or {}).get("event_seq"),
                     "bubbles": (completed or {}).get("bubbles", []),
+                    "fact_warnings": fact_warnings,
                     "created_at": overlay_now_iso(),
                 }
             )
@@ -10813,6 +12264,7 @@ class AdvisorDaemon:
                     command=ctype,
                     advisor_session_id=sid,
                 )
+            self._ensure_permission_state()
             tool_display = str(payload.get("tool_name") or "").strip()[:120]
             tool_name = _normalize_tool_name(tool_display)
             if not tool_name:
@@ -10822,7 +12274,8 @@ class AdvisorDaemon:
                     command=ctype,
                     advisor_session_id=sid,
                 )
-            request_id = str(payload.get("request_id") or "").strip()[:120] or f"perm_{uuid.uuid4().hex[:12]}"
+            requested_id = str(payload.get("request_id") or "").strip()[:120]
+            request_id = requested_id or f"perm_{uuid.uuid4().hex[:12]}"
             prompt_text = str(payload.get("prompt_text") or "")[:1200]
             raw_buttons = payload.get("buttons")
             buttons: list[dict[str, str]] = []
@@ -10840,22 +12293,108 @@ class AdvisorDaemon:
                         buttons.append({"label": label, "kind": kind})
             gemini_chat_url = payload.get("gemini_chat_url") or session.get("gemini_chat_url")
             workspace_scope = str(session.get("workspace_id") or self._audit_workspace_id())
-            pending_key = self._permission_pending_key(sid, request_id)
+            fingerprint = self._permission_fingerprint(
+                sid, gemini_chat_url, tool_name, buttons, payload.get("fingerprint")
+            )
+            turn_id = self._permission_current_turn_id(sid, payload)
+            payload_turn_id = payload.get("turn_id")
+            if (
+                isinstance(payload_turn_id, str)
+                and payload_turn_id.strip()
+                and turn_id
+                and payload_turn_id.strip()[:120] != turn_id
+            ):
+                self._expire_stale_permission_cards(sid, turn_id=turn_id)
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "tool_name": tool_name,
+                    "fingerprint": fingerprint,
+                    "stale": True,
+                    "ignored": True,
+                    "reason": "stale_turn",
+                    "timestamp": overlay_now_iso(),
+                }
+            now = time.time()
+            now_iso = overlay_now_iso()
+            self._expire_stale_permission_cards(sid, turn_id=turn_id, now_ts=now)
+            breaker_key = f"{sid}|{fingerprint}"
+            remaining = self._permission_breaker_remaining(breaker_key, now)
+            if remaining > 0:
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "tool_name": tool_name,
+                    "fingerprint": fingerprint,
+                    "duplicate": True,
+                    "breaker_open": True,
+                    "retry_after_s": round(remaining, 1),
+                    "timestamp": now_iso,
+                }
+            current_rule = self._find_permission_rule(workspace_scope, tool_name)
+            current_builtin_readonly = current_rule is None and tool_name in _SAFE_READONLY_REMOTE_TOOLS
+            current_auto_allow = current_rule is not None or current_builtin_readonly
+            duplicate_record: dict[str, Any] | None = None
             with self._permission_lock:
-                existing = self._permission_pending.get(pending_key)
-                if existing and (existing.get("action_id") or existing.get("auto_allowed")):
-                    return {
-                        "type": "bridge_ack",
-                        "ok": True,
-                        "command": ctype,
-                        "advisor_session_id": sid,
-                        "ag_session_id": ag_id,
-                        "request_id": request_id,
-                        "action_id": existing.get("action_id"),
-                        "auto_allowed": bool(existing.get("auto_allowed")),
-                        "duplicate": True,
-                        "timestamp": overlay_now_iso(),
-                    }
+                for key, rec in list(self._permission_pending.items()):
+                    exp = float(rec.get("expires_at_ts") or 0.0)
+                    if exp and exp < now:
+                        self._permission_pending.pop(key, None)
+                for rec in self._permission_pending.values():
+                    if rec.get("advisor_session_id") != sid:
+                        continue
+                    if rec.get("fingerprint") != fingerprint:
+                        continue
+                    created_ts = float(rec.get("created_at_ts") or 0.0)
+                    if created_ts and now - created_ts > _PERMISSION_PROMPT_DEDUP_WINDOW_S:
+                        continue
+                    if rec.get("auto_allowed") and not current_auto_allow:
+                        continue
+                    if rec.get("auto_allowed") or rec.get("action_id") or (
+                        requested_id and rec.get("request_id") == requested_id
+                    ):
+                        duplicate_record = dict(rec)
+                        if isinstance(rec, dict):
+                            rec["last_seen_at_ts"] = now
+                            rec["seen_count"] = int(rec.get("seen_count") or 0) + 1
+                        break
+            if duplicate_record is not None:
+                if duplicate_record.get("auto_allowed"):
+                    dup_rule = self._find_permission_rule(workspace_scope, tool_name)
+                    self._publish_permission_decision(
+                        sid=sid,
+                        ag_id=ag_id,
+                        gemini_chat_url=gemini_chat_url,
+                        request_id=str(duplicate_record.get("request_id") or request_id),
+                        tool_name=tool_name,
+                        decision="allow",
+                        remember=bool(dup_rule is not None),
+                        source="policy:custom" if dup_rule is not None else "policy:read_only",
+                        allowed="always" if dup_rule is not None else "once",
+                    )
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": duplicate_record.get("request_id") or request_id,
+                    "action_id": duplicate_record.get("action_id"),
+                    "auto_allowed": bool(duplicate_record.get("auto_allowed")),
+                    "duplicate": True,
+                    "fingerprint": fingerprint,
+                    "turn_id": turn_id,
+                    "timestamp": now_iso,
+                }
+            pending_key = self._permission_pending_key(sid, request_id)
             rule = self._find_permission_rule(workspace_scope, tool_name)
             builtin_readonly = rule is None and tool_name in _SAFE_READONLY_REMOTE_TOOLS
             if rule is not None or builtin_readonly:
@@ -10869,7 +12408,13 @@ class AdvisorDaemon:
                     "chat_url": gemini_chat_url,
                     "auto_allowed": True,
                     "action_id": None,
-                    "created_at": overlay_now_iso(),
+                    "created_at": now_iso,
+                    "created_at_ts": now,
+                    "last_seen_at_ts": now,
+                    "expires_at_ts": now + _PERMISSION_PROMPT_DEDUP_WINDOW_S,
+                    "fingerprint": fingerprint,
+                    "turn_id": turn_id,
+                    "turn_request_id": payload.get("turn_request_id"),
                 }
                 with self._permission_lock:
                     self._permission_pending[pending_key] = pending_record
@@ -10894,6 +12439,8 @@ class AdvisorDaemon:
                         "source": source,
                         "rule_id": (rule or {}).get("id"),
                         "auto_allowed": True,
+                        "fingerprint": fingerprint,
+                        "turn_id": turn_id,
                     },
                     advisor_session_id=sid,
                     action="permission_auto_allowed",
@@ -10905,6 +12452,7 @@ class AdvisorDaemon:
                         "ag_session_id": ag_id,
                         "request_id": request_id,
                         "tool_name": tool_name,
+                        "fingerprint": fingerprint,
                         "decision": "allow",
                         "remember": remember,
                         "source": source,
@@ -10919,10 +12467,17 @@ class AdvisorDaemon:
                     "ag_session_id": ag_id,
                     "request_id": request_id,
                     "tool_name": tool_name,
+                    "fingerprint": fingerprint,
                     "auto_allowed": True,
                     "decision": published,
                     "timestamp": overlay_now_iso(),
                 }
+            expires_at_ts = now + _PERMISSION_CARD_TTL_S
+            expires_at_iso = (
+                datetime.fromtimestamp(expires_at_ts, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
             detail = {
                 "request_id": request_id,
                 "tool_name": tool_name,
@@ -10932,6 +12487,13 @@ class AdvisorDaemon:
                 "gemini_chat_url": gemini_chat_url,
                 "workspace_id": workspace_scope,
                 "write_tool": tool_name in _WRITE_REMOTE_TOOLS,
+                "fingerprint": fingerprint,
+                "turn_id": turn_id,
+                "ag_session_id": ag_id,
+                "created_at": now_iso,
+                "created_at_ts": now,
+                "expires_at": expires_at_iso,
+                "expires_at_ts": expires_at_ts,
             }
             options = [
                 {"id": "allow_once", "label": "允许本次"},
@@ -10954,10 +12516,26 @@ class AdvisorDaemon:
                 "chat_url": gemini_chat_url,
                 "auto_allowed": False,
                 "action_id": card.get("id") if card else None,
-                "created_at": overlay_now_iso(),
+                "created_at": now_iso,
+                "created_at_ts": now,
+                "last_seen_at_ts": now,
+                "expires_at_ts": expires_at_ts,
+                "fingerprint": fingerprint,
+                "turn_id": turn_id,
+                "turn_request_id": payload.get("turn_request_id"),
             }
             with self._permission_lock:
                 self._permission_pending[pending_key] = pending_record
+            self._mark_permission_turn_waiting(
+                sid,
+                ag_id,
+                request_id,
+                tool_name,
+                fingerprint,
+                turn_id=turn_id,
+                chat_url=gemini_chat_url,
+                action_id=pending_record.get("action_id"),
+            )
             self._log_permission_decision(
                 workspace_scope,
                 {
@@ -10966,6 +12544,8 @@ class AdvisorDaemon:
                     "decision": "pending_user_confirmation",
                     "action_id": pending_record.get("action_id"),
                     "write_tool": tool_name in _WRITE_REMOTE_TOOLS,
+                    "fingerprint": fingerprint,
+                    "turn_id": turn_id,
                 },
                 advisor_session_id=sid,
                 action="permission_prompt_created",
@@ -10978,6 +12558,8 @@ class AdvisorDaemon:
                 "ag_session_id": ag_id,
                 "request_id": request_id,
                 "tool_name": tool_name,
+                "fingerprint": fingerprint,
+                "turn_id": turn_id,
                 "auto_allowed": False,
                 "action": card,
                 "card": card,
@@ -10996,18 +12578,189 @@ class AdvisorDaemon:
                     command=ctype,
                     advisor_session_id=sid,
                 )
+            self._ensure_permission_state()
             request_id = str(payload.get("request_id") or "").strip()[:120]
-            pending_key = self._permission_pending_key(sid, request_id) if request_id else ""
-            pending_record: dict[str, Any] | None = None
-            if pending_key:
+            reason = str(payload.get("reason") or "").strip().lower()[:40]
+            tool_name_payload = _normalize_tool_name(payload.get("tool_name"))
+            fingerprint_payload = str(payload.get("fingerprint") or "").strip()[:240]
+            clicked_label = str(payload.get("clicked_label") or "").strip()[:100] or None
+            clicked_kind = str(payload.get("clicked_kind") or "").strip().lower()[:32] or None
+            decision_payload = "deny" if str(payload.get("decision") or "").strip().lower() == "deny" else "allow"
+            ok_flag = bool(payload.get("ok", True))
+            still_visible = bool(payload.get("still_visible")) if "still_visible" in payload else False
+            error_code = str(payload.get("code") or payload.get("error") or "").strip()[:80] or None
+            workspace_scope = str(session.get("workspace_id") or self._audit_workspace_id())
+            if reason == "circuit_open":
+                breaker_key = f"{sid}|{fingerprint_payload or tool_name_payload}"
                 with self._permission_lock:
-                    pending_record = self._permission_pending.pop(pending_key, None)
-            action_id = pending_record.get("action_id") if isinstance(pending_record, dict) else None
-            if action_id:
-                resolved_ok = bool(payload.get("ok", True))
-                card = self.overlay_hub.store.resolve_action(
-                    sid, str(action_id), status="resolved" if resolved_ok else "dismissed"
+                    self._permission_breaker_until[breaker_key] = time.time() + _PERMISSION_BREAKER_COOLDOWN_S
+                self._log_permission_decision(
+                    workspace_scope,
+                    {
+                        "request_id": request_id or None,
+                        "tool_name": tool_name_payload,
+                        "code": error_code or "PERMISSION_CIRCUIT_OPEN",
+                        "fingerprint": fingerprint_payload or None,
+                    },
+                    advisor_session_id=sid,
+                    action="permission_breaker_open",
                 )
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "resolved": False,
+                    "circuit_open": True,
+                    "timestamp": overlay_now_iso(),
+                }
+            pending_key = self._permission_pending_key(sid, request_id) if request_id else ""
+            rec_key = pending_key
+            pending_record: dict[str, Any] | None = None
+            with self._permission_lock:
+                if pending_key:
+                    raw_rec = self._permission_pending.get(pending_key)
+                    if isinstance(raw_rec, dict):
+                        pending_record = dict(raw_rec)
+                if pending_record is None and fingerprint_payload:
+                    for key, rec in self._permission_pending.items():
+                        if rec.get("advisor_session_id") == sid and rec.get("fingerprint") == fingerprint_payload:
+                            pending_record = dict(rec)
+                            rec_key = key
+                            break
+            explicit_decision = isinstance(payload.get("decision"), str) and bool(payload.get("decision").strip())
+            if reason in ("prompt_closed", "prompt_changed") and not explicit_decision:
+                if rec_key:
+                    with self._permission_lock:
+                        self._permission_pending.pop(rec_key, None)
+                action_id = pending_record.get("action_id") if pending_record else None
+                if action_id:
+                    card = self.overlay_hub.store.resolve_action(sid, str(action_id), status="expired")
+                    if card is not None:
+                        self._overlay_publish(
+                            {
+                                "type": "action_resolved",
+                                "advisor_session_id": sid,
+                                "action_id": card.get("id"),
+                                "status": "expired",
+                                "option_id": reason,
+                                "reason": reason,
+                                "card": card,
+                                "timestamp": overlay_now_iso(),
+                            }
+                        )
+                        try:
+                            self._broadcast_overlay_actions_sync(sid, ag_id=ag_id)
+                        except Exception:
+                            pass
+                self._clear_permission_turn_wait(sid, request_id or None, reason=reason)
+                self._log_permission_decision(
+                    workspace_scope,
+                    {
+                        "request_id": request_id or None,
+                        "tool_name": tool_name_payload or (pending_record or {}).get("tool_name"),
+                        "decision": decision_payload,
+                        "reason": reason,
+                        "ok": True,
+                        "still_visible": False,
+                        "fingerprint": fingerprint_payload or (pending_record or {}).get("fingerprint"),
+                    },
+                    advisor_session_id=sid,
+                    action="permission_prompt_closed",
+                )
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "resolved": False,
+                    "closed": True,
+                    "still_visible": False,
+                    "timestamp": overlay_now_iso(),
+                }
+            if pending_record is None:
+                return {
+                    "type": "bridge_ack",
+                    "ok": True,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "resolved": False,
+                    "ignored": True,
+                    "code": "PERMISSION_REQUEST_UNKNOWN",
+                    "timestamp": overlay_now_iso(),
+                }
+            fail_code = None
+            if not ok_flag:
+                fail_code = error_code or "PERMISSION_ANSWER_FAILED"
+            elif still_visible:
+                fail_code = error_code or "PERMISSION_STILL_VISIBLE"
+            if not fail_code and clicked_label and _is_permission_question_label(clicked_label):
+                fail_code = "PERMISSION_CLICKED_TITLE"
+            if (
+                not fail_code
+                and tool_name_payload
+                and pending_record.get("tool_name")
+                and tool_name_payload != pending_record.get("tool_name")
+            ):
+                fail_code = "PERMISSION_TOOL_MISMATCH"
+            if not fail_code and clicked_kind:
+                if decision_payload == "allow" and clicked_kind not in ("allow_once", "always_allow"):
+                    fail_code = "PERMISSION_ACTION_MISMATCH"
+                elif decision_payload == "deny" and clicked_kind != "deny":
+                    fail_code = "PERMISSION_ACTION_MISMATCH"
+            breaker_key = f"{sid}|{pending_record.get('fingerprint') or fingerprint_payload or pending_record.get('tool_name') or ''}"
+            if fail_code:
+                breaker_open = self._permission_note_failure(breaker_key, request_id, fail_code)
+                with self._permission_lock:
+                    rec = self._permission_pending.get(rec_key)
+                    if isinstance(rec, dict):
+                        rec["last_failure"] = fail_code
+                        rec["failures"] = int(rec.get("failures") or 0) + 1
+                        rec["updated_at_ts"] = time.time()
+                self._log_permission_decision(
+                    workspace_scope,
+                    {
+                        "request_id": request_id,
+                        "tool_name": pending_record.get("tool_name") or tool_name_payload,
+                        "decision": decision_payload,
+                        "ok": False,
+                        "still_visible": still_visible,
+                        "clicked_label": clicked_label,
+                        "clicked_kind": clicked_kind,
+                        "code": fail_code,
+                        "error": error_code,
+                        "breaker_open": breaker_open,
+                        "fingerprint": pending_record.get("fingerprint") or fingerprint_payload,
+                    },
+                    advisor_session_id=sid,
+                    action="permission_click_failed",
+                )
+                return {
+                    "type": "bridge_ack",
+                    "ok": False,
+                    "error": fail_code,
+                    "command": ctype,
+                    "advisor_session_id": sid,
+                    "ag_session_id": ag_id,
+                    "request_id": request_id,
+                    "resolved": False,
+                    "still_visible": True,
+                    "breaker_open": breaker_open,
+                    "timestamp": overlay_now_iso(),
+                }
+            with self._permission_lock:
+                self._permission_pending.pop(rec_key, None)
+                self._permission_failures.pop(breaker_key, None)
+                self._permission_breaker_until.pop(breaker_key, None)
+            action_id = pending_record.get("action_id")
+            if action_id:
+                card = self.overlay_hub.store.resolve_action(sid, str(action_id), status="resolved")
                 if card is not None:
                     self._overlay_publish(
                         {
@@ -11015,7 +12768,7 @@ class AdvisorDaemon:
                             "advisor_session_id": sid,
                             "action_id": card.get("id"),
                             "status": card.get("status") or "resolved",
-                            "option_id": payload.get("decision"),
+                            "option_id": decision_payload,
                             "card": card,
                             "timestamp": overlay_now_iso(),
                         }
@@ -11024,19 +12777,20 @@ class AdvisorDaemon:
                         self._broadcast_overlay_actions_sync(sid, ag_id=ag_id)
                     except Exception:
                         pass
-            workspace_scope = str(session.get("workspace_id") or self._audit_workspace_id())
+            self._clear_permission_turn_wait(sid, request_id, reason="resolved")
             self._log_permission_decision(
                 workspace_scope,
                 {
                     "request_id": request_id,
-                    "tool_name": _normalize_tool_name(
-                        payload.get("tool_name") or (pending_record or {}).get("tool_name")
-                    ),
-                    "decision": payload.get("decision"),
-                    "ok": bool(payload.get("ok", True)),
-                    "clicked_label": payload.get("clicked_label"),
-                    "reason": payload.get("reason"),
-                    "error": payload.get("error"),
+                    "tool_name": pending_record.get("tool_name") or tool_name_payload,
+                    "decision": decision_payload,
+                    "ok": True,
+                    "still_visible": still_visible,
+                    "clicked_label": clicked_label,
+                    "clicked_kind": clicked_kind,
+                    "reason": reason or None,
+                    "fingerprint": pending_record.get("fingerprint") or fingerprint_payload,
+                    "turn_id": pending_record.get("turn_id"),
                 },
                 advisor_session_id=sid,
                 action="permission_prompt_resolved",
@@ -11048,7 +12802,7 @@ class AdvisorDaemon:
                 "advisor_session_id": sid,
                 "ag_session_id": ag_id,
                 "request_id": request_id,
-                "resolved": bool(payload.get("ok", True)),
+                "resolved": True,
                 "timestamp": overlay_now_iso(),
             }
 
@@ -13232,6 +14986,567 @@ class AdvisorDaemon:
                 pass
             return paused
 
+    def _workspace_rejected_store(self) -> dict[str, dict[str, Any]]:
+        store = getattr(self, "_rejected_workspace_store", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._rejected_workspace_store = store
+        return store
+
+    @staticmethod
+    def _normalize_workspace_display_path(raw: Any) -> str | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        expanded = os.path.expanduser(raw.strip())
+        try:
+            return normalize_workspace_path(expanded)
+        except Exception:
+            try:
+                return os.path.abspath(expanded)
+            except Exception:
+                return None
+
+    @staticmethod
+    def _workspace_broad_reason(normalized: str) -> str | None:
+        if not normalized:
+            return None
+
+        def _key(p: str) -> str:
+            return os.path.normcase(os.path.abspath(p))
+
+        try:
+            keys = {_key(normalized), os.path.normcase(os.path.realpath(normalized))}
+        except Exception:
+            keys = {_key(normalized)}
+        parts = [p for p in normalized.replace("\\", "/").split("/") if p]
+        if any(p.lower() == ".git" for p in parts):
+            return "git_internal_directory"
+        if any(os.path.dirname(k) == k for k in keys):
+            return "drive_or_filesystem_root"
+        protected_exact: set[str] = set()
+        system_roots: set[str] = set()
+        home_raw = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        if home_raw:
+            home = _key(home_raw)
+            protected_exact.add(home)
+            parent = os.path.dirname(home)
+            if parent and parent != home and os.path.basename(parent).lower() in ("users", "home"):
+                protected_exact.add(parent)
+        for env_name in ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_name)
+            if val:
+                system_roots.add(_key(val))
+        if os.name != "nt":
+            protected_exact.update({_key(p) for p in ("/", "/root", "/home")})
+            system_roots.update(
+                {_key(p) for p in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var", "/opt", "/proc", "/sys", "/dev", "/boot")}
+            )
+        for k in keys:
+            if k in protected_exact:
+                return "user_home_or_root_directory"
+            for root in system_roots:
+                if k == root or k.startswith(root.rstrip("\\/") + os.sep):
+                    return "system_directory"
+        return None
+
+    def _publish_workspace_status(
+        self,
+        advisor_sid: str | None = None,
+        ag_sid: str | None = None,
+        *,
+        info: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        info = info if isinstance(info, dict) else self.resolve_session_workspace_info(advisor_sid, ag_sid)
+        target = advisor_sid or ag_sid
+        if target:
+            msg = {
+                "type": "workspace_status_changed",
+                "advisor_session_id": advisor_sid,
+                "ag_session_id": ag_sid,
+                "workspace_info": info,
+                "timestamp": overlay_now_iso(),
+            }
+            self._overlay_publish(msg, target_session_id=target)
+        return info
+
+    def _record_rejected_workspace(self, workspace_path: Any, ag_session_id: str | None = None) -> None:
+        normalized = self._normalize_workspace_display_path(workspace_path)
+        if not normalized:
+            return
+        ag_sid = ag_session_id.strip() if isinstance(ag_session_id, str) and ag_session_id.strip() else None
+        advisor_sid = None
+        if ag_sid:
+            try:
+                sess = self.db.get_session_by_ag(ag_sid)
+                if isinstance(sess, dict):
+                    advisor_sid = sess.get("advisor_session_id")
+            except Exception:
+                advisor_sid = None
+        entry = {"path": normalized, "at": overlay_now_iso()}
+        store = self._workspace_rejected_store()
+        if ag_sid:
+            store[f"ag:{ag_sid}"] = entry
+        if advisor_sid:
+            store[f"sid:{advisor_sid}"] = entry
+        while len(store) > 400:
+            store.pop(next(iter(store)), None)
+        try:
+            self._publish_workspace_status(advisor_sid, ag_sid)
+        except Exception:
+            pass
+
+    def _clear_rejected_workspace(
+        self, advisor_sid: str | None = None, ag_sid: str | None = None, path: str | None = None
+    ) -> None:
+        store = self._workspace_rejected_store()
+        keys = [k for k in (f"sid:{advisor_sid}" if advisor_sid else None, f"ag:{ag_sid}" if ag_sid else None) if k]
+        path_key = os.path.normcase(path) if isinstance(path, str) and path else None
+        for key in keys:
+            entry = store.get(key)
+            if isinstance(entry, dict) and (
+                path_key is None or os.path.normcase(str(entry.get("path") or "")) == path_key
+            ):
+                store.pop(key, None)
+
+    def overlay_list_workspaces(
+        self, advisor_session_id: str | None = None, ag_session_id: str | None = None
+    ) -> dict[str, Any]:
+        info = self.resolve_session_workspace_info(advisor_session_id, ag_session_id)
+        current_norm = os.path.normcase(str(info.get("path") or ""))
+        rows: list[dict[str, Any]] = []
+        for item in self.workspaces_payload():
+            row = dict(item)
+            row["current"] = bool(
+                current_norm and os.path.normcase(str(row.get("path") or "")) == current_norm
+            )
+            rows.append(row)
+        return {
+            "workspace_info": info,
+            "workspace": info,
+            "workspaces": rows,
+            "count": len(rows),
+        }
+
+    def overlay_project_memory_op(
+        self,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        command_l = str(command or "project_memory_op").strip().lower()
+        raw_action = body.get("op") if isinstance(body.get("op"), str) else ""
+        if not raw_action and isinstance(body.get("memory_action"), str):
+            raw_action = body.get("memory_action")
+        if not raw_action and isinstance(body.get("action"), str) and body.get("action") not in (
+            "project_memory_op",
+            "project_memory_list",
+            "project_memory_add",
+            "project_memory_deactivate",
+        ):
+            raw_action = body.get("action")
+        if command_l == "project_memory_list":
+            action_value = "list"
+        elif command_l == "project_memory_add":
+            action_value = "upsert"
+        elif command_l == "project_memory_deactivate":
+            action_value = "deactivate"
+        else:
+            action_value = str(raw_action or "list").strip().lower()
+        if action_value not in ("list", "upsert", "deactivate"):
+            return {
+                "ok": False,
+                "error": "INVALID_ACTION",
+                "message": "action must be list, upsert, or deactivate",
+            }
+        info = self.resolve_session_workspace_info(advisor_session_id, ag_session_id)
+        ws_path = info.get("path") if isinstance(info.get("path"), str) else ""
+        if not ws_path:
+            return {
+                "ok": False,
+                "error": "WORKSPACE_UNBOUND",
+                "message": "当前会话未绑定工作区，无法使用项目记忆",
+                "workspace_info": info,
+                "workspace": info,
+            }
+        if not info.get("allowed"):
+            return {
+                "ok": False,
+                "error": "WORKSPACE_NOT_ALLOWED",
+                "message": info.get("reason_message") or "当前工作区尚未加入白名单",
+                "workspace_info": info,
+                "workspace": info,
+            }
+        try:
+            ws_id = compute_workspace_id(ws_path)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "WORKSPACE_ID_FAILED",
+                "message": str(exc),
+            }
+        category = body.get("category") if isinstance(body.get("category"), str) and body.get("category").strip() else "decision"
+        title = body.get("title") if isinstance(body.get("title"), str) else ""
+        content = body.get("content") if isinstance(body.get("content"), str) else ""
+        mem_id = body.get("mem_id") if isinstance(body.get("mem_id"), str) and body.get("mem_id").strip() else None
+        try:
+            if action_value == "list":
+                rows = self.memory_store.list(ws_id, active_only=True)
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "action": "list",
+                    "memory_action": "list",
+                    "workspace_id": ws_id,
+                    "memories": rows,
+                    "count": len(rows),
+                }
+            elif action_value == "upsert":
+                if len(content.strip()) > 600:
+                    return {
+                        "ok": False,
+                        "error": "CONTENT_TOO_LONG",
+                        "message": "项目记忆内容超过 600 字符限制",
+                    }
+                row = self.memory_store.upsert(
+                    workspace_id=ws_id,
+                    category=category,
+                    title=title,
+                    content=content,
+                    source="user",
+                    mem_id=mem_id,
+                )
+                rows = self.memory_store.list(ws_id, active_only=True)
+                out = {
+                    "ok": True,
+                    "action": "upsert",
+                    "memory_action": "upsert",
+                    "workspace_id": ws_id,
+                    "memory": row,
+                    "memories": rows,
+                    "count": len(rows),
+                }
+            else:
+                if not mem_id:
+                    return {
+                        "ok": False,
+                        "error": "INVALID_MEMORY",
+                        "message": "deactivate requires mem_id",
+                    }
+                existing = self.db.get_memory(mem_id.strip())
+                if existing is None or existing.get("workspace_id") != ws_id:
+                    return {
+                        "ok": False,
+                        "error": "MEMORY_NOT_FOUND",
+                        "message": f"memory not found: {mem_id}",
+                    }
+                row = self.memory_store.deactivate(mem_id.strip())
+                rows = self.memory_store.list(ws_id, active_only=True)
+                out = {
+                    "ok": True,
+                    "action": "deactivate",
+                    "memory_action": "deactivate",
+                    "workspace_id": ws_id,
+                    "memory": row,
+                    "memories": rows,
+                    "count": len(rows),
+                }
+        except MemoryValidationError as exc:
+            return {"ok": False, "error": exc.code, "message": str(exc)}
+        except MemoryNotFoundError as exc:
+            return {"ok": False, "error": "MEMORY_NOT_FOUND", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": "PROJECT_MEMORY_FAILED", "message": str(exc)}
+        try:
+            self.log(
+                self._audit_workspace_id(),
+                "auth_event",
+                f"overlay project_memory_op {action_value}",
+                {
+                    "ok": True,
+                    "source": "overlay_local",
+                    "mem_id": (out.get("memory") or {}).get("mem_id") if isinstance(out.get("memory"), dict) else mem_id,
+                    "category": category if action_value == "upsert" else None,
+                },
+            )
+        except Exception:
+            pass
+        return out
+
+    def overlay_session_fork_snapshot(
+        self,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        command_l = str(command or "session_fork_snapshot").strip().lower()
+        raw_action = body.get("op") if isinstance(body.get("op"), str) else ""
+        if not raw_action and isinstance(body.get("fork_action"), str):
+            raw_action = body.get("fork_action")
+        if not raw_action and isinstance(body.get("action"), str) and not body.get("action").startswith("session_fork_snapshot"):
+            raw_action = body.get("action")
+        if command_l in ("session_fork_snapshot_get", "session_fork_snapshot_continue"):
+            action_value = "get"
+        elif command_l == "session_fork_snapshot_seal":
+            action_value = "save"
+        else:
+            candidate = str(raw_action or "get").strip().lower()
+            action_value = "save" if candidate in ("save", "seal") else "get"
+        info = self.resolve_session_workspace_info(advisor_session_id, ag_session_id)
+        ws_path = info.get("path") if isinstance(info.get("path"), str) else ""
+        if not ws_path:
+            return {
+                "ok": False,
+                "error": "WORKSPACE_UNBOUND",
+                "message": "当前会话未绑定工作区，无法封存或生成接续快照",
+                "workspace_info": info,
+                "workspace": info,
+            }
+        if not info.get("allowed"):
+            return {
+                "ok": False,
+                "error": "WORKSPACE_NOT_ALLOWED",
+                "message": info.get("reason_message") or "当前工作区尚未加入白名单",
+                "workspace_info": info,
+                "workspace": info,
+            }
+        handoff_goal = body.get("handoff_goal") if isinstance(body.get("handoff_goal"), str) else None
+        source_ag = body.get("source_ag_session_id")
+        if not isinstance(source_ag, str) or not source_ag.strip():
+            source_ag = ag_session_id or info.get("ag_session_id") or None
+        target_ag = body.get("target_ag_session_id") if isinstance(body.get("target_ag_session_id"), str) else None
+        try:
+            if action_value == "save":
+                if not isinstance(source_ag, str) or not source_ag.strip():
+                    return {
+                        "ok": False,
+                        "error": "SESSION_REQUIRED",
+                        "message": "封存阶段需要绑定当前 Gemini 会话 ID",
+                    }
+                source_clean = source_ag.strip()
+                payload_value = body.get("payload") if isinstance(body.get("payload"), dict) else None
+                if not payload_value:
+                    got = self.fork_engine.get_fork_snapshot(
+                        ws_path,
+                        source_clean,
+                        handoff_goal=handoff_goal,
+                    )
+                    payload_value = got.get("payload") if isinstance(got, dict) else None
+                if not isinstance(payload_value, dict) or not payload_value:
+                    return {
+                        "ok": False,
+                        "error": "INVALID_FORK_PAYLOAD",
+                        "message": "无法生成六字段接续快照内容",
+                    }
+                row = self.fork_engine.save_fork_snapshot(
+                    ws_path,
+                    source_clean,
+                    payload_value,
+                    target_ag_session_id=target_ag,
+                )
+            else:
+                source = source_ag.strip() if isinstance(source_ag, str) and source_ag.strip() else None
+                row = self.fork_engine.get_fork_snapshot(
+                    ws_path,
+                    source,
+                    handoff_goal=handoff_goal,
+                )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(getattr(exc, "code", "FORK_ERROR") or "FORK_ERROR"),
+                "message": str(exc),
+            }
+        snapshot_payload = row.get("payload") if isinstance(row, dict) else {}
+        if isinstance(snapshot_payload, str):
+            try:
+                parsed = json.loads(snapshot_payload)
+                snapshot_payload = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                snapshot_payload = {}
+        if not isinstance(snapshot_payload, dict):
+            snapshot_payload = {}
+        fields = (
+            "original_goal",
+            "completed_work",
+            "key_decisions_and_rejected",
+            "important_files",
+            "open_issues",
+            "prior_advice_and_resolution",
+        )
+        summary6 = {field: snapshot_payload.get(field, "") for field in fields}
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": action_value,
+            "fork_action": action_value,
+            "fork_snapshot_id": row.get("snapshot_id") if isinstance(row, dict) else None,
+            "snapshot": row,
+            "fork_snapshot": row,
+            "payload": snapshot_payload,
+            "summary6": summary6,
+            "source_type": row.get("source_type") if isinstance(row, dict) else None,
+        }
+        try:
+            self.log(
+                self._audit_workspace_id(),
+                "auth_event",
+                f"overlay session_fork_snapshot {action_value}",
+                {
+                    "ok": True,
+                    "source": "overlay_local",
+                    "snapshot_id": out.get("fork_snapshot_id"),
+                },
+            )
+        except Exception:
+            pass
+        return out
+
+    def resolve_session_workspace_info(
+        self, advisor_session_id: str | None = None, ag_session_id: str | None = None
+    ) -> dict[str, Any]:
+        advisor_sid = advisor_session_id.strip() if isinstance(advisor_session_id, str) and advisor_session_id.strip() else None
+        ag_sid = ag_session_id.strip() if isinstance(ag_session_id, str) and ag_session_id.strip() else None
+        session = None
+        try:
+            if advisor_sid:
+                session = self.db.get_session(advisor_sid)
+            if session is None and ag_sid:
+                session = self.db.get_session_by_ag(ag_sid)
+        except Exception:
+            session = None
+        if isinstance(session, dict):
+            advisor_sid = advisor_sid or session.get("advisor_session_id")
+            ag_sid = ag_sid or session.get("ag_session_id")
+        bound_raw = session.get("workspace_path") if isinstance(session, dict) else None
+        store = self._workspace_rejected_store()
+        rejected_entry = store.get(f"ag:{ag_sid}") if ag_sid else None
+        if rejected_entry is None and advisor_sid:
+            rejected_entry = store.get(f"sid:{advisor_sid}")
+        source = "none"
+        raw_path = None
+        rejected_at = None
+        if isinstance(bound_raw, str) and bound_raw.strip():
+            raw_path = bound_raw
+            source = "session_bound"
+        elif isinstance(rejected_entry, dict) and rejected_entry.get("path"):
+            raw_path = rejected_entry.get("path")
+            source = "last_rejected_push"
+            rejected_at = rejected_entry.get("at")
+        normalized = self._normalize_workspace_display_path(raw_path)
+        info: dict[str, Any] = {
+            "path": normalized,
+            "source": source,
+            "advisor_session_id": advisor_sid,
+            "ag_session_id": ag_sid,
+            "allowed": False,
+            "can_add": False,
+            "exists": False,
+            "status": "unbound",
+            "reason_code": "WORKSPACE_UNBOUND",
+            "reason_message": "当前会话尚未绑定工作区目录",
+            "last_rejected_at": rejected_at,
+        }
+        if not normalized:
+            return info
+        exists = os.path.isdir(normalized)
+        info["exists"] = exists
+        if not exists:
+            info.update(
+                status="path_missing",
+                reason_code="WORKSPACE_PATH_MISSING",
+                reason_message="当前会话绑定的工作区目录不存在",
+            )
+            return info
+        allowed_keys = set()
+        for p in self.config.allowed_workspaces:
+            np = self._normalize_workspace_display_path(p)
+            if np:
+                allowed_keys.add(os.path.normcase(np))
+        if os.path.normcase(normalized) in allowed_keys:
+            info.update(
+                status="allowed",
+                allowed=True,
+                reason_code="WORKSPACE_ALREADY_ALLOWED",
+                reason_message="工作区已加入白名单",
+            )
+            return info
+        broad = self._workspace_broad_reason(normalized)
+        if broad:
+            info.update(
+                status="can_add",
+                can_add=False,
+                reason_code="WORKSPACE_TOO_BROAD",
+                reason_message=f"目录范围过大（{broad}），拒绝加入白名单",
+            )
+            return info
+        info.update(status="can_add", can_add=True, reason_code=None, reason_message=None)
+        return info
+
+    def workspace_add_current(
+        self,
+        *,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+        expected_workspace_path: str | None = None,
+        user_confirmed: bool = False,
+        audit_source: str = "overlay_local",
+        client_action_id: str | None = None,
+    ) -> dict[str, Any]:
+        if user_confirmed is not True:
+            raise ApiError(400, "LOCAL_CONFIRM_REQUIRED", "local explicit user confirmation is required")
+        if self.kill_switch.is_paused():
+            raise ApiError(409, "KILL_SWITCH_ACTIVE", "kill switch is active; workspace changes are blocked")
+        info = self.resolve_session_workspace_info(advisor_session_id, ag_session_id)
+        path = info.get("path")
+        advisor_sid = info.get("advisor_session_id")
+        ag_sid = info.get("ag_session_id")
+        if not isinstance(path, str) or not path:
+            raise ApiError(409, "WORKSPACE_UNBOUND", "current session has no bound workspace")
+        if expected_workspace_path is not None:
+            raw_expected = _require_text(expected_workspace_path, "expected_workspace_path", max_len=2048)
+            expected = self._normalize_workspace_display_path(raw_expected)
+            if not expected or os.path.normcase(expected) != os.path.normcase(path):
+                raise ApiError(409, "WORKSPACE_PATH_MISMATCH", "expected workspace does not match current bound session workspace")
+        status = info.get("status")
+        if status == "path_missing":
+            raise ApiError(400, "WORKSPACE_PATH_MISSING", "current session workspace directory does not exist")
+        if info.get("reason_code") == "WORKSPACE_TOO_BROAD":
+            raise ApiError(400, "WORKSPACE_TOO_BROAD", "current session workspace path is too broad to whitelist")
+        if status == "allowed":
+            if info.get("source") == "session_bound":
+                self._clear_rejected_workspace(advisor_sid, ag_sid, path)
+            fresh = self._publish_workspace_status(advisor_sid, ag_sid)
+            raise ApiError(409, "WORKSPACE_ALREADY_ALLOWED", "workspace is already in allowed_workspaces", workspace_info=fresh)
+        try:
+            workspaces = self.add_workspace(path, audit_source=audit_source)
+        except ApiError as exc:
+            if exc.code == "WORKSPACE_EXISTS":
+                if info.get("source") == "session_bound":
+                    self._clear_rejected_workspace(advisor_sid, ag_sid, path)
+                fresh = self._publish_workspace_status(advisor_sid, ag_sid)
+                raise ApiError(
+                    409, "WORKSPACE_ALREADY_ALLOWED", "workspace is already in allowed_workspaces", workspace_info=fresh
+                ) from exc
+            if exc.code == "WORKSPACE_NOT_FOUND":
+                raise ApiError(400, "WORKSPACE_PATH_MISSING", exc.message) from exc
+            if exc.code in ("CONFIG_WRITE_FAILED", "CONFIG_INVALID"):
+                raise ApiError(500, "CONFIG_PERSIST_FAILED", exc.message) from exc
+            raise
+        if info.get("source") == "session_bound":
+            self._clear_rejected_workspace(advisor_sid, ag_sid, path)
+        fresh = self._publish_workspace_status(advisor_sid, ag_sid)
+        return {
+            "ok": True,
+            "workspace_info": fresh,
+            "workspace_path": path,
+            "workspaces": workspaces,
+            "client_action_id": client_action_id,
+        }
+
     def workspaces_payload(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for path in self.config.allowed_workspaces:
@@ -13246,7 +15561,7 @@ class AdvisorDaemon:
             result.append(item)
         return result
 
-    def add_workspace(self, raw_path: str) -> list[dict[str, Any]]:
+    def add_workspace(self, raw_path: str, *, audit_source: str | None = None) -> list[dict[str, Any]]:
         raw = _require_text(raw_path, "path", max_len=2048)
         expanded = os.path.expanduser(raw)
         if not os.path.isabs(expanded):
@@ -13261,11 +15576,16 @@ class AdvisorDaemon:
             new_list = list(self.config.allowed_workspaces) + [normalized]
             validated = self._apply_config_changes(allowed_workspaces=new_list)
             self.config.allowed_workspaces = list(validated.allowed_workspaces)
+            audit_detail: dict[str, Any] = {"workspace_path": normalized}
+            audit_action = "workspace added to whitelist"
+            if audit_source:
+                audit_detail["source"] = audit_source
+                audit_action = f"workspace added to whitelist ({audit_source})"
             self.log(
                 self._audit_workspace_id(),
                 "auth_event",
-                "workspace added to whitelist",
-                {"workspace_path": normalized},
+                audit_action,
+                audit_detail,
             )
             return self.workspaces_payload()
 
@@ -13324,15 +15644,63 @@ class AdvisorDaemon:
                 "watcher_owner": "none",
             }
 
+    def _turn_queue_snapshot(self) -> dict[str, Any]:
+        self._ensure_turn_state()
+        with self._turn_lock:
+            active = self._active_turn_snapshot_locked()
+            entries = [
+                entry
+                for entry in list(getattr(self, "_turn_queue", []) or [])
+                if isinstance(entry, dict)
+            ]
+        queue = [
+            {
+                "turn_id": entry.get("turn_id"),
+                "advisor_session_id": entry.get("advisor_session_id"),
+                "ag_session_id": entry.get("ag_session_id"),
+                "state": entry.get("state"),
+                "mode": entry.get("mode"),
+                "request_id": entry.get("request_id"),
+                "priority": entry.get("priority", 1),
+                "created_at": entry.get("created_at"),
+            }
+            for entry in entries[:50]
+        ]
+        return {
+            "active_turn": active,
+            "queue_length": len(entries),
+            "queue": queue,
+        }
+
     def get_status(self) -> dict[str, Any]:
+        turn_snapshot = self._turn_queue_snapshot()
+        ws_hub = getattr(self, "ws_hub", None)
+        bridge_connected = bool(ws_hub.has_role("pwa_bridge")) if ws_hub is not None else False
+        overlay_connected = bool(ws_hub.has_role("ag_overlay")) if ws_hub is not None else False
         with self.op_lock:
             tunnel_status = self.tunnel_manager.status()
             pending = len(self.db.list_tasks(review_state=ReviewState.PENDING_TRIGGER, limit=1000))
             reading = len(self.db.list_tasks(review_state=ReviewState.GEMINI_READING, limit=1000))
             sessions_count = len(self.db.list_sessions(include_archived=False))
             public_url = tunnel_status.get("public_url") if tunnel_status.get("running") else None
+            lead_session = None
+            try:
+                active_sid = getattr(self, "_active_session_id", None) or self.get_active_session_id()
+                if active_sid:
+                    lead_session = self.db.get_session(str(active_sid))
+            except Exception:
+                lead_session = None
             return {
                 "ok": True,
+                "bridge_connected": bridge_connected,
+                "overlay_connected": overlay_connected,
+                "active_turn": turn_snapshot.get("active_turn"),
+                "queue_depth": int(turn_snapshot.get("queue_length") or 0),
+                "queue_length": int(turn_snapshot.get("queue_length") or 0),
+                "queue_state": {
+                    **turn_snapshot,
+                    "bridge_connected": bridge_connected,
+                },
                 "daemon": {
                     "running": bool(self._started),
                     "boot_id": self.boot_id,
@@ -13359,6 +15727,8 @@ class AdvisorDaemon:
                 "registered_clients": self.remote_auth.registered_client_count(),
                 "ws_auth_timeout_seconds": WS_AUTH_TIMEOUT_SECONDS,
                 "overlay_patch": self.get_patch_status(),
+                "workspace_info": self.resolve_session_workspace_info(getattr(self, "_active_session_id", None)),
+                "advisor_lead": self._advisor_lead_status_for(lead_session),
             }
 
     def _enrich_fork_snapshot(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -13834,10 +16204,17 @@ class AdvisorDaemon:
     # ------------------------------------------------------------------
     # Local MCP bridge backend (/api/mcp/*)
     # ------------------------------------------------------------------
-    def _resolve_workspace(self, workspace_path: str) -> tuple[Path, str]:
+    def _resolve_workspace(
+        self, workspace_path: str, *, ag_session_id: str | None = None
+    ) -> tuple[Path, str]:
         try:
             resolved = self.config.ensure_allowed_workspace(workspace_path)
         except WorkspaceNotAllowedError as exc:
+            if isinstance(ag_session_id, str) and ag_session_id.strip():
+                try:
+                    self._record_rejected_workspace(workspace_path, ag_session_id=ag_session_id)
+                except Exception:
+                    pass
             raise ApiError(403, "WORKSPACE_NOT_ALLOWED", str(exc)) from exc
         return resolved, compute_workspace_id(resolved)
 
@@ -13946,8 +16323,11 @@ class AdvisorDaemon:
 
     def mcp_advisor_push(self, body: PushBody, *, auto_dispatch: bool = True) -> dict[str, Any]:
         started = time.perf_counter()
-        resolved, workspace_id = self._resolve_workspace(_require_text(body.workspace_path, "workspace_path", max_len=2048))
         ag_session_id = _require_text(body.ag_session_id, "ag_session_id", max_len=256)
+        resolved, workspace_id = self._resolve_workspace(
+            _require_text(body.workspace_path, "workspace_path", max_len=2048),
+            ag_session_id=ag_session_id,
+        )
         execution_id = _require_text(body.execution_id, "execution_id", max_len=256)
         event_id = _require_text(body.event_id, "event_id", max_len=256)
         stage = _require_text(body.stage, "stage", max_len=200)
@@ -13962,6 +16342,15 @@ class AdvisorDaemon:
                 changed_files.append(text[:512])
         if len(changed_files) > 500:
             raise ApiError(400, "INVALID_REQUEST", "too many changed_files")
+        try:
+            raw_file_manifest = getattr(body, "file_manifest", None)
+            if raw_file_manifest is None and isinstance(body, Mapping):
+                raw_file_manifest = body.get("file_manifest")
+            file_manifest = normalize_file_manifest(
+                raw_file_manifest or [], workspace_root=resolved
+            )
+        except ProjectContextError as exc:
+            raise ApiError(400, exc.code, exc.message) from exc
 
         with self.op_lock:
             try:
@@ -14023,6 +16412,7 @@ class AdvisorDaemon:
                     event_id=event_id,
                     changed_files=changed_files,
                     memories=memories,
+                    file_manifest=file_manifest,
                 )
             except Exception as exc:
                 raise ApiError(422, "CONTEXT_BUILD_FAILED", str(exc)) from exc
@@ -14164,10 +16554,11 @@ class AdvisorDaemon:
         """Queue a side-channel shadow checkpoint without advancing the session generation."""
 
         started = time.perf_counter()
-        resolved, workspace_id = self._resolve_workspace(
-            _require_text(body.workspace_path, "workspace_path", max_len=2048)
-        )
         ag_session_id = _require_text(body.ag_session_id, "ag_session_id", max_len=256)
+        resolved, workspace_id = self._resolve_workspace(
+            _require_text(body.workspace_path, "workspace_path", max_len=2048),
+            ag_session_id=ag_session_id,
+        )
         execution_id = _require_text(body.execution_id, "execution_id", max_len=256)
         event_id = _require_text(body.event_id, "event_id", max_len=256)
         stage = _require_text(body.stage or "shadow:stream", "stage", max_len=200)
@@ -14184,6 +16575,15 @@ class AdvisorDaemon:
                 changed_files.append(text[:512])
         if len(changed_files) > 500:
             raise ApiError(400, "INVALID_REQUEST", "too many changed_files")
+        try:
+            raw_file_manifest = getattr(body, "file_manifest", None)
+            if raw_file_manifest is None and isinstance(body, Mapping):
+                raw_file_manifest = body.get("file_manifest")
+            file_manifest = normalize_file_manifest(
+                raw_file_manifest or [], workspace_root=resolved
+            )
+        except ProjectContextError as exc:
+            raise ApiError(400, exc.code, exc.message) from exc
 
         with self.op_lock:
             try:
@@ -14241,6 +16641,7 @@ class AdvisorDaemon:
                     event_id=event_id,
                     changed_files=changed_files,
                     memories=memories,
+                    file_manifest=file_manifest,
                 )
             except Exception as exc:
                 raise ApiError(422, "CONTEXT_BUILD_FAILED", str(exc)) from exc
@@ -14929,7 +17330,10 @@ class AdvisorDaemon:
                 },
                 workspace_id=workspace_id,
             )
-            return {"ok": True, **result}
+            lead_link = self._register_lead_fork_best_effort(
+                source, target, str(resolved)
+            )
+            return {"ok": True, **result, "advisor_lead": lead_link}
 
     def mcp_advisor_memory(self, body: MemoryBody) -> dict[str, Any]:
         started = time.perf_counter()
@@ -15011,6 +17415,25 @@ class AdvisorDaemon:
                     ):
                         valid_pass_task_id = task["task_id"]
                         break
+            try:
+                lead_mgr = getattr(self, "advisor_lead", None)
+                if (
+                    lead_mgr is not None
+                    and discover_hub_runtime() is not None
+                    and self.directive_store.list_exit_pending(limit=1)
+                ):
+                    lead_mgr.reconcile_pending_exits()
+            except Exception:
+                pass
+            lead_status = self._advisor_lead_status_for(
+                session
+                or {
+                    "advisor_session_id": None,
+                    "ag_session_id": ag_session_id,
+                    "workspace_id": workspace_id,
+                },
+                workspace_id=workspace_id,
+            )
             return {
                 "ok": True,
                 "workspace_id": workspace_id,
@@ -15022,6 +17445,8 @@ class AdvisorDaemon:
                 "has_valid_pass": valid_pass_task_id is not None,
                 "valid_pass_task_id": valid_pass_task_id,
                 "pending_count": pending_count,
+                "planning_freshness": planning_freshness(resolved),
+                "advisor_lead": lead_status,
             }
 
     def mcp_advisor_control(self, body: AgentControlBody) -> dict[str, Any]:
@@ -15031,6 +17456,137 @@ class AdvisorDaemon:
         except AgentControlError as exc:
             raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
         except LoopError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+
+    def dispatch_fact_correction_prompt(self, gate: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(gate, dict):
+            return {
+                "ok": False,
+                "dispatched": False,
+                "error_code": "INVALID_GATE",
+                "message": "gate must be a dict",
+            }
+        task_id = gate.get("task_id")
+        advisor_sid = gate.get("advisor_session_id")
+        ag_sid = gate.get("ag_session_id")
+        task = None
+        if isinstance(task_id, str) and task_id.strip():
+            try:
+                task = self.db.get_task(task_id.strip())
+            except Exception:
+                task = None
+        if isinstance(task, dict):
+            advisor_sid = advisor_sid or task.get("advisor_session_id")
+            ag_sid = ag_sid or task.get("ag_session_id")
+        session = None
+        ref = advisor_sid or ag_sid
+        if isinstance(ref, str) and ref.strip():
+            try:
+                session = self._resolve_session_ref(ref.strip())
+            except Exception:
+                session = None
+        prompt = str(gate.get("prompt_text") or build_fact_correction_prompt(gate))
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "mode": "fact_correction",
+            "allow_create_chat": False,
+            "tool_mode": True,
+        }
+        if isinstance(session, dict):
+            kwargs["session"] = session
+        elif isinstance(advisor_sid, str) and advisor_sid.strip():
+            kwargs["advisor_session_id"] = advisor_sid.strip()
+        elif isinstance(ag_sid, str) and ag_sid.strip():
+            kwargs["ag_session_id"] = ag_sid.strip()
+        if isinstance(task_id, str) and task_id.strip():
+            kwargs["task_id"] = task_id.strip()
+        try:
+            result = self._dispatch_prompt_async(**kwargs)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "dispatched": False,
+                "error_code": "DISPATCH_FAILED",
+                "message": redact_secrets(str(exc))[:400],
+            }
+        if isinstance(result, dict):
+            out = dict(result)
+        else:
+            out = {"ok": bool(result)}
+        out.setdefault("dispatched", bool(out.get("ok")))
+        redacted = redact_value(out)
+        return redacted if isinstance(redacted, dict) else out
+
+    def handle_fact_gate(self, body: FactGateBody) -> dict[str, Any]:
+        action = _require_text(body.action, "action", max_len=64).lower()
+        workspace_path = (body.workspace_path or "").strip()
+        workspace_id = (body.workspace_id or "").strip()
+        advisor_sid = (body.advisor_session_id or "").strip() or None
+        ag_sid = (body.ag_session_id or "").strip() or None
+        session = None
+        if advisor_sid or ag_sid:
+            try:
+                session = self._resolve_session_ref(advisor_sid or ag_sid or "")
+            except Exception:
+                session = None
+        if isinstance(session, dict):
+            advisor_sid = str(session.get("advisor_session_id") or advisor_sid or "") or None
+            ag_sid = str(session.get("ag_session_id") or ag_sid or "") or None
+            if not workspace_path:
+                workspace_path = str(session.get("workspace_path") or "")
+        if not workspace_path and not workspace_id:
+            try:
+                active_id = self.get_active_session_id()
+            except Exception:
+                active_id = None
+            active_session = self._resolve_session_ref(active_id) if active_id else None
+            if isinstance(active_session, dict):
+                workspace_path = str(active_session.get("workspace_path") or "")
+                if not advisor_sid:
+                    advisor_sid = str(active_session.get("advisor_session_id") or "") or None
+                if not ag_sid:
+                    ag_sid = str(active_session.get("ag_session_id") or "") or None
+        if workspace_path:
+            _resolved, workspace_id = self._resolve_workspace(
+                workspace_path, ag_session_id=ag_sid
+            )
+        elif not workspace_id:
+            raise ApiError(400, "WORKSPACE_REQUIRED", "workspace_path or workspace_id is required")
+        try:
+            if action in ("open", "open_correction", "correction", "fact_correction", "open_fact_correction"):
+                return self.fact_gate.open_correction(
+                    workspace_path=workspace_path,
+                    workspace_id=workspace_id,
+                    advisor_session_id=advisor_sid,
+                    ag_session_id=ag_sid,
+                    task_id=body.task_id,
+                    items=body.items,
+                    summary=body.summary,
+                    dispatch=bool(body.dispatch),
+                )
+            if action in ("confirm", "confirm_correction", "clear", "clear_correction"):
+                return self.fact_gate.confirm_correction(
+                    workspace_path=workspace_path,
+                    workspace_id=workspace_id,
+                    gate_id=body.gate_id,
+                    advisor_session_id=advisor_sid,
+                    no_factual_conflict=bool(body.no_factual_conflict),
+                    confirmation_text=body.confirmation_text,
+                    revised_plan_summary=body.revised_plan_summary,
+                )
+            if action in ("status", "get", "check"):
+                return self.fact_gate.status(
+                    workspace_path=workspace_path,
+                    workspace_id=workspace_id,
+                    advisor_session_id=advisor_sid,
+                    gate_id=body.gate_id,
+                )
+            raise ApiError(
+                400,
+                "INVALID_ACTION",
+                f"unsupported fact_gate action: {action!r}; use open/confirm/status",
+            )
+        except FactGateError as exc:
             raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
 
 
@@ -15086,6 +17642,26 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
             )
         path = request.url.path
         if path == "/api" or path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            if origin is not None and str(origin).strip():
+                origin_value = str(origin).strip()
+                console_origin = f"http://127.0.0.1:{int(daemon.config.local_port)}"
+                origin_ok = origin_value == console_origin
+                if not origin_ok and path == "/api/shell/workdir_diff":
+                    # Browser-extension bridge keeps using its own origin for workdir diff only.
+                    origin_ok = origin_value.startswith("chrome-extension://") or origin_value in (
+                        "vscode-file://vscode-app",
+                        "vscode-file://vscode-app/",
+                    )
+                if not origin_ok:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "ok": False,
+                            "error": "INVALID_ORIGIN",
+                            "message": "Origin is not allowed for local admin API",
+                        },
+                    )
             if not daemon.local_auth.verify_bearer_header(request.headers.get("authorization")):
                 return JSONResponse(
                     status_code=401,
@@ -15253,7 +17829,19 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
-        return {"ok": True, "protocol_version": PROTOCOL_VERSION}
+        return {
+            "ok": True,
+            "protocol_version": PROTOCOL_VERSION,
+            "daemon_version": DAEMON_BUILD_ID,
+            "boot_id": getattr(daemon, "boot_id", None),
+            "started_at": getattr(daemon, "started_at", None),
+            "supported_collab_modes": ["daily", "deep", "gemini_lead"],
+            "features": {
+                "gemini_lead": True,
+                "permission_waiting": True,
+                "hub_workspace_id": True,
+            },
+        }
 
     @app.get("/api/perf/summary")
     def api_perf_summary() -> dict[str, Any]:
@@ -15359,6 +17947,23 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         paused = daemon.set_paused_writes(bool(value))
         return {"ok": True, "paused_writes": paused}
 
+    @app.post("/api/planning/sync")
+    @app.post("/api/mcp/planning_sync")
+    def api_planning_sync(body: PlanningSyncBody) -> dict[str, Any]:
+        resolved, _workspace_id = daemon._resolve_workspace(body.workspace_path)
+        mode = str(body.mode or "check").strip().lower()
+        if mode != "check":
+            if daemon.kill_switch.is_paused() or bool(getattr(daemon.config, "paused_writes", False)):
+                raise ApiError(403, "WRITE_PAUSED", "writes are paused by kill switch")
+        try:
+            return sync_planning_docs(
+                resolved,
+                mode=mode,
+                expected_sha256=body.expected_sha256,
+            )
+        except PlanningIndexError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+
     @app.get("/api/handoffs")
     @app.get("/api/handoffs/status")
     def api_handoffs(
@@ -15392,6 +17997,26 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     def api_add_workspace(body: WorkspaceAddBody) -> dict[str, Any]:
         workspaces = daemon.add_workspace(body.path)
         return {"ok": True, "workspaces": workspaces}
+
+    @app.post("/api/workspaces/add-current")
+    def api_add_current_workspace(body: WorkspaceAddCurrentBody, request: Request) -> dict[str, Any]:
+        local_header = request.headers.get("x-advisor-local-ui")
+        if not isinstance(local_header, str) or not local_header.strip():
+            raise ApiError(
+                403,
+                "LOCAL_UI_REQUIRED",
+                "X-Advisor-Local-UI header is required for local workspace whitelist action",
+            )
+        header_value = local_header.strip().lower()
+        audit_source = "qt_orb_local" if header_value.startswith("qt") else "local_ui"
+        return daemon.workspace_add_current(
+            advisor_session_id=body.advisor_session_id,
+            ag_session_id=body.ag_session_id,
+            expected_workspace_path=body.expected_workspace_path,
+            user_confirmed=body.user_confirmed,
+            audit_source=audit_source,
+            client_action_id=body.client_action_id,
+        )
 
     @app.delete("/api/workspaces")
     def api_remove_workspace(
@@ -15447,6 +18072,35 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.get("/api/inbox")
     def api_inbox() -> dict[str, Any]:
         return daemon.list_inbox_payload()
+
+    def _panel_http(fn: Any) -> dict[str, Any]:
+        try:
+            return fn()
+        except panel_console.PanelActionError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.extra) from exc
+
+    @app.get("/api/sessions/{advisor_session_id}/detail")
+    def api_session_detail(advisor_session_id: str) -> dict[str, Any]:
+        return _panel_http(lambda: panel_console.build_session_detail(daemon, advisor_session_id))
+
+    @app.get("/api/sessions/{advisor_session_id}/planning-doc")
+    def api_session_planning_doc(
+        advisor_session_id: str,
+        rel_path: str = Query(default=""),
+    ) -> dict[str, Any]:
+        return _panel_http(
+            lambda: panel_console.read_session_planning_doc(daemon, advisor_session_id, rel_path)
+        )
+
+    @app.post("/api/mcp/panel_action")
+    def api_mcp_panel_action(body: AgentControlBody) -> dict[str, Any]:
+        if body.user_confirmed is not None or body.auto_approved is not None:
+            raise ApiError(403, "APP_ACTION_FORBIDDEN_KEY", "valve keys are not accepted")
+        if body.conversation_authorized is True:
+            raise ApiError(403, "APP_ACTION_FORBIDDEN_KEY", "conversation_authorized is not accepted")
+        return _panel_http(
+            lambda: panel_console.handle_panel_action(daemon, body.action, body.params or {})
+        )
 
     @app.post("/api/sessions/{advisor_session_id}/bind-gemini")
     def api_bind_gemini(advisor_session_id: str, body: BindGeminiBody) -> dict[str, Any]:
@@ -15560,6 +18214,56 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                     body.blind_review_session_id if body is not None else None
                 ),
                 actor="user",
+            )
+        )
+
+    @app.get("/api/loops/{loop_run_id}/decisions")
+    def api_loop_decisions(loop_run_id: str, include_history: bool = False) -> dict[str, Any]:
+        return _loop_http(
+            lambda: daemon.loop_orchestrator.list_decision_points(
+                loop_run_id, include_history=include_history
+            )
+        )
+
+    @app.post("/api/loops/{loop_run_id}/decisions/{decision_id}/resolve")
+    def api_loop_decision_resolve(
+        loop_run_id: str, decision_id: str, body: LoopDecisionResolveBody
+    ) -> dict[str, Any]:
+        return _loop_http(
+            lambda: daemon.loop_orchestrator.resolve_decision_point(
+                loop_run_id,
+                decision_id,
+                option_id=body.option_id,
+                rationale=body.rationale or body.reason,
+                user_confirmed=body.user_confirmed,
+                actor="local_user",
+                auth_source="local_user",
+                client_action_id=body.client_action_id,
+                roadmap_version=body.roadmap_version,
+            )
+        )
+
+    @app.post("/api/loops/{loop_run_id}/decisions/{decision_id}/auto-recommend")
+    def api_loop_decision_auto_recommend(
+        loop_run_id: str,
+        decision_id: str,
+        body: LoopDecisionAutoRecommendBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        local_header = request.headers.get("x-advisor-local-ui")
+        if not isinstance(local_header, str) or not local_header.strip():
+            raise ApiError(
+                403,
+                "LOCAL_UI_REQUIRED",
+                "X-Advisor-Local-UI header is required for auto-recommend authorization",
+            )
+        return _loop_http(
+            lambda: daemon.loop_orchestrator.authorize_decision_auto_recommended(
+                loop_run_id,
+                decision_id,
+                user_confirmed=body.user_confirmed,
+                actor="local_user",
+                client_action_id=body.client_action_id,
             )
         )
 
@@ -16020,6 +18724,109 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
             )
         )
 
+    def _directive_http(fn: Any) -> Any:
+        try:
+            return fn()
+        except DirectiveError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+        except AdvisorHubError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, **exc.details) from exc
+
+    @app.get("/api/v1/directives/next")
+    def api_directives_next(workspace_path: str = "", wait_ms: int | None = None) -> Any:
+        row = _directive_http(
+            lambda: daemon.advisor_lead.next_directive(workspace_path)
+        )
+        if row is None:
+            return Response(status_code=204)
+        directive = (
+            row
+            if isinstance(row, dict) and "directiveId" in row
+            else daemon.directive_store.to_public_directive(row)
+        )
+        return {
+            "ok": True,
+            "directive": directive,
+        }
+
+    @app.post("/api/v1/directives/facts")
+    def api_directives_facts(body: dict[str, Any]) -> dict[str, Any]:
+        res = _directive_http(lambda: daemon.advisor_lead.ingest_facts(body))
+        out: dict[str, Any] = {"ok": True}
+        if isinstance(res, dict):
+            out.update(res)
+        return out
+
+    @app.get("/api/v1/directives/inbox")
+    def api_directives_inbox(
+        workspace_id: str | None = None,
+        workspace_path: str | None = None,
+        advisor_session_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        res = _directive_http(
+            lambda: daemon.advisor_lead.list_inbox(
+                workspace_path=workspace_path,
+                workspace_id=workspace_id,
+                advisor_session_id=advisor_session_id,
+                limit=limit,
+            )
+        )
+        lead_session = None
+        if advisor_session_id:
+            try:
+                lead_session = daemon.db.get_session(str(advisor_session_id))
+            except Exception:
+                lead_session = None
+        out = dict(res) if isinstance(res, dict) else {"ok": True}
+        out.setdefault("ok", True)
+        out["advisor_lead"] = daemon._advisor_lead_status_for(
+            lead_session, workspace_id=workspace_id
+        )
+        return out
+
+    @app.post("/api/v1/directives/{directive_id}/claim")
+    def api_directives_claim(
+        directive_id: str, body: ClaimDirectiveBody | None = None
+    ) -> dict[str, Any]:
+        return _directive_http(
+            lambda: daemon.advisor_lead.claim_directive(directive_id)
+        )
+
+    @app.post("/api/v1/directives/{directive_id}/report")
+    def api_directives_report(
+        directive_id: str, body: ReportDirectiveBody
+    ) -> dict[str, Any]:
+        return _directive_http(
+            lambda: daemon.advisor_lead.report_directive(
+                directive_id,
+                status=body.status,
+                code=body.code or "",
+                summary=body.summary,
+                modified_paths=body.modifiedPaths,
+            )
+        )
+
+    @app.post("/api/v1/directives/{directive_id}/confirm")
+    def api_directives_confirm(directive_id: str) -> dict[str, Any]:
+        return _directive_http(
+            lambda: daemon.advisor_lead.confirm_directive(directive_id)
+        )
+
+    @app.post("/api/v1/directives/{directive_id}/reject")
+    def api_directives_reject(
+        directive_id: str, body: RejectDirectiveBody | None = None
+    ) -> dict[str, Any]:
+        return _directive_http(
+            lambda: daemon.advisor_lead.reject_directive(
+                directive_id, reason=(body.reason if body else "")
+            )
+        )
+
+    @app.post("/api/mcp/advisor_directive_op")
+    def api_mcp_advisor_directive_op(body: dict[str, Any]) -> dict[str, Any]:
+        return daemon.handle_advisor_directive_op(body, origin_surface="local_bridge")
+
     @app.post("/api/mcp/advisor_push")
     def api_mcp_advisor_push(body: PushBody) -> dict[str, Any]:
         return daemon.mcp_advisor_push(body)
@@ -16047,6 +18854,10 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/api/mcp/advisor_status")
     def api_mcp_advisor_status(body: StatusBody) -> dict[str, Any]:
         return daemon.mcp_advisor_status(body)
+
+    @app.post("/api/mcp/fact_gate")
+    def api_mcp_fact_gate(body: FactGateBody) -> dict[str, Any]:
+        return daemon.handle_fact_gate(body)
 
     @app.post("/api/mcp/advisor_loop_op")
     def api_mcp_advisor_loop_op(body: LoopOpBody) -> dict[str, Any]:

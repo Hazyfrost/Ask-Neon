@@ -1,7 +1,7 @@
 """Isolated remote Streamable HTTP MCP server (port 28800).
 
 Security contract (SPEC v3.1):
-- Exposes exactly eight restricted tools on ``/mcp``; no SSE endpoint exists.
+- Exposes only the allowlisted restricted tools on ``/mcp``; no SSE endpoint exists.
 - Every ``/mcp`` request requires a valid OAuth 2.1 access token issued after
   the local 6-digit PIN was approved.
 - All other paths (including ``/api/*`` and ``/console``) return 404 here.
@@ -13,29 +13,46 @@ Security contract (SPEC v3.1):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import ntpath
 import os
 import posixpath
+import re
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
+from daemon.advisor_lead import AdvisorHubError
 from daemon.auth import extract_bearer_token
-from daemon.config import WorkspaceNotAllowedError, compute_workspace_id
+from daemon.config import WorkspaceNotAllowedError, compute_hub_workspace_id, compute_workspace_id, is_path_within
 from daemon.contracts import PROTOCOL_VERSION, ReviewState, VerdictType
 from daemon.db import RecordNotFoundError
+from daemon.directive_store import DirectiveError
+from daemon.fact_checker import ToolEvidenceBuffer
 from daemon.fork_engine import ForkError, InvalidForkPayloadError
 from daemon.git_context import with_isolation_notice
 from daemon.memory_store import MemoryNotFoundError, MemoryValidationError
+from daemon.project_context import (
+    DEFAULT_CONTEXT_MAX_CHARS,
+    ProjectContextError,
+    build_context_doc_payload,
+    extract_submitted_files_from_manifest,
+    recent_uploads_from_db,
+    search_workspace_impl,
+)
 from daemon.redactor import (
     REVIEW_SECURITY_DECLARATION,
     generate_nonce,
     redact_secrets,
+    redact_value,
     wrap_untrusted_data,
 )
 from daemon.remote_auth import (
@@ -60,6 +77,8 @@ REMOTE_TOOL_NAMES = (
     "get_review_inbox",
     "get_review_package",
     "read_workspace_file",
+    "write_planning_doc",
+    "list_planning_docs",
     "request_more_data",
     "get_data_request_status",
     "submit_verdict",
@@ -67,19 +86,27 @@ REMOTE_TOOL_NAMES = (
     "project_memory_op",
     "loop_read_op",
     "loop_write_op",
+    "get_project_context",
+    "search_workspace",
+    "propose_ag_directive",
+    "get_boss_facts",
 )
 
 WRITE_TOOL_NAMES = frozenset(
     {
+        "write_planning_doc",
         "request_more_data",
         "submit_verdict",
         "session_fork_snapshot",
         "project_memory_op",
         "loop_write_op",
+        "propose_ag_directive",
     }
 )
 
 MAX_REMOTE_BODY_BYTES = 2 * 1024 * 1024
+PLANNING_DOCS_REL_DIR = "docs/planning"
+MAX_PLANNING_DOC_BYTES = 64 * 1024
 
 READ_ONLY_TOOL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -91,6 +118,12 @@ WRITE_TOOL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
     idempotentHint=False,
+    openWorldHint=False,
+)
+PLANNING_WRITE_TOOL_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
     openWorldHint=False,
 )
 
@@ -108,6 +141,99 @@ def _err(code: str, message: str = "", **extra: Any) -> dict[str, Any]:
     }
     payload.update(extra)
     return payload
+
+
+class _PlanningPathError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _is_link_path(path: str) -> bool:
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _validate_planning_rel_path(rel_path: Any) -> str:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise _PlanningPathError("INVALID_PATH", "rel_path must be a non-empty string")
+    raw = rel_path.strip()
+    if "\x00" in raw:
+        raise _PlanningPathError("INVALID_PATH", "rel_path contains a NUL byte")
+    normalized = raw.replace("\\", "/")
+    if (
+        normalized.startswith("/")
+        or re.match(r"^[A-Za-z]:", normalized)
+        or ntpath.splitdrive(normalized)[0]
+        or ":" in normalized
+    ):
+        raise _PlanningPathError("INVALID_PATH", "absolute or drive-qualified path is not allowed")
+    parts = normalized.split("/")
+    if ".." in parts:
+        raise _PlanningPathError("INVALID_PATH", "path traversal ('..') is not allowed")
+    if any(part in ("", ".") for part in parts):
+        raise _PlanningPathError("INVALID_PATH", "empty or '.' path segments are not allowed")
+    if len(parts) < 3 or parts[0] != "docs" or parts[1] != "planning":
+        raise _PlanningPathError("INVALID_PATH", "rel_path must be under docs/planning/")
+    filename = parts[-1]
+    if len(filename) <= 3 or filename.lower()[-3:] != ".md":
+        raise _PlanningPathError("INVALID_PATH", "planning docs must be Markdown (.md) files")
+    return "/".join(parts)
+
+
+def _validate_planning_target(root: Path, rel_path: str) -> tuple[Path, Path, str]:
+    canonical = _validate_planning_rel_path(rel_path)
+    root_real = Path(os.path.realpath(str(root)))
+    parts = canonical.split("/")
+    current = root_real
+    for part in parts:
+        current = current / part
+        if _is_link_path(str(current)):
+            raise _PlanningPathError(
+                "SYMLINK_REJECTED", f"symlink is not allowed in planning doc path: {canonical}"
+            )
+        if not os.path.exists(str(current)):
+            break
+    target = root_real.joinpath(*parts)
+    planning_real = Path(os.path.realpath(str(root_real / "docs" / "planning")))
+    resolved_target = Path(os.path.realpath(str(target)))
+    if (
+        not is_path_within(resolved_target, planning_real)
+        or os.path.normcase(str(resolved_target)) == os.path.normcase(str(planning_real))
+    ):
+        raise _PlanningPathError(
+            "PATH_ESCAPE", f"planning doc must stay inside docs/planning/: {canonical}"
+        )
+    if not is_path_within(resolved_target, root_real):
+        raise _PlanningPathError("PATH_ESCAPE", "planning doc resolves outside workspace")
+    return root_real, resolved_target, canonical
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _iso_from_timestamp(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
 SSE_HEARTBEAT_INTERVAL_SEC = 25.0
@@ -160,7 +286,15 @@ class RemoteToolService:
     def __init__(self, daemon: Any) -> None:
         self.daemon = daemon
         self._read_budget_lock = threading.Lock()
-        self._read_attempts: list[tuple[float, tuple[str, str, int, int | None]]] = []
+        self._read_attempts: list[dict[str, Any]] = []
+        try:
+            evidence = getattr(daemon, "_remote_tool_evidence", None)
+            if not isinstance(evidence, ToolEvidenceBuffer):
+                evidence = ToolEvidenceBuffer()
+                setattr(daemon, "_remote_tool_evidence", evidence)
+            self._evidence_buffer = evidence
+        except Exception:
+            self._evidence_buffer = ToolEvidenceBuffer()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -236,6 +370,10 @@ class RemoteToolService:
         except Exception:
             return False
 
+    def soft_gate_blocks(self, tool_name: str) -> bool:
+        """Only write tools are gated for plain-chat turns; read-only tools stay available."""
+        return str(tool_name or "") in WRITE_TOOL_NAMES and self.soft_gate_active()
+
     def _soft_gate_rejection(self, tool_name: str) -> dict[str, Any]:
         try:
             self._log(
@@ -264,6 +402,26 @@ class RemoteToolService:
         resolved = self.daemon.config.ensure_allowed_workspace(workspace_path.strip())
         return resolved, compute_workspace_id(resolved)
 
+    def _resolve_workspace_by_id(self, workspace_id: Any, *, hub: bool = False) -> tuple[Path, str]:
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            raise WorkspaceNotAllowedError("workspace_id must be a non-empty string")
+        wid = workspace_id.strip()
+        mapping = self._allowed_workspace_map()
+        workspace_path = mapping.get(wid)
+        if workspace_path is None:
+            lowered = wid.lower()
+            for key, value in mapping.items():
+                if key.lower() == lowered:
+                    workspace_path = value
+                    break
+        if workspace_path is None:
+            raise WorkspaceNotAllowedError(f"workspace_id is not in allowed_workspaces: {wid}")
+        resolved = self.daemon.config.ensure_allowed_workspace(workspace_path)
+        return (
+            Path(resolved),
+            compute_hub_workspace_id(resolved) if hub else compute_workspace_id(resolved),
+        )
+
     def _paused_payload(self) -> dict[str, Any]:
         return write_paused_payload("remote writes are paused by the local Kill Switch")
 
@@ -272,6 +430,7 @@ class RemoteToolService:
         for path in self.daemon.config.allowed_workspaces:
             try:
                 mapping[compute_workspace_id(path)] = path
+                mapping[compute_hub_workspace_id(path)] = path
             except Exception:
                 continue
         return mapping
@@ -286,7 +445,7 @@ class RemoteToolService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("get_review_inbox"):
             return self._soft_gate_rejection("get_review_inbox")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             return _err("INVALID_LIMIT", "limit must be a positive integer")
@@ -372,7 +531,7 @@ class RemoteToolService:
     def get_review_package(self, task_id: str) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("get_review_package"):
             return self._soft_gate_rejection("get_review_package")
         try:
             tid = _require_nonempty(task_id, "task_id", max_len=256)
@@ -563,10 +722,24 @@ class RemoteToolService:
                     cached_package = None
             try:
                 if cached_package is not None:
+                    cached_context = (
+                        str(cached_package.get("review_context") or "")
+                        if isinstance(cached_package, Mapping)
+                        else str(getattr(cached_package, "review_context", "") or "")
+                    )
+                    if (
+                        "## Project Context Summary" not in cached_context
+                        or "## Submitted Files Manifest" not in cached_context
+                    ):
+                        cached_package = None
+                if cached_package is not None:
                     package = cached_package
                     cache_hit = True
                 else:
                     memories = self.daemon.memory_store.list(workspace_id, active_only=True)
+                    stored_manifest = extract_submitted_files_from_manifest(
+                        task.get("input_manifest_json")
+                    )
                     package = self.daemon.git_context.build(
                         resolved,
                         stage=task["stage"],
@@ -576,6 +749,7 @@ class RemoteToolService:
                         execution_id=task["execution_id"],
                         event_id=task["event_id"],
                         memories=memories,
+                        file_manifest=stored_manifest,
                     )
             except Exception as exc:
                 elapsed = int((time.perf_counter() - started) * 1000)
@@ -715,7 +889,7 @@ class RemoteToolService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("read_workspace_file"):
             return self._soft_gate_rejection("read_workspace_file")
         try:
             resolved, workspace_id = self._resolve_workspace(workspace_path)
@@ -736,30 +910,58 @@ class RemoteToolService:
         read_key = (workspace_id, normalized_relative, start_line, end_line)
         now_mono = time.monotonic()
         rejection: tuple[str, str] | None = None
+        rejection_meta: dict[str, Any] = {}
         with self._read_budget_lock:
             window = float(self.READ_BUDGET_WINDOW_SEC)
             self._read_attempts = [
-                (ts, key) for (ts, key) in self._read_attempts if now_mono - ts < window
+                item for item in self._read_attempts if now_mono - float(item.get("ts", now_mono)) < window
             ]
-            if any(key == read_key for (_ts, key) in self._read_attempts):
+            existing = next(
+                (item for item in self._read_attempts if item.get("key") == read_key), None
+            )
+            if existing is not None:
+                existing["hits"] = int(existing.get("hits") or 1) + 1
+                first_age = max(0.0, now_mono - float(existing.get("ts") or now_mono))
                 rejection = (
                     "REPEAT_READ_BLOCKED",
                     "This exact file range was already read recently; do not re-read it. "
                     "Use existing content and synthesize the answer now.",
                 )
+                rejection_meta = {
+                    "first_read_age_sec": round(first_age, 3),
+                    "window_sec": window,
+                    "repeat_count": max(1, int(existing["hits"]) - 1),
+                    "budget_used": len(self._read_attempts),
+                    "budget_max": int(self.READ_BUDGET_MAX),
+                }
             elif len(self._read_attempts) >= int(self.READ_BUDGET_MAX):
+                expires = [
+                    float(item.get("ts") or now_mono) + window for item in self._read_attempts
+                ]
+                retry_after = round(max(0.0, min(expires) - now_mono), 3) if expires else round(window, 3)
                 rejection = (
                     "READ_BUDGET_EXCEEDED",
                     "Read budget exceeded (20 reads / 5 minutes). Stop calling tools and answer "
                     "with the information already gathered.",
                 )
+                rejection_meta = {
+                    "first_read_age_sec": None,
+                    "window_sec": window,
+                    "repeat_count": 0,
+                    "budget_used": len(self._read_attempts),
+                    "budget_max": int(self.READ_BUDGET_MAX),
+                    "retry_after_sec": retry_after,
+                }
             else:
-                self._read_attempts.append((now_mono, read_key))
+                self._read_attempts.append({"ts": now_mono, "key": read_key, "hits": 1})
         if rejection is not None:
             self._log_file_read_error(
-                workspace_id, relative_path, start_line, end_line, rejection[0], started
+                workspace_id, relative_path, start_line, end_line, rejection[0], started, extra=rejection_meta
             )
-            return _err(rejection[0], rejection[1])
+            error_extra: dict[str, Any] = {}
+            if "retry_after_sec" in rejection_meta:
+                error_extra["retry_after_sec"] = rejection_meta["retry_after_sec"]
+            return _err(rejection[0], rejection[1], **error_extra)
 
         try:
             text = self.daemon.snapshot_manager.read_workspace_file(
@@ -821,6 +1023,7 @@ class RemoteToolService:
             else (start_line + line_count - 1 if line_count > 0 else start_line)
         )
         elapsed = int((time.perf_counter() - started) * 1000)
+        self._record_tool_evidence(workspace_id, "read_workspace_file", redacted)
         self._log(
             workspace_id,
             "file_read",
@@ -848,6 +1051,38 @@ class RemoteToolService:
             "envelope": envelope,
         }
 
+    def _active_session_id_safe(self) -> str:
+        try:
+            getter = getattr(self.daemon, "get_active_session_id", None)
+            if callable(getter):
+                sid = getter()
+                if isinstance(sid, str):
+                    return sid.strip()[:80]
+        except Exception:
+            pass
+        return ""
+
+    def _record_tool_evidence(
+        self,
+        workspace_id: str | None,
+        tool: str,
+        text: str,
+        *,
+        advisor_session_id: str | None = None,
+    ) -> None:
+        buffer = getattr(self, "_evidence_buffer", None)
+        if buffer is None:
+            return
+        try:
+            buffer.record(
+                str(workspace_id or ""),
+                tool,
+                text,
+                advisor_session_id=str(advisor_session_id or self._active_session_id_safe()),
+            )
+        except Exception:
+            pass
+
     def _log_file_read_error(
         self,
         workspace_id: str,
@@ -856,19 +1091,587 @@ class RemoteToolService:
         end_line: int | None,
         code: str,
         started: float,
+        extra: dict[str, Any] | None = None,
     ) -> None:
+        detail: dict[str, Any] = {
+            "relative_path": relative_path[:400],
+            "start_line": start_line,
+            "end_line": end_line,
+            "error_code": code,
+        }
+        if extra:
+            detail.update(extra)
         self._log(
             workspace_id,
             "file_read",
             "read_workspace_file rejected",
-            {
-                "relative_path": relative_path[:400],
-                "start_line": start_line,
-                "end_line": end_line,
-                "error_code": code,
-            },
+            detail,
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
+
+    def _log_planning_rejection(
+        self,
+        workspace_id: str,
+        rel_path: Any,
+        code: str,
+        started: float,
+        *,
+        title: str = "write_planning_doc rejected",
+        **extra: Any,
+    ) -> None:
+        detail: dict[str, Any] = {
+            "rel_path": str(rel_path)[:400] if rel_path is not None else "",
+            "error_code": code,
+        }
+        detail.update(extra)
+        self._log(
+            workspace_id,
+            "remote_call",
+            title,
+            detail,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+    # ------------------------------------------------------------------
+    # Planning docs (docs/planning/*.md) controlled write/list
+    # ------------------------------------------------------------------
+    def write_planning_doc(
+        self,
+        workspace_id: str,
+        rel_path: str,
+        content: str,
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._record_activity()
+        if self.soft_gate_blocks("write_planning_doc"):
+            return self._soft_gate_rejection("write_planning_doc")
+        if self.daemon.kill_switch.is_paused():
+            return self._paused_payload()
+        try:
+            workspace_root, audit_ws = self._resolve_workspace_by_id(workspace_id)
+        except WorkspaceNotAllowedError as exc:
+            return _err("WORKSPACE_NOT_ALLOWED", str(exc))
+        if not isinstance(content, str):
+            self._log_planning_rejection(audit_ws, rel_path, "INVALID_CONTENT", started)
+            return _err("INVALID_CONTENT", "content must be a UTF-8 string")
+        if expected_sha256 is None:
+            expected_sha256 = ""
+        if not isinstance(expected_sha256, str):
+            self._log_planning_rejection(audit_ws, rel_path, "INVALID_REQUEST", started)
+            return _err("INVALID_REQUEST", "expected_sha256 must be a string")
+        try:
+            normalized_rel = _validate_planning_rel_path(rel_path)
+        except _PlanningPathError as exc:
+            self._log_planning_rejection(audit_ws, rel_path, exc.code, started)
+            return _err(exc.code, exc.message)
+        if "\x00" in content:
+            self._log_planning_rejection(audit_ws, normalized_rel, "INVALID_CONTENT", started)
+            return _err("INVALID_CONTENT", "content contains a NUL byte")
+        try:
+            data = content.encode("utf-8")
+        except UnicodeEncodeError:
+            self._log_planning_rejection(audit_ws, normalized_rel, "INVALID_CONTENT_ENCODING", started)
+            return _err("INVALID_CONTENT_ENCODING", "content must be valid UTF-8 text")
+        if len(data) > MAX_PLANNING_DOC_BYTES:
+            self._log_planning_rejection(
+                audit_ws,
+                normalized_rel,
+                "PLANNING_DOC_TOO_LARGE",
+                started,
+                bytes=len(data),
+                max_bytes=MAX_PLANNING_DOC_BYTES,
+            )
+            return _err(
+                "PLANNING_DOC_TOO_LARGE",
+                f"planning doc exceeds {MAX_PLANNING_DOC_BYTES} bytes",
+                bytes=len(data),
+                max_bytes=MAX_PLANNING_DOC_BYTES,
+            )
+        try:
+            root_real, target, normalized_rel = _validate_planning_target(
+                workspace_root, normalized_rel
+            )
+        except _PlanningPathError as exc:
+            self._log_planning_rejection(audit_ws, normalized_rel, exc.code, started)
+            return _err(exc.code, exc.message)
+        parent = target.parent
+        try:
+            if os.path.exists(str(parent)) and not os.path.isdir(str(parent)):
+                raise _PlanningPathError(
+                    "NOT_A_DIRECTORY", "planning doc parent path is not a directory"
+                )
+            parent.mkdir(parents=True, exist_ok=True)
+            root_real, target, normalized_rel = _validate_planning_target(
+                workspace_root, normalized_rel
+            )
+            parent = target.parent
+            if _is_link_path(str(target)):
+                raise _PlanningPathError(
+                    "SYMLINK_REJECTED", f"symlink is not allowed in planning doc path: {normalized_rel}"
+                )
+            if os.path.exists(str(target)):
+                if os.path.isdir(str(target)):
+                    raise _PlanningPathError("NOT_A_FILE", "planning doc path is a directory")
+                if not os.path.isfile(str(target)):
+                    raise _PlanningPathError("NOT_A_FILE", "planning doc path is not a regular file")
+        except _PlanningPathError as exc:
+            self._log_planning_rejection(audit_ws, normalized_rel, exc.code, started)
+            return _err(exc.code, exc.message)
+        except OSError as exc:
+            self._log_planning_rejection(audit_ws, normalized_rel, "IO_ERROR", started)
+            return _err("IO_ERROR", str(exc))
+        created = not os.path.exists(str(target))
+        before_sha256 = ""
+        if not created:
+            try:
+                before_sha256 = _sha256_path(target)
+            except OSError as exc:
+                self._log_planning_rejection(audit_ws, normalized_rel, "IO_ERROR", started)
+                return _err("IO_ERROR", str(exc))
+        expected = expected_sha256.strip().lower()
+        if expected:
+            if created or before_sha256.lower() != expected:
+                self._log_planning_rejection(
+                    audit_ws,
+                    normalized_rel,
+                    "CONFLICT",
+                    started,
+                    current_sha256=before_sha256,
+                    created=created,
+                )
+                return _err(
+                    "CONFLICT",
+                    "expected_sha256 does not match the current file; refusing to overwrite",
+                    rel_path=normalized_rel,
+                    current_sha256=before_sha256,
+                    expected_sha256=expected,
+                )
+        temp_path: Path | None = None
+        try:
+            fd, temp_name = tempfile.mkstemp(
+                prefix=f".{target.name[:32]}.", suffix=".tmp", dir=str(parent)
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            if _is_link_path(str(target)):
+                raise _PlanningPathError(
+                    "SYMLINK_REJECTED", f"symlink is not allowed in planning doc path: {normalized_rel}"
+                )
+            os.replace(str(temp_path), str(target))
+            temp_path = None
+        except _PlanningPathError as exc:
+            self._log_planning_rejection(audit_ws, normalized_rel, exc.code, started)
+            return _err(exc.code, exc.message)
+        except OSError as exc:
+            self._log_planning_rejection(audit_ws, normalized_rel, "IO_ERROR", started)
+            return _err("IO_ERROR", str(exc))
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+        after_sha256 = hashlib.sha256(data).hexdigest()
+        elapsed = int((time.perf_counter() - started) * 1000)
+        try:
+            updated_at = _iso_from_timestamp(target.stat().st_mtime)
+        except OSError:
+            updated_at = _utc_now_iso()
+        self._log(
+            audit_ws,
+            "remote_call",
+            "write_planning_doc",
+            {
+                "rel_path": normalized_rel,
+                "before_sha256": before_sha256,
+                "after_sha256": after_sha256,
+                "bytes": len(data),
+                "created": created,
+            },
+            duration_ms=elapsed,
+        )
+        return {
+            "ok": True,
+            "workspace_id": audit_ws,
+            "rel_path": normalized_rel,
+            "sha256": after_sha256,
+            "before_sha256": before_sha256,
+            "bytes": len(data),
+            "created": created,
+            "updated_at": updated_at,
+        }
+
+    def list_planning_docs(self, workspace_id: str) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._record_activity()
+        if self.soft_gate_blocks("list_planning_docs"):
+            return self._soft_gate_rejection("list_planning_docs")
+        try:
+            workspace_root, audit_ws = self._resolve_workspace_by_id(workspace_id)
+        except WorkspaceNotAllowedError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            self._log(
+                self._audit_workspace_id(),
+                "remote_call",
+                "list_planning_docs rejected",
+                {
+                    "workspace_id": str(workspace_id)[:120],
+                    "error_code": "WORKSPACE_NOT_ALLOWED",
+                    "error": redact_secrets(str(exc))[:300],
+                },
+                duration_ms=elapsed,
+            )
+            return _err("WORKSPACE_NOT_ALLOWED", str(exc))
+
+        def _finish_success(
+            files: list[dict[str, Any]], *, log_detail: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            detail: dict[str, Any] = {
+                "workspace_id": audit_ws,
+                "dir": PLANNING_DOCS_REL_DIR,
+                "count": len(files),
+            }
+            if log_detail:
+                detail.update(log_detail)
+            self._log(audit_ws, "remote_call", "list_planning_docs", detail, duration_ms=elapsed)
+            self._record_tool_evidence(
+                audit_ws,
+                "list_planning_docs",
+                json.dumps(
+                    {"dir": PLANNING_DOCS_REL_DIR, "files": files},
+                    ensure_ascii=False,
+                    default=str,
+                ),
+            )
+            return {
+                "ok": True,
+                "workspace_id": audit_ws,
+                "dir": PLANNING_DOCS_REL_DIR,
+                "count": len(files),
+                "files": files,
+            }
+
+        root_real = Path(os.path.realpath(str(workspace_root)))
+        current = root_real
+        for part in ("docs", "planning"):
+            current = current / part
+            if _is_link_path(str(current)):
+                elapsed = int((time.perf_counter() - started) * 1000)
+                self._log(
+                    audit_ws,
+                    "remote_call",
+                    "list_planning_docs rejected",
+                    {
+                        "workspace_id": audit_ws,
+                        "dir": PLANNING_DOCS_REL_DIR,
+                        "error_code": "SYMLINK_REJECTED",
+                    },
+                    duration_ms=elapsed,
+                )
+                return _err(
+                    "SYMLINK_REJECTED", "planning docs directory must not be a symlink"
+                )
+            if not os.path.exists(str(current)):
+                return _finish_success([], log_detail={"reason": "missing_dir"})
+        planning_root = current
+        if not os.path.isdir(str(planning_root)):
+            return _finish_success([], log_detail={"reason": "not_dir"})
+        planning_real = os.path.realpath(str(planning_root))
+        files: list[dict[str, Any]] = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(str(planning_root), followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not _is_link_path(os.path.join(dirpath, d))
+                )
+                for name in sorted(filenames):
+                    if len(name) <= 3 or name.lower()[-3:] != ".md":
+                        continue
+                    full = os.path.join(dirpath, name)
+                    if _is_link_path(full) or not os.path.isfile(full):
+                        continue
+                    if not is_path_within(os.path.realpath(full), planning_real):
+                        continue
+                    st = os.stat(full)
+                    rel = os.path.relpath(full, str(root_real)).replace(os.sep, "/")
+                    if not rel.startswith(PLANNING_DOCS_REL_DIR + "/"):
+                        continue
+                    files.append(
+                        {
+                            "rel_path": rel,
+                            "size_bytes": int(st.st_size),
+                            "updated_at": _iso_from_timestamp(st.st_mtime),
+                            "sha256": _sha256_path(Path(full)),
+                        }
+                    )
+        except OSError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            self._log(
+                audit_ws,
+                "remote_call",
+                "list_planning_docs rejected",
+                {
+                    "workspace_id": audit_ws,
+                    "dir": PLANNING_DOCS_REL_DIR,
+                    "error_code": "IO_ERROR",
+                    "error": redact_secrets(str(exc))[:300],
+                },
+                duration_ms=elapsed,
+            )
+            return _err("IO_ERROR", str(exc))
+        files.sort(key=lambda item: item["rel_path"])
+        return _finish_success(files)
+
+    # ------------------------------------------------------------------
+    # Reality-check read-only tools
+    # ------------------------------------------------------------------
+    def _resolve_active_session(self) -> dict[str, Any] | None:
+        db = getattr(self.daemon, "db", None)
+        if db is None:
+            return None
+        sid_getter = getattr(self.daemon, "get_active_session_id", None)
+        if callable(sid_getter):
+            try:
+                sid = sid_getter()
+            except Exception:
+                sid = None
+            if isinstance(sid, str) and sid.strip():
+                try:
+                    session = db.get_session(sid.strip())
+                except Exception:
+                    session = None
+                if isinstance(session, dict):
+                    return session
+        try:
+            sessions = db.list_sessions(include_archived=False)
+        except Exception:
+            return None
+        if isinstance(sessions, list) and sessions:
+            first = sessions[0]
+            return first if isinstance(first, dict) else None
+        return None
+
+    def _resolve_context_target(
+        self, workspace_path: Any = ""
+    ) -> tuple[Path, str, dict[str, Any] | None]:
+        raw = workspace_path.strip() if isinstance(workspace_path, str) and workspace_path.strip() else ""
+        active = self._resolve_active_session()
+        if raw:
+            resolved, workspace_id = self._resolve_workspace(raw)
+            resolved_path = Path(str(resolved))
+        else:
+            if active is None:
+                raise WorkspaceNotAllowedError(
+                    "workspace_path is required when no active advisor session exists"
+                )
+            resolved_str = self.daemon.config.ensure_allowed_workspace(
+                str(active.get("workspace_path") or "")
+            )
+            resolved_path = Path(str(resolved_str))
+            workspace_id = compute_workspace_id(resolved_path)
+        session_for_workspace: dict[str, Any] | None = None
+        if active is not None:
+            active_wid = str(active.get("workspace_id") or "")
+            if not active_wid:
+                try:
+                    active_wid = compute_workspace_id(str(active.get("workspace_path") or ""))
+                except Exception:
+                    active_wid = ""
+            if active_wid == workspace_id:
+                session_for_workspace = active
+        return resolved_path, workspace_id, session_for_workspace
+
+    def get_project_context(
+        self,
+        workspace_path: str = "",
+        include_file_index: bool = True,
+        max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._record_activity()
+        if self.soft_gate_blocks("get_project_context"):
+            return self._soft_gate_rejection("get_project_context")
+        try:
+            resolved, workspace_id, session = self._resolve_context_target(workspace_path)
+        except WorkspaceNotAllowedError as exc:
+            self._log(
+                self._audit_workspace_id(),
+                "remote_call",
+                "get_project_context rejected",
+                {"reason": "WORKSPACE_NOT_ALLOWED", "error": str(exc)[:300]},
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+            return _err("WORKSPACE_NOT_ALLOWED", str(exc))
+        if not isinstance(include_file_index, bool):
+            return _err("INVALID_REQUEST", "include_file_index must be a boolean")
+        sid = str(session.get("advisor_session_id") or "") or None if session else None
+        try:
+            recent_uploads: list[dict[str, Any]] = []
+            db = getattr(self.daemon, "db", None)
+            if db is not None:
+                recent_uploads = recent_uploads_from_db(
+                    db,
+                    workspace_root=resolved,
+                    workspace_id=workspace_id,
+                    advisor_session_id=sid,
+                    limit=20,
+                )
+            active_memories: list[Any] = []
+            store = getattr(self.daemon, "memory_store", None)
+            if store is not None and hasattr(store, "list"):
+                try:
+                    raw_memories = store.list(workspace_id, active_only=True)
+                    if isinstance(raw_memories, list):
+                        active_memories = redact_value(raw_memories)
+                        if not isinstance(active_memories, list):
+                            active_memories = []
+                except Exception:
+                    active_memories = []
+            nonce = generate_nonce(16)
+            payload = build_context_doc_payload(
+                resolved,
+                include_file_index=include_file_index,
+                max_chars=max_chars,
+                recent_uploads=recent_uploads,
+                active_memories=active_memories,
+                nonce=nonce,
+                workspace_id=workspace_id,
+                prompt_header=REVIEW_SECURITY_DECLARATION,
+            )
+        except ProjectContextError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            self._log(
+                workspace_id,
+                "remote_call",
+                "get_project_context rejected",
+                {"code": exc.code, "error": redact_secrets(exc.message)[:300]},
+                advisor_session_id=sid,
+                duration_ms=elapsed,
+            )
+            return _err(exc.code, exc.message)
+        except Exception as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            message = redact_secrets(str(exc))[:300]
+            self._log(
+                workspace_id,
+                "remote_call",
+                "get_project_context build failed",
+                {"error": message},
+                advisor_session_id=sid,
+                duration_ms=elapsed,
+            )
+            return _err("CONTEXT_BUILD_FAILED", f"failed to build project context: {message}")
+        elapsed = int((time.perf_counter() - started) * 1000)
+        self._log(
+            workspace_id,
+            "remote_call",
+            "get_project_context",
+            {
+                "workspace_id": workspace_id,
+                "include_file_index": include_file_index,
+                "truncated": bool(payload.get("truncated")),
+                "max_chars": payload.get("max_chars"),
+                "recent_uploads": len(payload.get("recent_uploads") or []),
+                "active_memories": len(payload.get("active_memories") or []),
+            },
+            advisor_session_id=sid,
+            duration_ms=elapsed,
+        )
+        self._record_tool_evidence(
+            workspace_id,
+            "get_project_context",
+            json.dumps(payload, ensure_ascii=False, default=str),
+            advisor_session_id=sid or "",
+        )
+        payload["workspace_id"] = workspace_id
+        return payload
+
+    def search_workspace(
+        self,
+        mode: str = "files",
+        query: str = "",
+        subdir: str = "",
+        max_results: int = 30,
+        workspace_path: str = "",
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._record_activity()
+        if self.soft_gate_blocks("search_workspace"):
+            return self._soft_gate_rejection("search_workspace")
+        try:
+            resolved, workspace_id, session = self._resolve_context_target(workspace_path)
+        except WorkspaceNotAllowedError as exc:
+            self._log(
+                self._audit_workspace_id(),
+                "remote_call",
+                "search_workspace rejected",
+                {"reason": "WORKSPACE_NOT_ALLOWED", "error": str(exc)[:300]},
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+            return _err("WORKSPACE_NOT_ALLOWED", str(exc))
+        sid = str(session.get("advisor_session_id") or "") or None if session else None
+        subdir_value = subdir.strip() if isinstance(subdir, str) and subdir.strip() else None
+        try:
+            payload = search_workspace_impl(
+                resolved,
+                workspace_id=workspace_id,
+                mode=mode,
+                query=query,
+                subdir=subdir_value,
+                max_results=max_results,
+            )
+        except ProjectContextError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            self._log(
+                workspace_id,
+                "remote_call",
+                "search_workspace rejected",
+                {"code": exc.code, "mode": str(mode)[:20], "error": redact_secrets(exc.message)[:300]},
+                advisor_session_id=sid,
+                duration_ms=elapsed,
+            )
+            return _err(exc.code, exc.message)
+        except Exception as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            message = redact_secrets(str(exc))[:300]
+            self._log(
+                workspace_id,
+                "remote_call",
+                "search_workspace failed",
+                {"error": message},
+                advisor_session_id=sid,
+                duration_ms=elapsed,
+            )
+            return _err("SEARCH_FAILED", f"workspace search failed: {message}")
+        elapsed = int((time.perf_counter() - started) * 1000)
+        self._log(
+            workspace_id,
+            "remote_call",
+            "search_workspace",
+            {
+                "mode": payload.get("mode"),
+                "subdir": payload.get("subdir"),
+                "count": payload.get("count"),
+                "truncated": payload.get("truncated"),
+                "limit_reason": payload.get("limit_reason"),
+            },
+            advisor_session_id=sid,
+            duration_ms=elapsed,
+        )
+        self._record_tool_evidence(
+            workspace_id,
+            "search_workspace",
+            json.dumps(payload, ensure_ascii=False, default=str),
+            advisor_session_id=sid or "",
+        )
+        return payload
 
     # ------------------------------------------------------------------
     # Tool 4: submit_verdict
@@ -885,7 +1688,7 @@ class RemoteToolService:
         loop_action: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("submit_verdict"):
             return self._soft_gate_rejection("submit_verdict")
         with self.daemon.op_lock:
             if self.daemon.kill_switch.is_paused():
@@ -997,7 +1800,7 @@ class RemoteToolService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("session_fork_snapshot"):
             return self._soft_gate_rejection("session_fork_snapshot")
         if not isinstance(action, str) or action.strip().lower() not in ("save", "get"):
             return _err("INVALID_ACTION", "action must be save or get")
@@ -1126,7 +1929,7 @@ class RemoteToolService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("project_memory_op"):
             return self._soft_gate_rejection("project_memory_op")
         if not isinstance(action, str) or action.strip().lower() not in (
             "list",
@@ -1253,7 +2056,7 @@ class RemoteToolService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("request_more_data"):
             return self._soft_gate_rejection("request_more_data")
         try:
             resolved, workspace_id = self._resolve_workspace(workspace_path)
@@ -1310,7 +2113,7 @@ class RemoteToolService:
         advisor_session_id: str | None = None,
     ) -> dict[str, Any]:
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("get_data_request_status"):
             return self._soft_gate_rejection("get_data_request_status")
         workspace_id: str | None = None
         if workspace_path is not None:
@@ -1365,7 +2168,7 @@ class RemoteToolService:
         ag_session_id: str | None = None,
     ) -> dict[str, Any]:
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("loop_read_op"):
             return self._soft_gate_rejection("loop_read_op")
         orchestrator = getattr(self.daemon, "loop_orchestrator", None)
         if orchestrator is None:
@@ -1423,7 +2226,7 @@ class RemoteToolService:
         **extra: Any,
     ) -> dict[str, Any]:
         self._record_activity()
-        if self.soft_gate_active():
+        if self.soft_gate_blocks("loop_write_op"):
             return self._soft_gate_rejection("loop_write_op")
         if self.daemon.kill_switch.is_paused():
             return self._paused_payload()
@@ -1486,6 +2289,161 @@ class RemoteToolService:
             except Exception:
                 pass
             return _err("LOOP_WRITE_FAILED", str(exc))
+
+    # ------------------------------------------------------------------
+    # REQ-010: Gemini lead directive bridge tools (remote MCP)
+    # ------------------------------------------------------------------
+    _FORGED_DIRECTIVE_KEYS = frozenset(
+        {
+            "confirmedbyuser",
+            "confirmed_by_user",
+            "confirmedat",
+            "confirmed_at",
+            "released",
+            "release",
+            "forcerelease",
+            "force_release",
+            "claimtoken",
+            "claim_token",
+            "status",
+        }
+    )
+
+    def propose_ag_directive(
+        self,
+        workspace_path: str,
+        objective: str,
+        acceptance_criteria: list[str] | None = None,
+        permission_mode: str = "plan",
+        write_domain: str = ".",
+        allowed_paths: list[str] | None = None,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+        snapshot_hash: str = "",
+        chain_id: str = "",
+        hop_count: int = 1,
+        max_hops: int = 3,
+        budget: dict[str, Any] | None = None,
+        ttl_seconds: int = 600,
+        kind: str = "task_packet",
+        target_driver: str = "api_agent",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        self._record_activity()
+        if self.soft_gate_blocks("propose_ag_directive"):
+            return self._soft_gate_rejection("propose_ag_directive")
+        if extra:
+            fields = sorted(str(k) for k in extra.keys())
+            normalized = {str(k).strip().lower().replace("-", "_") for k in extra.keys()}
+            if normalized & self._FORGED_DIRECTIVE_KEYS:
+                return _err(
+                    "FORGED_CONFIRMATION_FORBIDDEN",
+                    "Remote MCP cannot set confirmation or lifecycle fields; local user confirmation is required",
+                    fields=fields,
+                )
+            return _err(
+                "INVALID_REQUEST",
+                "Unsupported fields for propose_ag_directive",
+                fields=fields,
+            )
+        try:
+            resolved, workspace_id = self._resolve_workspace(workspace_path)
+            hub_workspace_id = compute_hub_workspace_id(resolved)
+        except WorkspaceNotAllowedError as exc:
+            return redact_value(_err("WORKSPACE_NOT_ALLOWED", str(exc)), workspace_paths=[])
+        if self.daemon.kill_switch.is_paused():
+            payload = self._paused_payload()
+            payload["status"] = 403
+            return payload
+        payload = {
+            "action": "propose_ag_directive",
+            "workspace_path": str(resolved),
+            "objective": objective,
+            "acceptance_criteria": acceptance_criteria,
+            "permission_mode": permission_mode,
+            "write_domain": write_domain,
+            "allowed_paths": allowed_paths,
+            "advisor_session_id": advisor_session_id or "",
+            "ag_session_id": ag_session_id or "",
+            "snapshot_hash": snapshot_hash,
+            "chain_id": chain_id,
+            "hop_count": hop_count,
+            "max_hops": max_hops,
+            "budget": budget if budget is not None else {},
+            "ttl_seconds": ttl_seconds,
+            "kind": kind,
+            "target_driver": target_driver,
+        }
+        try:
+            with self.daemon.op_lock:
+                result = self.daemon.advisor_lead.handle_directive_op(
+                    payload,
+                    origin_surface="remote_mcp",
+                    resolved_workspace=resolved,
+                    canonical_workspace_id=hub_workspace_id,
+                )
+        except DirectiveError as exc:
+            err = _err(exc.code, exc.message, **exc.details)
+            err["status"] = exc.status_code
+            return redact_value(err, workspace_paths=[str(resolved)])
+        except AdvisorHubError as exc:
+            err = _err(exc.code, exc.message, **exc.details)
+            err["status"] = exc.status_code
+            return redact_value(err, workspace_paths=[str(resolved)])
+        except Exception as exc:
+            return redact_value(_err("DIRECTIVE_PROPOSE_FAILED", str(exc)), workspace_paths=[str(resolved)])
+        out = redact_value(dict(result), workspace_paths=[str(resolved)]) if isinstance(result, dict) else _err("DIRECTIVE_PROPOSE_FAILED", "invalid result")
+        out.setdefault("ok", True)
+        out["origin_surface"] = "remote_mcp"
+        out["released"] = False
+        out["pending_local_confirmation"] = True
+        out["workspace_id"] = hub_workspace_id
+        return out
+
+    def get_boss_facts(
+        self,
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._record_activity()
+        if self.soft_gate_blocks("get_boss_facts"):
+            return self._soft_gate_rejection("get_boss_facts")
+        resolved = None
+        ws_id = ""
+        if isinstance(workspace_path, str) and workspace_path.strip():
+            try:
+                resolved, ws_id = self._resolve_workspace(workspace_path)
+                ws_id = compute_hub_workspace_id(resolved)
+            except WorkspaceNotAllowedError as exc:
+                return redact_value(_err("WORKSPACE_NOT_ALLOWED", str(exc)), workspace_paths=[])
+        elif isinstance(workspace_id, str) and workspace_id.strip():
+            try:
+                resolved, ws_id = self._resolve_workspace_by_id(workspace_id, hub=True)
+            except WorkspaceNotAllowedError as exc:
+                return redact_value(_err("WORKSPACE_NOT_ALLOWED", str(exc)), workspace_paths=[])
+        else:
+            return _err("WORKSPACE_REQUIRED", "workspace_path or workspace_id is required")
+        try:
+            result = self.daemon.advisor_lead.get_boss_facts(
+                workspace_id=ws_id,
+                advisor_session_id=advisor_session_id,
+            )
+        except DirectiveError as exc:
+            err = _err(exc.code, exc.message, **exc.details)
+            err["status"] = exc.status_code
+            return redact_value(err, workspace_paths=[str(resolved)] if resolved is not None else [])
+        except AdvisorHubError as exc:
+            err = _err(exc.code, exc.message, **exc.details)
+            err["status"] = exc.status_code
+            return redact_value(err, workspace_paths=[str(resolved)] if resolved is not None else [])
+        except Exception as exc:
+            return redact_value(_err("FACTS_READ_FAILED", str(exc)), workspace_paths=[str(resolved)] if resolved is not None else [])
+        out = redact_value(dict(result), workspace_paths=[str(resolved)] if resolved is not None else []) if isinstance(result, dict) else {"ok": True}
+        out["ok"] = True
+        out["workspace_id"] = ws_id
+        out["workspace_path"] = "<workspace>" if resolved is not None else ""
+        return out
 
 
 def _headers_to_dict(scope: Mapping[str, Any]) -> dict[str, str]:
@@ -1572,7 +2530,11 @@ def _blocked_write_in_message(message: Any) -> dict[str, Any] | None:
         blocked = True
     elif name == "project_memory_op" and args.get("action") in ("upsert", "deactivate"):
         blocked = True
+    elif name == "write_planning_doc":
+        blocked = True
     elif name == "loop_write_op":
+        blocked = True
+    elif name == "propose_ag_directive":
         blocked = True
     if not blocked:
         return None
@@ -1929,7 +2891,27 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
             "authorization covers approve/release/diff-gate/acceptance within the same phase (reuse the "
             "active phase_authorization grant from get_state without re-asking); entering a new phase requires "
             "fresh authorization. Kill Switch, revocation, and scope/risk changes still apply and require re-auth. "
-            "All writes return 403 WRITE_PAUSED while the local Kill Switch is on."
+            "Use write_planning_doc/list_planning_docs to maintain Markdown roadmaps and phase plans under "
+            "docs/planning/ (rel_path must be docs/planning/<name>.md); read them back with read_workspace_file. "
+            "MANDATORY REALITY CHECK: before proposing any new file, IPC channel, interface, symbol, field or "
+            "state machine, first call get_project_context, search_workspace or read_workspace_file to verify "
+            "the existing implementation and the persistent docs under docs/planning/ (00_PROJECT_BRIEF.md, "
+            "01_CURRENT_PHASE.md, 02_FILE_INDEX.md). Never claim unverified symbols, channels, fields, file "
+            "paths, numeric thresholds/budgets, runtime statuses (patched/running/version/switch states) or "
+            "dates as definitive facts or construction instructions; label every unverified item with "
+            "[待本地核实]. Source precedence: this turn's live runtime facts and live tool results > "
+            "docs/planning/* > requirements.md (historical entries may be stale) > chat history (never reuse "
+            "old numbers, thresholds, plans or statuses from earlier turns). If the local daemon attaches "
+            "fact_warnings with STATUS_CONFLICT, correct the claim before issuing further instructions. When "
+            "the local Antigravity side returns a structured 《事实纠错单》 (fact_correction), do not issue "
+            "implementation instructions: confirm each factual correction item and submit a revised plan that "
+            "explicitly states it has no factual conflict with existing local code before implementation can "
+            "resume. All writes return 403 WRITE_PAUSED while the local Kill Switch is on."
+            " Gemini-lead mode (collab_mode=gemini_lead): Gemini acts as the lead planner. Call get_boss_facts "
+            "for redacted local facts and propose_ag_directive to submit a task_packet. Remote directives are "
+            "ALWAYS stored as PENDING_LOCAL_CONFIRMATION and require explicit local-user confirmation in the "
+            "overlay; never try to forge confirmedByUser/status/release/confirm fields. In gemini_lead sessions "
+            "loop_write_op is rejected with MODE_MISMATCH (use deep collaboration for loop writes). Entering Gemini lead mode fails closed in Solo mode or when Hub is offline; remote proposals require an active gemini_lead scope and are blocked by the local Kill Switch. All writes return 403 WRITE_PAUSED while the local Kill Switch is on."
         ),
     )
 
@@ -1974,6 +2956,95 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
             relative_path=relative_path,
             start_line=start_line,
             end_line=end_line,
+        )
+
+    @server.tool(
+        name="write_planning_doc",
+        description=(
+            "Create or update a Markdown planning document under docs/planning/ in a whitelisted "
+            "workspace (workspace_id). Flat string parameters keep the schema Gemini-compatible. "
+            "Only docs/planning/*.md paths are allowed: rejects '..', absolute paths, symlinks, "
+            "non-.md suffixes, content >64 KB, and invalid UTF-8. Uses atomic same-directory "
+            "os.replace writes and requires no source-code write access. Pass expected_sha256 to "
+            "optimistically lock updates: on mismatch returns CONFLICT with current_sha256. "
+            "Blocked by the local Kill Switch (403 WRITE_PAUSED)."
+        ),
+        annotations=PLANNING_WRITE_TOOL_ANNOTATIONS,
+    )
+    def write_planning_doc(
+        workspace_id: str,
+        rel_path: str,
+        content: str,
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        return service.write_planning_doc(
+            workspace_id=workspace_id,
+            rel_path=rel_path,
+            content=content,
+            expected_sha256=expected_sha256,
+        )
+
+    @server.tool(
+        name="list_planning_docs",
+        description=(
+            "List Markdown planning documents under docs/planning/ in a whitelisted workspace "
+            "(workspace_id). Returns only relative path, byte size, updated time and sha256; "
+            "returns an empty list when docs/planning/ does not exist. Never returns file content."
+        ),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+    )
+    def list_planning_docs(workspace_id: str) -> dict[str, Any]:
+        return service.list_planning_docs(workspace_id=workspace_id)
+
+    @server.tool(
+        name="get_project_context",
+        description=(
+            "Read-only, zero-popup persistent project context for Gemini Web: returns "
+            "docs/planning/00_PROJECT_BRIEF.md, docs/planning/01_CURRENT_PHASE.md, "
+            "docs/planning/02_FILE_INDEX.md (bounded <= max_chars, default 24000, file_index truncated first, "
+            "brief redline sections never truncated), recent uploads for this session (name/path/role), and "
+            "active project memories. Missing planning docs are tolerated as missing=true. All docs are redacted "
+            "and wrapped in an untrusted_data envelope with a random nonce. workspace_path is optional when an "
+            "active advisor session exists. Never writes anything."
+        ),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+    )
+    def get_project_context(
+        workspace_path: str = "",
+        include_file_index: bool = True,
+        max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        return service.get_project_context(
+            workspace_path=workspace_path,
+            include_file_index=include_file_index,
+            max_chars=max_chars,
+        )
+
+    @server.tool(
+        name="search_workspace",
+        description=(
+            "Read-only workspace search (zero popup). mode='files' matches relative paths/names against a "
+            "keyword or glob (e.g. '*.py' or 'context'); mode='text' searches file lines for a literal keyword. "
+            "Optional subdir stays inside the workspace. Excludes .git/node_modules/dist/.venv/.env*, credential "
+            "or key files and binaries, rejects path traversal/symlink escapes, redacts snippets, returns "
+            "deterministic relative-path results (max_results default 30, hard cap 40) with each line <=200 chars "
+            "and total output <=8 KB. workspace_path is optional when an active advisor session exists."
+        ),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+    )
+    def search_workspace(
+        mode: str = "files",
+        query: str = "",
+        subdir: str = "",
+        max_results: int = 30,
+        workspace_path: str = "",
+    ) -> dict[str, Any]:
+        return service.search_workspace(
+            mode=mode,
+            query=query,
+            subdir=subdir,
+            max_results=max_results,
+            workspace_path=workspace_path,
         )
 
     @server.tool(
@@ -2211,6 +3282,70 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
             reason=reason,
             advisor_session_id=advisor_session_id,
             ag_session_id=ag_session_id,
+        )
+
+    @server.tool(
+        name="propose_ag_directive",
+        description=(
+            "Gemini lead mode (collab_mode=gemini_lead): propose a structured task_packet directive for the local manager queue. Always stored as PENDING_LOCAL_CONFIRMATION and never released automatically; an explicit local user confirmation in the overlay is required. Never pass confirmedByUser/status/release fields (forbidden). Blocked by the local Kill Switch (403 WRITE_PAUSED) and rejected when no active gemini_lead scope exists for the workspace/session; Solo/Hub-offline are enforced when entering Gemini lead mode."
+        ),
+        annotations=WRITE_TOOL_ANNOTATIONS,
+    )
+    def propose_ag_directive(
+        workspace_path: str,
+        objective: str,
+        acceptance_criteria: list[str] | None = None,
+        permission_mode: str = "plan",
+        write_domain: str = ".",
+        allowed_paths: list[str] | None = None,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+        snapshot_hash: str = "",
+        chain_id: str = "",
+        hop_count: int = 1,
+        max_hops: int = 3,
+        budget: dict[str, Any] | None = None,
+        ttl_seconds: int = 600,
+        kind: str = "task_packet",
+        target_driver: str = "api_agent",
+    ) -> dict[str, Any]:
+        return service.propose_ag_directive(
+            workspace_path=workspace_path,
+            objective=objective,
+            acceptance_criteria=acceptance_criteria,
+            permission_mode=permission_mode,
+            write_domain=write_domain,
+            allowed_paths=allowed_paths,
+            advisor_session_id=advisor_session_id,
+            ag_session_id=ag_session_id,
+            snapshot_hash=snapshot_hash,
+            chain_id=chain_id,
+            hop_count=hop_count,
+            max_hops=max_hops,
+            budget=budget,
+            ttl_seconds=ttl_seconds,
+            kind=kind,
+            target_driver=target_driver,
+        )
+
+    @server.tool(
+        name="get_boss_facts",
+        description=(
+            "Read the latest redacted BossFactsV1 pushed by the local Hub for the selected workspace "
+            "(read-only, TTL-bound, cached by the daemon). Use before proposing directives in Gemini "
+            "lead mode; never exposes credentials or raw secrets."
+        ),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+    )
+    def get_boss_facts(
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        return service.get_boss_facts(
+            workspace_path=workspace_path,
+            workspace_id=workspace_id,
+            advisor_session_id=advisor_session_id,
         )
 
     daemon.remote_auth.register_routes(server)

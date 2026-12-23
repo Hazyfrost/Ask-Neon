@@ -146,6 +146,14 @@ def compute_style_hash(graph_view: Mapping[str, Any], theme: Mapping[str, Any] |
                 "highlighted": bool(node.get("highlighted")),
                 "dimmed": bool(node.get("dimmed")),
                 "is_summary": bool(node.get("is_summary")),
+                "decision_badge": [
+                    int((node.get("meta") or {}).get("pending_decision_count") or 0)
+                    if isinstance(node.get("meta"), Mapping)
+                    else 0,
+                    int((node.get("meta") or {}).get("decided_decision_count") or 0)
+                    if isinstance(node.get("meta"), Mapping)
+                    else 0,
+                ],
             }
         )
     nodes.sort(key=lambda n: n["node_id"])
@@ -446,11 +454,14 @@ class NativeSwimlaneSvgRenderer(IRenderer):
         except Exception:
             base_opacity = 1.0
         opacity = _n(base_opacity)
+        meta_open = node.get("meta") if isinstance(node.get("meta"), Mapping) else {}
+        dec_status = str(meta_open.get("decision_status") or "none")
         return (
             f'<g class="{" ".join(classes)}" data-node-id="{_attr(node.get("node_id"))}" '
             f'data-status="{status}" data-highlighted="{str(bool(node.get("highlighted"))).lower()}" '
             f'data-dimmed="{str(bool(node.get("dimmed"))).lower()}" data-focused="{str(bool(node.get("focused"))).lower()}" '
             f'data-summary="{str(bool(node.get("is_summary"))).lower()}" '
+            f'data-decision-status="{_attr(dec_status)}" '
             f'transform="translate({x},{y})" opacity="{opacity}">'
         )
 
@@ -482,7 +493,39 @@ class NativeSwimlaneSvgRenderer(IRenderer):
         detail = str(meta.get("detail") or "").strip()
         if detail and detail != str(node.get("method") or ""):
             tooltip_parts.append(detail[:200])
+        dec_points = meta.get("decision_points") if isinstance(meta.get("decision_points"), list) else []
+        try:
+            pending_dec = int(meta.get("pending_decision_count") or 0) if dec_points else 0
+            decided_dec = int(meta.get("decided_decision_count") or 0) if dec_points else 0
+        except Exception:
+            pending_dec = 0
+            decided_dec = 0
+        if dec_points:
+            tooltip_parts.append(f"决策点: 待决 {pending_dec} / 已决 {decided_dec}")
         tooltip = xml_escape("\n".join(tooltip_parts))
+        decision_badge_html = ""
+        if dec_points and (pending_dec > 0 or decided_dec > 0):
+            if pending_dec > 0:
+                badge_state = "pending"
+                badge_count = pending_dec
+                badge_label = f"待决策 {pending_dec}"
+                badge_color = "#f59e0b"
+            else:
+                badge_state = "decided"
+                badge_count = decided_dec
+                badge_label = f"已决策 {decided_dec}"
+                badge_color = "#22c55e"
+            badge_w = 62 if badge_count < 10 else 72
+            badge_x = max(8, node_w - badge_w - 8)
+            decision_badge_html = (
+                f'<g class="pg-decision-badge" data-decision-badge="{badge_state}" '
+                f'data-decision-count="{badge_count}">'
+                f'<rect x="{badge_x}" y="{node_h - 25}" width="{badge_w}" height="16" rx="8" '
+                f'fill="{badge_color}" opacity="0.92"/>'
+                f'<text x="{_n(badge_x + badge_w / 2)}" y="{node_h - 13}" text-anchor="middle" '
+                f'fill="#111827" font-size="10" font-weight="700">{xml_escape(badge_label)}</text>'
+                f'</g>'
+            )
         parts = [
             self._node_open_tag(node, x, y, theme),
             f"<title>{tooltip}</title>",
@@ -493,6 +536,7 @@ class NativeSwimlaneSvgRenderer(IRenderer):
             f'<text class="pg-node-status" x="{node_w - 10}" y="22" text-anchor="end" fill="{_attr(text_color)}" font-size="11" opacity="0.9">{xml_escape(label)}</text>',
             f'<text class="pg-node-method" x="12" y="45" fill="{_attr(text_color)}" font-size="{fs_method}" opacity="0.92">{xml_escape(method)}</text>',
             f'<text class="pg-node-id" x="12" y="{node_h - 12}" fill="{_attr(text_color)}" font-size="10" opacity="0.7">{xml_escape(node.get("node_id") or "")}</text>',
+            decision_badge_html,
             "</g>",
         ]
         return "".join(parts)

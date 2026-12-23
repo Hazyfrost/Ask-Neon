@@ -547,6 +547,7 @@ R7_TRIM_FEATURE_DISABLES = (
     "AutofillServerCommunication",
     "InterestFeedContentSuggestions",
     "PaintHolding",
+    "AudioServiceOutOfProcess",
 )
 R7_TRIM_SERVICE_FLAGS = (
     "--disable-background-networking",
@@ -558,6 +559,14 @@ R7_TRIM_SERVICE_FLAGS = (
     "--disable-speech-api",
     "--disable-breakpad",
     "--disable-print-preview",
+    "--disable-spell-checking",
+    "--disable-translate",
+)
+# R9: reduce renderer native/image/compositor caches while keeping hardware
+# acceleration enabled (verified: gpu_compositing/rasterization/skia_graphite/
+# webgl all remain enabled with hardware GPU devices).
+R9_LOW_MEMORY_FLAGS = (
+    "--enable-low-end-device-mode",
 )
 
 
@@ -603,6 +612,8 @@ def build_r7_chrome_args(
     args.append("--disable-features=" + ",".join(features))
     if background_service_trim:
         args.extend(R7_TRIM_SERVICE_FLAGS)
+        if isolated:
+            args.extend(R9_LOW_MEMORY_FLAGS)
     mode = str(gpu_mode or "lite").strip().lower()
     if mode == "disabled":
         args.append("--disable-gpu")
@@ -766,7 +777,7 @@ def compute_offscreen_position(
 
 
 def patch_profile_preferences(profile_dir: str | os.PathLike[str]) -> dict[str, Any]:
-    """Atomically merge notification/sound blocks into Default/Preferences."""
+    """Atomically merge notification/sound/media blocks into Default/Preferences."""
 
     try:
         default_dir = os.path.join(str(profile_dir), "Default")
@@ -795,6 +806,9 @@ def patch_profile_preferences(profile_dir: str | os.PathLike[str]) -> dict[str, 
             profile["default_content_setting_values"] = dcv
         dcv["notifications"] = 2
         dcv["sound"] = 2
+        # R9: hidden advisor never captures camera/microphone; block by default.
+        dcv["media_stream_camera"] = 2
+        dcv["media_stream_mic"] = 2
         content_settings = profile.get("content_settings")
         if not isinstance(content_settings, dict):
             content_settings = {}
@@ -982,6 +996,17 @@ def _activate_window(hwnd: Any) -> bool:
         return int(_user32.GetForegroundWindow() or 0) == hwnd_i
     except Exception:
         return False
+
+
+def _foreground_window_hwnd() -> int:
+    """Best-effort current foreground HWND (0 when unavailable)."""
+
+    if not (_WIN_READY and _user32 is not None):
+        return 0
+    try:
+        return _hwnd_int(_user32.GetForegroundWindow())
+    except Exception:
+        return 0
 
 
 def _ensure_dpi_awareness() -> bool:
@@ -1913,6 +1938,7 @@ class WindowShellManager:
         self._window_visibility = "stopped"
         self._launched_pid = 0
         self._visible_rect: list[int] | None = None
+        self._pre_show_fg_hwnd = 0
         # ---
         self._log_hook = log_hook
         self._trigger_log_last: dict[tuple[str, str, str, str], float] = {}
@@ -2200,6 +2226,64 @@ class WindowShellManager:
                 pass
         return result
 
+    def _release_stolen_hidden_foreground(
+        self,
+        hwnd: int,
+        *,
+        prior_fg: int = 0,
+        explicit_user_action: bool = False,
+        helper_pid: int = 0,
+    ) -> bool:
+        """Release Windows foreground if a silently hidden engine stole it.
+
+        Chromium can briefly activate its first app window during startup even
+        with STARTUPINFO(SW_HIDE). Return focus to the previously active window,
+        then restore the offscreen no-activate engine window. Explicit user
+        actions are never modified.
+        """
+
+        if explicit_user_action or not (_WIN_READY and _user32 is not None):
+            return False
+        engine_hwnd = _hwnd_int(hwnd)
+        if not engine_hwnd:
+            return False
+        fg = _foreground_window_hwnd()
+        if not fg:
+            return False
+        engine_pid = _window_pid(engine_hwnd) or int(helper_pid or 0)
+        fg_pid = 0 if fg == engine_hwnd else _window_pid(fg)
+        if fg != engine_hwnd and not (engine_pid and fg_pid == engine_pid):
+            return False
+        released = False
+        try:
+            _user32.ShowWindow(engine_hwnd, SW_HIDE)
+            released = True
+        except Exception:
+            pass
+        prior_hwnd = _hwnd_int(prior_fg)
+        if (
+            released
+            and prior_hwnd
+            and prior_hwnd != engine_hwnd
+            and is_window_alive(prior_hwnd)
+            and _window_pid(prior_hwnd) != engine_pid
+        ):
+            try:
+                _activate_window(prior_hwnd)
+            except Exception:
+                pass
+        if self._shell_hidden_mode != "sw_hide":
+            try:
+                _user32.ShowWindow(engine_hwnd, SW_SHOWNOACTIVATE)
+            except Exception:
+                pass
+        if _foreground_window_hwnd() == engine_hwnd:
+            try:
+                _user32.ShowWindow(engine_hwnd, SW_HIDE)
+            except Exception:
+                pass
+        return released
+
     @staticmethod
     def _pick_chrome_main_window(
         candidates: Any, launch_pid: int = 0, baseline: Any = ()
@@ -2432,6 +2516,9 @@ class WindowShellManager:
                             "hidden": False, "window_visibility": "visible_on_demand"}
                 self._r7_apply_hidden(hwnd)
                 self._window_visibility = "hidden_ready"
+                self._release_stolen_hidden_foreground(
+                    hwnd, explicit_user_action=explicit_user_action
+                )
             return {"ok": True, "launched": False, "hwnd": hwnd, "hidden": True,
                     "window_visibility": "hidden_ready"}
 
@@ -2443,6 +2530,9 @@ class WindowShellManager:
                             "hidden": False, "window_visibility": "visible_on_demand"}
                 self._r7_apply_hidden(adopted)
                 self._window_visibility = "hidden_ready"
+                self._release_stolen_hidden_foreground(
+                    adopted, explicit_user_action=explicit_user_action
+                )
             return {"ok": True, "launched": False, "hwnd": adopted, "hidden": True,
                     "window_visibility": "hidden_ready"}
 
@@ -2466,6 +2556,9 @@ class WindowShellManager:
                                 "adopted_existing_process": True}
                     self._r7_apply_hidden(adopted_existing)
                     self._window_visibility = "hidden_ready"
+                    self._release_stolen_hidden_foreground(
+                        adopted_existing, explicit_user_action=explicit_user_action
+                    )
                 return {"ok": True, "launched": False, "hwnd": adopted_existing, "hidden": True,
                         "window_visibility": "hidden_ready",
                         "adopted_existing_process": True}
@@ -2499,6 +2592,7 @@ class WindowShellManager:
             v8_heap_mb=self._shell_v8_heap_mb,
             background_service_trim=self._shell_background_service_trim,
         )
+        prior_fg = _foreground_window_hwnd() if not explicit_user_action else 0
         baseline = {h for h, _cls, _title in _enumerate_windows()}
         try:
             startupinfo = None
@@ -2539,6 +2633,12 @@ class WindowShellManager:
                         self._r7_apply_hidden(picked)
                     except Exception:
                         pass
+                    self._release_stolen_hidden_foreground(
+                        picked,
+                        prior_fg=prior_fg,
+                        explicit_user_action=explicit_user_action,
+                        helper_pid=launch_pid,
+                    )
                     if (
                         self._shell_hidden_mode != "sw_hide"
                         and _WIN_READY
@@ -2586,6 +2686,12 @@ class WindowShellManager:
                 vis = "hidden_ready"
                 self._window_visibility = "hidden_ready"
                 self._r7_apply_hidden(new_hwnd)
+                self._release_stolen_hidden_foreground(
+                    new_hwnd,
+                    prior_fg=prior_fg,
+                    explicit_user_action=explicit_user_action,
+                    helper_pid=actual_pid,
+                )
                 hidden = True
         return {"ok": True, "launched": True, "hwnd": new_hwnd,
                 "hidden": hidden, "pid": actual_pid, "window_visibility": vis}
@@ -2675,6 +2781,19 @@ class WindowShellManager:
                 pass
         if activate and explicit_user_action:
             try:
+                if _WIN_READY and _user32 is not None:
+                    fg_before = _foreground_window_hwnd()
+                    eng_pid = _window_pid(hwnd)
+                    if (
+                        fg_before
+                        and fg_before != hwnd
+                        and not (eng_pid and _window_pid(fg_before) == eng_pid)
+                    ):
+                        with self._lock:
+                            self._pre_show_fg_hwnd = _hwnd_int(fg_before)
+            except Exception:
+                pass
+            try:
                 _activate_window(hwnd)
             except Exception:
                 pass
@@ -2705,12 +2824,20 @@ class WindowShellManager:
     def hide_web_window(self, *, explicit_user_action: bool = False) -> dict[str, Any]:
         with self._lock:
             hwnd = _hwnd_int(self._pwa_hwnd)
+            prior_fg = _hwnd_int(self._pre_show_fg_hwnd)
+            self._pre_show_fg_hwnd = 0
         if not hwnd or not is_window_alive(hwnd):
             with self._lock:
                 self._window_visibility = "stopped"
             return {"ok": True, "hwnd": 0, "hidden": True, "idempotent": True,
                     "window_visibility": "stopped"}
         result = self._r7_apply_hidden(hwnd)
+        try:
+            self._release_stolen_hidden_foreground(
+                hwnd, prior_fg=prior_fg, explicit_user_action=False
+            )
+        except Exception:
+            pass
         try:
             self.stop_focus_watch()
         except Exception:

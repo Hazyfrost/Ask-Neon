@@ -21,6 +21,11 @@ import {
   orbAriaLabel,
 } from "./overlay_logic.mjs";
 import {
+  normalizeWorkspaceInfo,
+  workspaceErrorToast,
+  workspaceSuccessToast,
+} from "./workspace_whitelist.mjs";
+import {
   buildOverlayAuthBinding,
   formatQueueNotice,
   nextQueueNotice,
@@ -36,6 +41,8 @@ import { CLIENT_BUNDLE_VERSION, UI_REV_STORAGE_KEY } from "./bundle_version.mjs"
 import {
   buildRoadmapNodes,
   derivePrimaryLoopAction,
+  collectPendingActions,
+  formatForkSnapshotSixFields,
   canEnterConfirmStep,
   buildApprovalSummary,
   buildAcceptanceSummary,
@@ -54,6 +61,8 @@ import {
   computeR32PanelRect,
   resizeR32PanelRect,
   deriveR32LayoutMode,
+  normalizeCollabMode,
+  planCollabModeSelect,
   planDeepSwitchToggle,
   R32_DEEP_DEFAULT_WIDTH,
   R32_DEEP_DEFAULT_HEIGHT,
@@ -79,6 +88,8 @@ import {
   LoopR24ConfirmModal,
   LoopR24Advanced,
 } from "./loop/LoopR24.jsx";
+import { LoopDecisionCard } from "./loop/LoopDecisionCard.jsx";
+import { PendingActionBanner } from "./loop/PendingActionBanner.jsx";
 import {
   LoopR28FeedbackBar,
   LoopR27AutonomyPanel,
@@ -549,6 +560,19 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .loop-drawer::-webkit-scrollbar { width: 6px; }
 .loop-drawer::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.5); border-radius: 3px; }
 .loop-pending-cta { border: 1px solid rgba(245,158,11,0.45); background: rgba(245,158,11,0.12); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.r23-pending-banner { border: 1px solid rgba(245,158,11,0.5); background: rgba(245,158,11,0.12); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
+.r23-pending-banner-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.r23-pending-banner-title { font-weight: 600; color: var(--r24-warn, #f0c36d); font-size: 13px; }
+.r23-pending-banner-hint { font-size: 11.5px; opacity: 0.8; }
+.r23-pending-banner-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; scrollbar-width: thin; }
+.r23-pending-item { border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; background: rgba(0,0,0,0.14); }
+.r23-pending-item-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; }
+.r23-pending-code { font-size: 10.5px; padding: 1px 5px; border-radius: 6px; background: rgba(245,158,11,.2); color: #fcd34d; font-family: ui-monospace, monospace; }
+.r23-pending-item-detail, .r23-pending-item-next { font-size: 12px; line-height: 1.45; word-break: break-word; }
+.r23-pending-item-next { opacity: 0.86; color: var(--r24-warn, #f0c36d); }
+.r23-pending-item-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.r23-pending-disabled-hints { display: flex; flex-direction: column; gap: 2px; }
+.r23-pending-disabled-reason { font-size: 11.5px; line-height: 1.4; color: var(--r24-warn, #f0c36d); }
 .loop-pending-title { font-size: 11px; font-weight: 700; color: #fde68a; }
 .loop-pending-hint { font-size: 10.5px; color: var(--ag-text-secondary); line-height: 1.4; }
 .loop-status-strip { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ag-text-primary); flex-wrap: wrap; }
@@ -1039,6 +1063,9 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
   user-select: text !important; font-size: 12px; line-height: 1.55; color: var(--ag-text-primary);
 }
 .model-unavailable-notice { font-size: 10px; color: var(--ag-warn); margin-left: 4px; }
+.model-auto-promoted-badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(122,167,255,0.45); color: #cfe0ff; background: rgba(122,167,255,0.14); white-space: nowrap; }
+.model-enforce-error { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--ag-warn); min-width: 0; }
+.model-enforce-error > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }
 .edit-bar {
   display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-top: 1px solid var(--ag-border);
   background: rgba(251,191,36,0.10); font-size: 11px; color: var(--ag-text-primary); flex-shrink: 0;
@@ -1336,6 +1363,7 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .r32-conversation-pane { flex: 1 1 auto; }
 .r32-main.is-daily .r32-workbench-pane { display: none; }
 .r32-main.is-deep .r32-workbench-pane { display: none; }
+.r32-main.is-gemini-lead .r32-workbench-pane { display: none; }
 .r32-main.is-deep.has-workbench .r32-workbench-pane { display: flex; flex: 1 1 auto; }
 .r32-main.is-deep.r32-narrow.has-workbench:not(.r32-chat-view) .r32-conversation-pane { display: none; }
 .r32-main.is-deep.r32-narrow.r32-chat-view .r32-workbench-pane { display: none; }
@@ -1347,18 +1375,41 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .r32-conversation-pane .bubble-stream { flex: 1 1 auto; min-height: 0; max-height: none; padding: 8px 10px; gap: 8px; }
 .r32-conversation-pane .proxy-status { position: static; flex-shrink: 0; margin: 0; padding: 4px 8px; font-size: 12px; }
 .r32-conversation-pane .ui-bar { min-height: 24px; padding: 2px 8px; gap: 6px; font-size: 11.5px; flex-shrink: 0; }
+.r32-global-ui-bar { height: auto; min-height: 30px; padding: 3px 10px; flex-wrap: wrap; row-gap: 4px; border-bottom: 1px solid var(--ag-border); }
+.ui-policy-default, .ui-actual { font-size: 10px; color: var(--ag-text-muted); white-space: nowrap; flex-shrink: 0; }
+.ui-policy-default { color: var(--ag-text-secondary); }
 .r32-conversation-pane .composer { padding: 6px 8px; gap: 6px; flex-shrink: 0; }
 .r32-conversation-pane .composer textarea, .r32-conversation-pane .composer .composer-input { font-size: 13.5px; line-height: 1.55; }
 
 .r32-collab-bar { min-height: 34px; padding: 3px 10px; gap: 7px; }
 .r32-mode-switch-wrap { display: inline-flex; align-items: center; gap: 6px; }
-.r32-mode-label { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
-.r32-switch { position: relative; width: 38px; height: 22px; padding: 0; border-radius: 999px; border: 1px solid var(--r24-border-strong, #4b5565); background: var(--r24-surface-3, #313844); cursor: pointer; transition: background 140ms ease, border-color 140ms ease; }
-.r32-switch:focus-visible, .r32-tabs button:focus-visible, .r32-interjection-row textarea:focus-visible, .r32-bg-menu-btn:focus-visible { outline: 2px solid var(--r24-accent, #7aa7ff); outline-offset: 2px; }
-.r32-switch:disabled { opacity: 0.5; cursor: not-allowed; }
-.r32-switch.is-on { background: var(--r24-accent, #7aa7ff); border-color: var(--r24-accent, #7aa7ff); }
-.r32-switch-knob { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.35); transition: transform 140ms ease; }
-.r32-switch.is-on .r32-switch-knob { transform: translateX(16px); }
+.r32-mode-segmented { display: inline-flex; align-items: center; gap: 4px; padding: 2px; border-radius: 10px; border: 1px solid var(--r24-border, #39414d); background: var(--r24-surface, #232830); overflow: visible; flex-wrap: wrap; }
+.r32-mode-label { font-size: 12px; font-weight: 650; white-space: nowrap; color: var(--r24-text-secondary, #b7c2d0); margin: 0 2px; }
+.r32-mode-btn { min-height: 24px; padding: 2px 8px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--r24-text-secondary, #b7c2d0); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.r32-mode-btn:hover:not(:disabled) { color: var(--r24-text, #e8edf4); background: rgba(122,167,255,0.10); }
+.r32-mode-btn.is-active { background: var(--r24-accent-soft, rgba(122,167,255,0.16)); color: var(--r24-accent-text, #dbe8ff); border-color: var(--r24-accent, #7aa7ff); }
+.r32-mode-btn[data-collab-mode-btn="gemini_lead"].is-active { background: rgba(167,139,250,0.18); color: #e9ddff; border-color: #a78bfa; }
+.r32-mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.r32-mode-btn:focus-visible, .r32-tabs button:focus-visible, .r32-interjection-row textarea:focus-visible, .r32-bg-menu-btn:focus-visible { outline: 2px solid var(--r24-accent, #7aa7ff); outline-offset: 2px; }
+.r32-gemini-lead-panel { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--r24-border, #39414d); background: linear-gradient(180deg, rgba(88,64,160,0.16), rgba(35,40,48,0.35)); flex-shrink: 0; max-height: 38%; overflow-y: auto; }
+.r32-gemini-lead-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.r32-gemini-lead-boss { font-size: 12px; font-weight: 750; color: #e9ddff; background: rgba(167,139,250,0.2); border: 1px solid rgba(167,139,250,0.55); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.r32-gemini-lead-chip { font-size: 11.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--r24-border, #39414d); color: var(--r24-text-secondary, #b7c2d0); white-space: nowrap; }
+.r32-gemini-lead-chip.is-ok { color: #8ce99a; border-color: rgba(16,185,129,0.45); }
+.r32-gemini-lead-chip.is-warn { color: #f8d477; border-color: rgba(245,158,11,0.5); }
+.r32-gemini-lead-chip.is-danger { color: #ffb4ad; border-color: rgba(239,68,68,0.55); }
+.r32-gemini-lead-report { font-size: 12px; color: var(--r24-text-secondary, #b7c2d0); background: rgba(0,0,0,0.18); border: 1px solid var(--r24-border, #39414d); border-radius: 8px; padding: 4px 8px; overflow-wrap: anywhere; }
+.r32-gemini-lead-list { display: flex; flex-direction: column; gap: 6px; }
+.r32-gemini-lead-empty { font-size: 12px; color: var(--r24-text-secondary, #b7c2d0); line-height: 1.5; }
+.r32-gemini-lead-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--r24-border, #39414d); background: rgba(15,23,42,0.28); }
+.r32-gemini-lead-item.is-pending_local_confirmation { border-color: rgba(167,139,250,0.65); }
+.r32-gemini-lead-item-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; }
+.r32-gemini-lead-kind, .r32-gemini-lead-status, .r32-gemini-lead-hops { border-radius: 999px; padding: 0 6px; border: 1px solid var(--r24-border, #39414d); white-space: nowrap; }
+.r32-gemini-lead-status { color: #e9ddff; border-color: rgba(167,139,250,0.5); }
+.r32-gemini-lead-objective { font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.r32-gemini-lead-scope { font-size: 11.5px; color: var(--r24-text-secondary, #b7c2d0); overflow-wrap: anywhere; }
+.r32-gemini-lead-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.r32-gemini-lead-wait { font-size: 11.5px; color: #8ce99a; }
 .r32-bg-wrap { position: relative; display: inline-flex; }
 .r32-bg-capsule { border: 1px solid var(--r24-warn, #f0c36d); cursor: pointer; white-space: nowrap; }
 .r32-bg-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; width: 230px; padding: 8px; border-radius: 10px; background: var(--r24-surface, #232830); border: 1px solid var(--r24-border-strong, #4b5565); box-shadow: var(--r24-shadow, 0 16px 40px rgba(0,0,0,0.42)); display: flex; flex-direction: column; gap: 6px; }
@@ -1382,6 +1433,9 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .r32-status-line .r24-connection-detail, .r32-status-line .r24-upgrade-hint { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
 .r32-status-line .r24-link-btn { min-height: 26px; padding: 2px 7px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
 .ag-root[data-ui-rev="r24"] .r32-status-line .r24-link-btn { min-height: 26px; padding: 2px 7px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.r33-ws-chip { font-size: 11.5px; padding: 2px 7px; min-height: 24px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.r33-ws-chip:disabled, .menu-btn:disabled { opacity: .55; cursor: not-allowed; }
+.r33-ws-path { font-family: Consolas, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; line-height: 1.5; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--r24-border, #39414d); background: rgba(0,0,0,.22); word-break: break-all; }
 .r32-tabs { display: flex; align-items: center; gap: 4px; padding: 2px; border-radius: 10px; background: var(--r24-surface, #232830); border: 1px solid var(--r24-border, #39414d); min-height: 32px; }
 .r32-tabs .r28-btn, .ag-root[data-ui-rev="r24"] .r32-tabs .r28-btn { min-height: 26px; padding: 2px 8px; font-size: 12.5px; border-radius: 7px; background: transparent; border-color: transparent; white-space: nowrap; }
 .r32-tabs .r28-btn.is-active, .ag-root[data-ui-rev="r24"] .r32-tabs .r28-btn.is-active { background: var(--r24-accent-soft, rgba(122,167,255,0.16)); color: var(--r24-accent-text, #dbe8ff); border-color: var(--r24-accent, #7aa7ff); }
@@ -1437,7 +1491,7 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .r32-wide .bubble { max-width: 560px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .r32-switch, .r32-switch-knob { transition: none; }
+  .r32-mode-btn { transition: none; }
 }
 `;
 
@@ -1633,7 +1687,7 @@ function roleLabel(msg) {
   return "Gemini";
 }
 
-const MODEL_PRESET_OPTIONS = ["Auto", "2.5 Pro", "2.5 Flash", "2.0 Flash"];
+const R22_MODEL_FALLBACK_OPTIONS = ["Auto", "Helium", "Neon", "Carbon"];
 const THINKING_PRESET_OPTIONS = ["off", "on", "low", "medium", "high"];
 
 function cleanUiString(value) {
@@ -1658,6 +1712,11 @@ function normalizeUiState(raw) {
     available: Boolean(src.available),
     model: cleanUiString(src.model),
     models: cleanUiList(src.models),
+    available_models: cleanUiList(src.available_models),
+    recommended_model: cleanUiString(src.recommended_model),
+    recommended_thinking: cleanUiString(src.recommended_thinking),
+    model_auto_promoted: Boolean(src.model_auto_promoted),
+    model_policy_reason: cleanUiString(src.model_policy_reason),
     thinking: cleanUiString(src.thinking),
     thinking_options: cleanUiList(src.thinking_options),
     controls: { model: Boolean(controls.model), thinking: Boolean(controls.thinking) },
@@ -1684,17 +1743,24 @@ function modelChoiceValues(ui) {
     const text = cleanUiString(value);
     if (text && !out.includes(text)) out.push(text);
   };
-  if (uiHasDiscoveredOptions(ui)) {
+  const discovered = [
+    ...((ui && ui.available_models) || []),
+    ...((ui && ui.models) || []),
+  ];
+  if (uiHasDiscoveredOptions(ui) && discovered.length) {
     // Only advertise models that the Gemini web UI actually lists.
-    for (const m of ui.models || []) add(m);
-    add(ui.model);
+    for (const m of discovered) add(m);
+    if (ui.model && out.includes(ui.model)) add(ui.model);
     if (ui.requested_model && out.includes(ui.requested_model)) add(ui.requested_model);
-    return out.length ? out : ["Auto"];
+    if (ui.recommended_model && discovered.some((m) => String(m).toLowerCase() === String(ui.recommended_model).toLowerCase())) {
+      add(ui.recommended_model);
+    }
+    return out.length ? out : ["Neon"];
   }
-  for (const value of [ui.model, ui.requested_model, ...(ui.models || []), ...MODEL_PRESET_OPTIONS]) {
+  for (const value of [ui.model, ui.requested_model, ui.recommended_model, ...discovered, ...R22_MODEL_FALLBACK_OPTIONS]) {
     add(value);
   }
-  return out.length ? out : ["Auto"];
+  return out.length ? out : ["Neon"];
 }
 
 function thinkingChoiceValues(ui) {
@@ -2184,6 +2250,8 @@ const PanelHeader = React.memo(function PanelHeader({
   panelPinned,
   onTogglePin,
   onClose,
+  workspaceView,
+  onWorkspaceClick,
   isOverlayProxy,
   webWindowLabel,
   onToggleWebWindow,
@@ -2212,6 +2280,21 @@ const PanelHeader = React.memo(function PanelHeader({
         <span className="panel-status" title={statusText}>
           {statusText}
         </span>
+        {workspaceView && (
+          <button
+            type="button"
+            className="web-window-btn r33-ws-chip"
+            data-action="workspace-add-current-panel"
+            data-workspace-status={workspaceView.status}
+            disabled={!workspaceView.canConfirm}
+            title={`${workspaceView.path || "当前会话未绑定工作区"} · ${
+              workspaceView.disabledReason || workspaceView.label
+            }`}
+            onClick={onWorkspaceClick}
+          >
+            {`工作区：${workspaceView.label}`}
+          </button>
+        )}
         {pausedWrites && (
           <span className="handoff-state-chip state-paused" title="急停已开启">
             已急停
@@ -3094,6 +3177,7 @@ function OverlayApp() {
     remote_mcp_url: null,
     bridge_connected: false,
     default_gem_url: "https://gemini.google.com/app",
+    workspace_info: null,
   });
   const [messages, setMessages] = useState([]);
   const [actions, setActions] = useState([]);
@@ -3123,6 +3207,8 @@ function OverlayApp() {
   const [pos, setPos] = useState(loadOrbPos);
   const [orbDragging, setOrbDragging] = useState(false);
   const [menu, setMenu] = useState(null);
+  const [workspaceConfirmOpen, setWorkspaceConfirmOpen] = useState(false);
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [expandedAudit, setExpandedAudit] = useState({});
   const [expandedThinking, setExpandedThinking] = useState({});
   const [ctxMenu, setCtxMenu] = useState(null);
@@ -3130,6 +3216,7 @@ function OverlayApp() {
   const [openDropdownId, setOpenDropdownId] = useState(null);
   const [toast, setToast] = useState("");
   const [geminiUi, setGeminiUi] = useState(() => normalizeUiState(null));
+  const [modelEnforceError, setModelEnforceError] = useState(null);
   const [permissionPolicy, setPermissionPolicy] = useState(() => normalizePolicy(null));
   const [panelPinned, setPanelPinned] = useState(false);
   const [dataGrants, setDataGrants] = useState([]);
@@ -3142,6 +3229,9 @@ function OverlayApp() {
   const [editTarget, setEditTarget] = useState(null);
   const [historyLoadWarning, setHistoryLoadWarning] = useState("");
   const [collabMode, setCollabMode] = useState("daily");
+  const [advisorLead, setAdvisorLead] = useState(null);
+  const [advisorDirectives, setAdvisorDirectives] = useState([]);
+  const [advisorDirectiveBusy, setAdvisorDirectiveBusy] = useState("");
   const [deepLoopEnabled, setDeepLoopEnabled] = useState(true);
   const [activeLoopId, setActiveLoopId] = useState(null);
   const [loopState, setLoopState] = useState(null);
@@ -3194,10 +3284,49 @@ function OverlayApp() {
   const [r32R27Expanded, setR32R27Expanded] = useState(false);
   const [interjectionText, setInterjectionText] = useState("");
   const [interjectionExpanded, setInterjectionExpanded] = useState(false);
+  const [loopMemoryEntries, setLoopMemoryEntries] = useState([]);
+  const [loopMemoryBusy, setLoopMemoryBusy] = useState(false);
+  const [loopMemoryLoading, setLoopMemoryLoading] = useState(false);
+  const [loopMemoryCategory, setLoopMemoryCategory] = useState("decision");
+  const [loopMemoryTitle, setLoopMemoryTitle] = useState("");
+  const [loopMemoryContent, setLoopMemoryContent] = useState("");
+  const [loopForkSnapshot, setLoopForkSnapshot] = useState(null);
+  const [loopForkBusy, setLoopForkBusy] = useState(false);
+  const [loopWorkspaceList, setLoopWorkspaceList] = useState([]);
+  const [loopWorkspaceListLoading, setLoopWorkspaceListLoading] = useState(false);
+
+  // Antigravity 2.42.0's installWcvThreeLayerHoleReporter observes documentElement
+  // (childList/subtree/attributes) but cannot see mutations inside the closed
+  // ShadowRoot of #ag-advisor-root. Mirror overlay interactivity/surface state onto
+  // the host element as light-DOM data attributes so the reporter notices changes.
+  useEffect(() => {
+    const interactiveOpen = Boolean(
+      panelOpen ||
+        inputOpen ||
+        menu ||
+        ctxMenu ||
+        bubbleCtxMenu ||
+        workspaceConfirmOpen ||
+        headerMenuOpen ||
+        thinkingModal ||
+        loopDrawerOpen ||
+        historyOpen ||
+        r32BgMenuOpen ||
+        openDropdownId ||
+        r24AdvancedOpen
+    );
+    try {
+      const host = document.getElementById("ag-advisor-root");
+      if (!host) return;
+      host.dataset.agOverlayInteractive = interactiveOpen ? "1" : "0";
+      host.dataset.agOverlaySurfaceRev = `${interactiveOpen ? 1 : 0}:${collapsed ? 1 : 0}:${Math.round(pos.x)}:${Math.round(pos.y)}`;
+    } catch (e) {}
+  }, [panelOpen, inputOpen, menu, ctxMenu, bubbleCtxMenu, workspaceConfirmOpen, headerMenuOpen, thinkingModal, loopDrawerOpen, historyOpen, r32BgMenuOpen, openDropdownId, r24AdvancedOpen, collapsed, pos.x, pos.y]);
 
   const wsRef = useRef(null);
   const sendRef = useRef(() => false);
   const sessionRef = useRef(session);
+  const workspaceBusyRef = useRef(false);
   const panelOpenRef = useRef(panelOpen);
   const lastAgRef = useRef(null);
   const bootRef = useRef(null);
@@ -3678,16 +3807,39 @@ function OverlayApp() {
         setOrbState((prev) => (prev === "OFFLINE" ? "IDLE" : prev));
         return;
       }
+      if (type === "advisor_directive_pending") {
+        const incomingDirective =
+          msg.directive && typeof msg.directive === "object" ? msg.directive : null;
+        if (incomingDirective && incomingDirective.directiveId) {
+          setAdvisorDirectives((prev) => {
+            const list = Array.isArray(prev) ? prev : [];
+            return [
+              incomingDirective,
+              ...list.filter((item) => item && item.directiveId !== incomingDirective.directiveId),
+            ].slice(0, 20);
+          });
+        }
+        if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+          setAdvisorLead(msg.advisor_lead);
+        }
+        return;
+      }
       if (type === "collab_mode_changed") {
-        const nextMode = msg.collab_mode === "deep" ? "deep" : "daily";
+        const nextMode = normalizeCollabMode(msg.collab_mode);
         setCollabMode(nextMode);
+        if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+          setAdvisorLead(msg.advisor_lead);
+        }
+        if (Array.isArray(msg.directives)) setAdvisorDirectives(msg.directives);
         if (msg.active_loop_id !== undefined) setActiveLoopId(msg.active_loop_id || null);
         if (msg.loop_state && typeof msg.loop_state === "object") {
           const lsNext = msg.loop_state;
           const revNext = Number(msg.state_rev ?? lsNext.state_rev ?? lsNext.latest_event_id ?? 0) || 0;
           if (applyLoopStateFresh(lsNext, revNext)) {
             if (lsNext.loop_run_id) setActiveLoopId(lsNext.loop_run_id);
-            if (lsNext.collab_mode === "deep" || lsNext.collab_mode === "daily") setCollabMode(lsNext.collab_mode);
+            if (msg.collab_mode === undefined && lsNext.collab_mode) {
+              setCollabMode(normalizeCollabMode(lsNext.collab_mode));
+            }
             if (typeof lsNext.deep_loop_enabled === "boolean") setDeepLoopEnabled(lsNext.deep_loop_enabled);
           }
         } else if (Number(msg.state_rev) > 0) {
@@ -3702,6 +3854,16 @@ function OverlayApp() {
               }
             : prev
         );
+        if (nextMode === "gemini_lead" && msg.advisor_session_id) {
+          try {
+            sendRef.current?.({
+              type: "loop_command",
+              action: "list_directives",
+              advisor_session_id: msg.advisor_session_id,
+              ag_session_id: msg.ag_session_id,
+            });
+          } catch (e) {}
+        }
         return;
       }
       if (type === "loop_notification") {
@@ -3747,8 +3909,11 @@ function OverlayApp() {
           const incomingRev = Number(ls.state_rev ?? ls.latest_event_id ?? msg.state_rev ?? 0) || 0;
           if (!applyLoopStateFresh(ls, incomingRev)) return;
           if (ls.loop_run_id) setActiveLoopId(ls.loop_run_id);
-          if (ls.collab_mode === "deep" || ls.collab_mode === "daily") setCollabMode(ls.collab_mode);
+          if (ls.collab_mode) setCollabMode(normalizeCollabMode(ls.collab_mode));
           if (typeof ls.deep_loop_enabled === "boolean") setDeepLoopEnabled(ls.deep_loop_enabled);
+        }
+        if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+          setAdvisorLead(msg.advisor_lead);
         }
         if (type === "loop_order_staged") showToast("新工单已就绪，等待本地确认");
         else if (type === "loop_report_ready") showToast("阶段执行汇报已生成");
@@ -3816,9 +3981,22 @@ function OverlayApp() {
               : "历史记录暂不可读，当前会话历史未能加载"
             : ""
         );
-        setCollabMode(msg.collab_mode === "deep" ? "deep" : "daily");
+        const initCollabMode = normalizeCollabMode(msg.collab_mode);
+        setCollabMode(initCollabMode);
+        setAdvisorLead(msg.advisor_lead && typeof msg.advisor_lead === "object" ? msg.advisor_lead : null);
+        if (!sameBoundSession) setAdvisorDirectives([]);
         setDeepLoopEnabled(msg.deep_loop_enabled !== false);
         setActiveLoopId(msg.active_loop_id || null);
+        if (initCollabMode === "gemini_lead" && sid) {
+          try {
+            sendRef.current?.({
+              type: "loop_command",
+              action: "list_directives",
+              advisor_session_id: sid,
+              ag_session_id: ag,
+            });
+          } catch (e) {}
+        }
         const initLoopState = msg.loop_state && typeof msg.loop_state === "object" ? msg.loop_state : null;
         loopStateRevRef.current = 0;
         if (!initLoopState) setLoopState(null);
@@ -3836,7 +4014,7 @@ function OverlayApp() {
           history_epoch: Number(msg.history_epoch || 0),
           sessions: Array.isArray(msg.sessions) ? msg.sessions : [],
           auto_submit_mode: msg.auto_submit_mode || "safe_auto",
-          collab_mode: msg.collab_mode === "deep" ? "deep" : "daily",
+          collab_mode: initCollabMode,
           active_loop_id: msg.active_loop_id || null,
           deep_loop_enabled: msg.deep_loop_enabled !== false,
           paused_writes: Boolean(msg.paused_writes || msg.handoff_status?.kill_switch),
@@ -3845,6 +4023,7 @@ function OverlayApp() {
           remote_mcp_url: msg.remote_mcp_url || null,
           bridge_connected: !!msg.bridge_connected,
           default_gem_url: msg.default_gem_url || "https://gemini.google.com/app",
+          workspace_info: msg.workspace_info && typeof msg.workspace_info === "object" ? msg.workspace_info : null,
         });
         // R18: history_loaded=false must keep the local cache for the same
         // bound session instead of wiping messages; a real switch to a
@@ -3861,6 +4040,23 @@ function OverlayApp() {
         setStreaming(false);
         setStopPending(false);
         setAttachments([]);
+        if (!sameBoundSession) {
+          for (const item of loopPendingRef.current || []) {
+            if (item && item.client_action_id) clearLoopPendingTimer(item.client_action_id);
+          }
+          loopPendingRef.current = [];
+          setLoopPendingActions([]);
+          setLoopFeedback(null);
+          setLoopMemoryEntries([]);
+          setLoopMemoryTitle("");
+          setLoopMemoryContent("");
+          setLoopMemoryBusy(false);
+          setLoopMemoryLoading(false);
+          setLoopForkSnapshot(null);
+          setLoopForkBusy(false);
+          setLoopWorkspaceList([]);
+          setLoopWorkspaceListLoading(false);
+        }
         setHistoryOpen(false);
         setHistorySessions([]);
         setHistoryLoading(false);
@@ -4123,6 +4319,20 @@ function OverlayApp() {
       if (type === "overlay_command_ack") {
         // R16/R17 ack routing; shell auto-close remains gated on mode === "pwa_shell" below.
         if (msg.ok === false) {
+          if (
+            msg.model_enforce_failed ||
+            msg.thinking_enforce_failed ||
+            /MODEL_ENFORCE_FAILED|THINKING_ENFORCE_FAILED/.test(String(msg.error || msg.code || ""))
+          ) {
+            setModelEnforceError({
+              code: msg.error || msg.code || "MODEL_ENFORCE_FAILED",
+              message: msg.message || "Gemini 模型/思考强度切换失败，已中止发送",
+              target_model: msg.target_model || null,
+              target_thinking: msg.target_thinking || null,
+              actual_model: msg.actual_model || null,
+              actual_thinking: msg.actual_thinking || null,
+            });
+          }
           handleProxyAckError(msg);
           if (msg.command === "loop_command") {
             const actErr = String(msg.action || "");
@@ -4136,8 +4346,42 @@ function OverlayApp() {
             completeLoopPending(pendingIdErr, errFeedback);
             confirmBusyRef.current = false;
             setConfirmBusy(false);
+            setAdvisorDirectiveBusy("");
+            if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+              setAdvisorLead(msg.advisor_lead);
+            }
             setConfirmError(String(msg.message || msg.error || "操作失败"));
             showToast(`深度合作：${msg.message || msg.error || "操作失败"}`);
+            return;
+          }
+          if (msg.action === "workspace_add_current" || msg.action === "add_current_workspace") {
+            workspaceBusyRef.current = false;
+            setWorkspaceBusy(false);
+            if (msg.workspace_info && typeof msg.workspace_info === "object") {
+              setSession((s) => ({ ...s, workspace_info: msg.workspace_info }));
+            }
+            setWorkspaceConfirmOpen(false);
+            showToast(workspaceErrorToast(msg.error, msg.message));
+            return;
+          }
+          if (
+            ["project_memory_op", "project_memory_list", "project_memory_add", "project_memory_deactivate"].includes(
+              String(msg.action || "")
+            )
+          ) {
+            setLoopMemoryBusy(false);
+            setLoopMemoryLoading(false);
+            showToast(`项目记忆：${msg.message || msg.error || "操作失败"}`);
+            return;
+          }
+          if (String(msg.action || "").startsWith("session_fork_snapshot")) {
+            setLoopForkBusy(false);
+            showToast(`接续快照：${msg.message || msg.error || "操作失败"}`);
+            return;
+          }
+          if (msg.action === "list_workspaces" || msg.action === "get_workspaces") {
+            setLoopWorkspaceListLoading(false);
+            showToast(`白名单列表：${msg.message || msg.error || "刷新失败"}`);
             return;
           }
           if (msg.command === "overlay_message_action" || msg.command === "message_action") {
@@ -4169,8 +4413,8 @@ function OverlayApp() {
             if (shouldAcceptStateRev(prevStateRev, lsAckRev)) {
               setLoopState(lsAck);
               if (lsAck.loop_run_id) setActiveLoopId(lsAck.loop_run_id);
-              if (lsAck.collab_mode === "deep" || lsAck.collab_mode === "daily") {
-                setCollabMode(lsAck.collab_mode);
+              if (lsAck.collab_mode) {
+                setCollabMode(normalizeCollabMode(lsAck.collab_mode));
               }
               if (typeof lsAck.deep_loop_enabled === "boolean") {
                 setDeepLoopEnabled(lsAck.deep_loop_enabled);
@@ -4180,9 +4424,17 @@ function OverlayApp() {
           loopStateRevRef.current = nextLoopStateRev(prevStateRev, ackRevHint);
           if (msg.loop_run_id) setActiveLoopId(msg.loop_run_id);
           if (msg.active_loop_id !== undefined) setActiveLoopId(msg.active_loop_id || null);
-          if (act === "set_collab_mode" && (msg.collab_mode === "deep" || msg.collab_mode === "daily")) {
-            setCollabMode(msg.collab_mode);
-            if (msg.collab_mode === "deep") {
+          if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+            setAdvisorLead(msg.advisor_lead);
+          }
+          if (Array.isArray(msg.directives)) setAdvisorDirectives(msg.directives);
+          if (act === "confirm_directive" || act === "reject_directive") {
+            setAdvisorDirectiveBusy("");
+          }
+          if (act === "set_collab_mode" && msg.collab_mode) {
+            const ackMode = normalizeCollabMode(msg.collab_mode);
+            setCollabMode(ackMode);
+            if (ackMode === "deep") {
               setLoopDrawerOpen(true);
               if (msg.auto_started) {
                 setLoopGoalInput("");
@@ -4192,14 +4444,25 @@ function OverlayApp() {
               setLoopView("main");
               setR32BgMenuOpen(false);
             }
+            if (ackMode === "gemini_lead") {
+              try {
+                sendRef.current?.({
+                  type: "loop_command",
+                  action: "list_directives",
+                  advisor_session_id: msg.advisor_session_id || sessionRef.current.advisor_session_id,
+                  ag_session_id: msg.ag_session_id || sessionRef.current.ag_session_id,
+                });
+              } catch (e) {}
+            }
           }
           if (act === "start_loop" || act === "resume_loop") setCollabMode("deep");
-          if (msg.collab_mode === "deep" || msg.collab_mode === "daily") {
+          if (msg.collab_mode) {
+            const ackSessionMode = normalizeCollabMode(msg.collab_mode);
             setSession((prev) =>
               prev
                 ? {
                     ...prev,
-                    collab_mode: msg.collab_mode,
+                    collab_mode: ackSessionMode,
                     active_loop_id: msg.active_loop_id !== undefined ? msg.active_loop_id : prev.active_loop_id,
                   }
                 : prev
@@ -4317,7 +4580,9 @@ function OverlayApp() {
             get_escalation_bundle: "已拉取升级诊断包",
             get_shadow_diff: "已拉取沙箱冲突详情",
             set_collab_mode:
-              msg.collab_mode === "deep"
+              msg.collab_mode === "gemini_lead"
+                ? "已开启 Gemini 主导，等待 Gemini 提出指令（需本地确认）"
+                : msg.collab_mode === "deep"
                 ? msg.auto_started
                   ? "深度合作已开启并自动启动任务"
                   : msg.resumed
@@ -4344,6 +4609,8 @@ function OverlayApp() {
             review_plan: "已发起方案审查",
             get_policy: "已刷新半自动策略",
             set_policy: "已切换半自动策略",
+            confirm_directive: "已在本地确认放行指令",
+            reject_directive: "已在本地拒绝指令",
             set_auto_policy: "已更新半自动策略（本地二次确认）",
             get_metrics: "已刷新阶段指标",
             get_events: "已刷新时间线事件",
@@ -4469,6 +4736,59 @@ function OverlayApp() {
             window.open(msg.url, "_blank", "noopener,noreferrer");
           } catch (e) {}
         }
+        if (
+          msg.command === "overlay_action" &&
+          (msg.action === "workspace_add_current" ||
+            msg.action === "add_current_workspace" ||
+            msg.action === "get_workspace_info" ||
+            msg.action === "workspace_status")
+        ) {
+          const info = msg.workspace_info && typeof msg.workspace_info === "object" ? msg.workspace_info : null;
+          if (info) setSession((s) => ({ ...s, workspace_info: info }));
+          if (msg.action === "workspace_add_current" || msg.action === "add_current_workspace") {
+            workspaceBusyRef.current = false;
+            setWorkspaceBusy(false);
+            setWorkspaceConfirmOpen(false);
+            showToast(workspaceSuccessToast(info));
+          }
+        }
+        if (msg.action === "list_workspaces" || msg.action === "get_workspaces") {
+          if (Array.isArray(msg.workspaces)) setLoopWorkspaceList(msg.workspaces);
+          const info = msg.workspace_info && typeof msg.workspace_info === "object" ? msg.workspace_info : null;
+          if (info) setSession((s) => ({ ...s, workspace_info: info }));
+          setLoopWorkspaceListLoading(false);
+          showToast(`已只读刷新白名单清单（${Array.isArray(msg.workspaces) ? msg.workspaces.length : 0} 项）`);
+          return;
+        }
+        if (
+          ["project_memory_op", "project_memory_list", "project_memory_add", "project_memory_deactivate"].includes(
+            String(msg.action || "")
+          )
+        ) {
+          setLoopMemoryBusy(false);
+          setLoopMemoryLoading(false);
+          if (Array.isArray(msg.memories)) setLoopMemoryEntries(msg.memories);
+          const memoryAction = String(msg.memory_action || "list").toLowerCase();
+          if (memoryAction === "upsert") {
+            setLoopMemoryTitle("");
+            setLoopMemoryContent("");
+            showToast("已新增项目记忆");
+          } else if (memoryAction === "deactivate") {
+            showToast("已停用项目记忆");
+          } else {
+            showToast(
+              `已加载 ${Number(msg.count != null ? msg.count : Array.isArray(msg.memories) ? msg.memories.length : 0)} 条活跃项目记忆`
+            );
+          }
+          return;
+        }
+        if (String(msg.action || "").startsWith("session_fork_snapshot")) {
+          setLoopForkBusy(false);
+          setLoopForkSnapshot(msg);
+          const forkAction = String(msg.fork_action || "get").toLowerCase();
+          showToast(forkAction === "save" ? "已封存当前阶段并生成六字段快照" : "已生成接续快照");
+          return;
+        }
         if (msg.action === "cycle_hooks_mode" && msg.auto_submit_mode) {
           setSession((s) => ({ ...s, auto_submit_mode: msg.auto_submit_mode }));
           showToast(`Hooks 模式：${msg.auto_submit_mode}`);
@@ -4516,7 +4836,14 @@ function OverlayApp() {
         }
         if (msg.action === "set_gemini_model" || msg.action === "set_gemini_thinking") {
           if (msg.gemini_ui_state) setGeminiUi(normalizeUiState(msg.gemini_ui_state));
-          showToast(msg.bridge_connected ? "已请求 Gemini 网页调整模型/思考" : "偏好已保存，将在连接 Gemini 后生效");
+          setModelEnforceError(null);
+          showToast(
+            msg.deferred
+              ? "偏好已保存，将在下一轮发送前自动应用"
+              : msg.bridge_connected
+                ? "已请求 Gemini 网页调整模型/思考"
+                : "偏好已保存，将在连接 Gemini 后生效"
+          );
         }
         if (msg.action === "refresh_gemini_ui" || msg.action === "get_gemini_ui_state") {
           if (msg.gemini_ui_state) setGeminiUi(normalizeUiState(msg.gemini_ui_state));
@@ -4701,6 +5028,18 @@ function OverlayApp() {
         // R18: global session_switched broadcasts must never mutate this
         // overlay's bound session. Per-connection switches use the direct
         // switch_session -> overlay_init response instead.
+        return;
+      }
+      if (type === "workspace_status_changed") {
+        const info = msg.workspace_info || msg.workspace;
+        if (info && typeof info === "object") {
+          const cur = sessionRef.current || {};
+          const msgSid = info.advisor_session_id || msg.advisor_session_id;
+          const msgAg = info.ag_session_id || msg.ag_session_id;
+          const matchSid = !msgSid || !cur.advisor_session_id || msgSid === cur.advisor_session_id;
+          const matchAg = !msgAg || !cur.ag_session_id || msgAg === cur.ag_session_id;
+          if (matchSid && matchAg) setSession((s) => ({ ...s, workspace_info: info }));
+        }
         return;
       }
       if (type === "process_log_appended") {
@@ -5906,6 +6245,9 @@ function OverlayApp() {
     const y = Math.min(Math.max(8, ev.clientY), Math.max(8, h - 450));
     setCtxMenu(null);
     setMenu({ x, y });
+    try {
+      runAction("get_workspace_info");
+    } catch (e) {}
   };
 
   const runAction = useCallback(
@@ -6372,7 +6714,7 @@ function OverlayApp() {
         size: panelSize,
         viewport: { width: window.innerWidth || 1280, height: window.innerHeight || 800 },
         maximized: panelMaximized,
-        collabMode: collabMode === "deep" ? "deep" : "daily",
+        collabMode: normalizeCollabMode(collabMode),
       });
     }
     return computePanelStyleFor(pos.x, pos.y);
@@ -6392,8 +6734,14 @@ function OverlayApp() {
   const menuTunnelLabel = session.tunnel_running ? "关闭公网隧道" : "开启公网隧道";
   const modelOptions = modelChoiceValues(geminiUi);
   const thinkingOptions = thinkingChoiceValues(geminiUi);
-  const modelSelectValue = geminiUi.model || geminiUi.requested_model || modelOptions[0] || "";
-  const thinkingSelectValue = geminiUi.thinking || geminiUi.requested_thinking || thinkingOptions[0] || "";
+  const requestedModelOption = geminiUi.requested_model
+    ? modelOptions.find((m) => String(m).toLowerCase() === String(geminiUi.requested_model).toLowerCase())
+    : null;
+  const requestedThinkingOption = geminiUi.requested_thinking
+    ? thinkingOptions.find((t) => String(t).toLowerCase() === String(geminiUi.requested_thinking).toLowerCase())
+    : null;
+  const modelSelectValue = requestedModelOption || geminiUi.model || modelOptions[0] || "";
+  const thinkingSelectValue = requestedThinkingOption || geminiUi.thinking || thinkingOptions[0] || "";
   const uiControlsAvailable = Boolean(
     geminiUi.controls?.model ||
       geminiUi.controls?.thinking ||
@@ -6412,6 +6760,32 @@ function OverlayApp() {
   const handoffReason = lastHandoff?.last_error || lastHandoff?.reason || "";
   const handoffStateText = handoffState ? handoffStateLabel(handoffState) : "";
   const pausedWrites = Boolean(session.paused_writes || handoffStatus?.kill_switch || handoffStatus?.paused_writes);
+  const workspaceConnected = connection !== "offline";
+  const workspaceView = useMemo(
+    () => normalizeWorkspaceInfo(session.workspace_info, { connected: workspaceConnected }),
+    [session.workspace_info, workspaceConnected]
+  );
+  const confirmWorkspaceAdd = () => {
+    if (workspaceBusyRef.current) return;
+    const currentInfo = sessionRef.current?.workspace_info || {};
+    const path = workspaceView.path || (typeof currentInfo.path === "string" ? currentInfo.path : "");
+    if (!workspaceView.canConfirm || !path) {
+      showToast(workspaceView.disabledReason || "当前工作区不可加入白名单");
+      return;
+    }
+    workspaceBusyRef.current = true;
+    setWorkspaceBusy(true);
+    const sent = runAction("workspace_add_current", {
+      expected_workspace_path: path,
+      user_confirmed: true,
+      client_action_id: `ws-add-${Date.now().toString(36)}`,
+    });
+    if (!sent) {
+      workspaceBusyRef.current = false;
+      setWorkspaceBusy(false);
+      showToast("本地连接不可用，请等待重连（LOCAL_CONNECT_FAILED）");
+    }
+  };
   const connectionInfo = useMemo(
     () =>
       describeConnectionState({
@@ -6452,7 +6826,7 @@ function OverlayApp() {
       shellState.window_visibility === "stopped");
   const showDegradedHint = isOverlayProxy && shellState.dom_health === "degraded";
   const showProxyStatus = showAuthBanner || showBackendHint || showDegradedHint || showPatchHint;
-  const effectiveCollabMode = collabMode === "deep" ? "deep" : "daily";
+  const effectiveCollabMode = normalizeCollabMode(collabMode);
   const loopPhases = Array.isArray(loopState?.phases) ? loopState.phases : [];
   const loopCurrentPhase =
     loopPhases.find((p) => p && p.phase_id === loopState?.current_phase_id) ||
@@ -6483,6 +6857,7 @@ function OverlayApp() {
         "PHASE_AWAITING_DIFF_GATE_OR_ACCEPTANCE",
         "PHASE_WAITING_DIFF_GATE",
         "PHASE_AWAITING_USER_ACCEPTANCE",
+        "DECISION_POINT_PENDING",
       ].includes(String(b?.code || ""))
     ) ||
     [
@@ -6497,6 +6872,17 @@ function OverlayApp() {
     loopCurrentState === "EXECUTING" ||
     ["RUNNING", "EXECUTING"].includes(String(loopState?.loop?.status || "").toUpperCase());
   const loopHasActive = Boolean(activeLoopId || loopState?.loop_run_id || loopState?.loop);
+  const geminiLeadPendingCount = Number(advisorLead?.pending_confirmations ?? 0) || 0;
+  const geminiLeadLatestReport =
+    advisorLead?.last_report && typeof advisorLead.last_report === "object"
+      ? advisorLead.last_report
+      : null;
+  const geminiLeadVisibleDirectives = (Array.isArray(advisorDirectives) ? advisorDirectives : []).filter(
+    (d) => {
+      const st = String(d?.status || "");
+      return st === "PENDING_LOCAL_CONFIRMATION" || st === "RELEASED";
+    }
+  );
   const loopIdShort = String(activeLoopId || loopState?.loop_run_id || "").slice(0, 14);
   const loopBlockingCodes = new Set(loopBlocking.map((b) => String(b?.code || "")));
   const planGateTask = loopState?.plan_gate_task || null;
@@ -6520,9 +6906,21 @@ function OverlayApp() {
     loopHasActive &&
     (loopBlockingCodes.has("PHASE_AWAITING_USER_ACCEPTANCE") ||
       ["TESTS_PASSED", "WAIT_USER_ACCEPT"].includes(loopCurrentState));
+  const loopDecisionPoints = Array.isArray(loopState?.decision_points) ? loopState.decision_points : [];
+  const loopPendingDecisionCount =
+    Number(loopState?.pending_decision_count || 0) ||
+    loopDecisionPoints.filter((d) =>
+      ["pending", "waiting_user"].includes(String(d?.status || ""))
+    ).length;
+  const loopDecisionsEnabled = loopState?.decision_points_enabled !== false;
   const loopShowPendingCta =
     loopHasActive &&
-    (loopPlanReviewNeeded || loopOrderPending || loopDiffPending || loopAcceptPending || loopPendingConfirm);
+    (loopPlanReviewNeeded ||
+      loopOrderPending ||
+      loopDiffPending ||
+      loopAcceptPending ||
+      loopPendingConfirm ||
+      loopPendingDecisionCount > 0);
   const loopM2 = useMemo(
     () =>
       buildLoopM2ViewModel(loopState, {
@@ -6570,6 +6968,19 @@ function OverlayApp() {
   const r24Nodes = useMemo(() => buildRoadmapNodes(loopState), [loopState]);
   const r24Approval = useMemo(() => buildApprovalSummary(loopState), [loopState]);
   const r24Acceptance = useMemo(() => buildAcceptanceSummary(loopState), [loopState]);
+  const pendingAggregate = useMemo(
+    () =>
+      collectPendingActions(loopState, {
+        activeLoopId,
+        connected: r24Connected,
+        workspaceView,
+        openActions,
+        modeBDisabled: Boolean(loopM2?.order_is_mode_b && !loopM2?.strategy?.mode_b_enabled),
+        modeBDisabledReason: loopM2?.mode_b_disabled_reason || "",
+      }),
+    [loopState, activeLoopId, r24Connected, workspaceView, openActions, loopM2]
+  );
+  const pendingActionCount = pendingAggregate.count;
   const latestUserGoal = useMemo(() => {
     for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
       const m = orderedMessages[i];
@@ -6766,56 +7177,64 @@ function OverlayApp() {
     ]
   );
 
-  const handleDeepSwitchToggle = useCallback(() => {
-    const isEnabled = collabMode === "deep";
-    const draftText =
-      String(composerDraftRef.current?.text || "").trim() || String(loopGoalInput || "").trim();
-    const plan = planDeepSwitchToggle({
-      enabled: !isEnabled,
-      deepLoopEnabled,
-      loopHasActive: Boolean(activeLoopId || loopState?.loop_run_id || loopState?.loop),
-      killSwitchActive: Boolean(loopState?.writes_paused),
-      draftText,
-      loopRunning: Boolean(
-        loopState?.executor_busy ||
-          ["RUNNING", "EXECUTING"].includes(String(loopState?.loop?.status || "").toUpperCase())
-      ),
-    });
-    if (plan.toast) showToast(plan.toast);
-    if (plan.action === "blocked") return;
-    if (plan.mode === "deep") {
-      setPanelSize((prev) => {
-        const next = {
-          width: Math.max(Number(prev?.width) || 0, R32_DEEP_DEFAULT_WIDTH),
-          height: Math.max(Number(prev?.height) || 0, R32_DEEP_DEFAULT_HEIGHT),
-        };
-        saveR28PanelSize(undefined, next);
-        return next;
+  const handleCollabModeSelect = useCallback(
+    (targetMode) => {
+      const draftText =
+        String(composerDraftRef.current?.text || "").trim() || String(loopGoalInput || "").trim();
+      const plan = planCollabModeSelect({
+        targetMode,
+        currentMode: effectiveCollabMode,
+        deepLoopEnabled,
+        loopHasActive: Boolean(activeLoopId || loopState?.loop_run_id || loopState?.loop),
+        killSwitchActive: Boolean(loopState?.writes_paused),
+        draftText,
+        loopRunning: Boolean(
+          loopState?.executor_busy ||
+            ["RUNNING", "EXECUTING"].includes(String(loopState?.loop?.status || "").toUpperCase())
+        ),
       });
-      setLoopDrawerOpen(true);
-      setLoopView("main");
-      sendLoopCommand(plan.command, plan.payload || {});
-      if (plan.clearDraft) {
-        try {
-          composerApiRef.current?.setText?.("");
-        } catch (e) {}
-        setLoopGoalInput("");
+      if (plan.action === "noop") return;
+      if (plan.toast) showToast(plan.toast);
+      if (plan.action === "blocked") return;
+      if (plan.mode === "deep") {
+        setPanelSize((prev) => {
+          const next = {
+            width: Math.max(Number(prev?.width) || 0, R32_DEEP_DEFAULT_WIDTH),
+            height: Math.max(Number(prev?.height) || 0, R32_DEEP_DEFAULT_HEIGHT),
+          };
+          saveR28PanelSize(undefined, next);
+          return next;
+        });
+        setLoopDrawerOpen(true);
+        setLoopView("main");
+        sendLoopCommand(plan.command, plan.payload || {});
+        if (plan.clearDraft) {
+          try {
+            composerApiRef.current?.setText?.("");
+          } catch (e) {}
+          setLoopGoalInput("");
+        }
+        return;
       }
-      return;
-    }
-    sendLoopCommand(plan.command, plan.payload || {});
-    setLoopDrawerOpen(false);
-    setLoopView("main");
-    setR32BgMenuOpen(false);
-  }, [
-    activeLoopId,
-    collabMode,
-    deepLoopEnabled,
-    loopGoalInput,
-    loopState,
-    sendLoopCommand,
-    showToast,
-  ]);
+      if (plan.command) sendLoopCommand(plan.command, plan.payload || {});
+      setLoopDrawerOpen(false);
+      setLoopView("main");
+      setR32BgMenuOpen(false);
+    },
+    [
+      activeLoopId,
+      deepLoopEnabled,
+      effectiveCollabMode,
+      loopGoalInput,
+      loopState,
+      sendLoopCommand,
+      showToast,
+    ]
+  );
+
+  const handleDeepSwitchToggle = useCallback(() => {
+    handleCollabModeSelect(effectiveCollabMode === "deep" ? "daily" : "deep");
+  }, [effectiveCollabMode, handleCollabModeSelect]);
 
   const executeR24Confirm = useCallback(() => {
     if (confirmBusyRef.current) return;
@@ -6883,7 +7302,7 @@ function OverlayApp() {
 
   const resetPanelSize = useCallback(() => {
     const next =
-      collabMode === "deep"
+      effectiveCollabMode === "deep"
         ? { width: R32_DEEP_DEFAULT_WIDTH, height: R32_DEEP_DEFAULT_HEIGHT }
         : clampR28PanelSize(
             {},
@@ -6892,7 +7311,7 @@ function OverlayApp() {
     setPanelSize(next);
     setPanelMaximized(false);
     saveR28PanelSize(undefined, next);
-  }, [collabMode]);
+  }, [effectiveCollabMode]);
 
   const onPanelResizePointerDown = useCallback((ev) => {
     if (panelMaximized) return;
@@ -6908,7 +7327,7 @@ function OverlayApp() {
         start,
         { dx: e.clientX - startX, dy: e.clientY - startY },
         { width: window.innerWidth || 1280, height: window.innerHeight || 800 },
-        { collabMode: collabMode === "deep" ? "deep" : "daily" }
+        { collabMode: effectiveCollabMode }
       );
       setPanelSize(latest);
     };
@@ -6919,7 +7338,7 @@ function OverlayApp() {
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-  }, [panelMaximized, collabMode]);
+  }, [panelMaximized, effectiveCollabMode]);
 
   const retryLastLoopAction = useCallback(() => {
     const last = loopLastActionRef.current;
@@ -6961,12 +7380,60 @@ function OverlayApp() {
     }
   }, [loopHasActive, loopEventFilter, sendLoopCommand]);
 
+  const handlePendingAction = useCallback(
+    (act) => {
+      if (!act || typeof act !== "object") return;
+      if (act.disabled) {
+        showToast(act.disabledReason || "当前操作暂不可用");
+        return;
+      }
+      if (act.kind === "loop_command") {
+        if (act.command) sendLoopCommand(act.command, act.payload || {});
+        return;
+      }
+      if (act.kind === "open_modal") {
+        if (act.modalStep) openR24Confirm(act.modalStep);
+        return;
+      }
+      if (act.kind === "resolve_action") {
+        runAction("resolve_action", {
+          action_id: act.action_id,
+          option_id: act.option_id || "deny",
+        });
+        return;
+      }
+      if (act.kind === "workspace_add") {
+        if (workspaceView.canConfirm) setWorkspaceConfirmOpen(true);
+        else showToast(act.disabledReason || workspaceView.disabledReason || "当前工作区不可加入白名单");
+        return;
+      }
+      if (act.kind === "focus_decisions") {
+        if (loopView !== "main") setLoopView("main");
+        try {
+          const el = document.querySelector("[data-r31-decision-panel]");
+          if (el && typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        } catch (e) {}
+        return;
+      }
+      if (act.kind === "open_advanced") {
+        openR24Advanced();
+      }
+    },
+    [loopView, openR24Advanced, openR24Confirm, runAction, sendLoopCommand, showToast, workspaceView]
+  );
+
   const panelClass = `panel ${panelActive ? "is-active" : ""} ${
     panelPinned ? "is-pinned" : ""
   } ${openActions.length > 0 || streaming ? "has-pending-action" : ""} ${
     uiRev === "r24" ? "r28-panel-v2" : ""
   } ${panelMaximized ? "r28-panel-maximized is-maximized" : ""} ${
-    effectiveCollabMode === "deep" ? "is-deep r32-deep" : "is-daily r32-daily"
+    effectiveCollabMode === "deep"
+      ? "is-deep r32-deep"
+      : effectiveCollabMode === "gemini_lead"
+        ? "is-gemini-lead r32-gemini-lead"
+        : "is-daily r32-daily"
   } ${r32LayoutMode === "deep_wide" ? "r32-wide" : "r32-narrow"}`.trim();
 
   const renderOpenActions = () =>
@@ -7093,7 +7560,7 @@ function OverlayApp() {
         (queueNotice.queued || Number(queueNotice.position || 0) > 0 || queueNotice.status === "queued")
     ),
   });
-  const orbBadgeCount = Math.max(unread, openActions.length);
+  const orbBadgeCount = Math.max(unread, openActions.length, pendingActionCount);
   const orbUnreadBadge = formatUnreadBadge(orbBadgeCount);
   const orbLabel = orbAriaLabel({ commState: orbCommState, unread: orbBadgeCount });
 
@@ -7145,6 +7612,7 @@ function OverlayApp() {
         data-pulsing={isPulsing ? "true" : "false"}
         data-comm={orbCommState}
         data-unread-count={unread}
+        data-pending-count={pendingActionCount}
         role="button"
         tabIndex={0}
         aria-label={orbLabel}
@@ -7193,6 +7661,7 @@ function OverlayApp() {
             className={`orb-badge orb-unread-dot${orbUnreadBadge.label ? " has-count" : ""}`}
             data-unread-badge="true"
             data-unread-count={orbUnreadBadge.count}
+            data-pending-count={pendingActionCount}
             aria-label={orbUnreadBadge.aria}
           >
             {orbUnreadBadge.label}
@@ -7275,6 +7744,13 @@ function OverlayApp() {
             panelPinned={panelPinned}
             onTogglePin={handleTogglePin}
             onClose={handleClosePanel}
+            workspaceView={workspaceView}
+            onWorkspaceClick={() => {
+              if (workspaceView.canConfirm && !workspaceBusyRef.current) {
+                setHeaderMenuOpen(false);
+                setWorkspaceConfirmOpen(true);
+              }
+            }}
             isOverlayProxy={isOverlayProxy}
             webWindowLabel={webWindowLabel}
             onToggleWebWindow={handleToggleWebWindow}
@@ -7286,32 +7762,73 @@ function OverlayApp() {
             onCloseHeaderMenu={() => setHeaderMenuOpen(false)}
           />
           <div
-            className={`collab-bar r32-collab-bar ${effectiveCollabMode === "deep" ? "is-deep" : "is-daily"}`}
+            className={`collab-bar r32-collab-bar ${
+              effectiveCollabMode === "deep"
+                ? "is-deep"
+                : effectiveCollabMode === "gemini_lead"
+                  ? "is-gemini-lead"
+                  : "is-daily"
+            }`}
             data-collab-mode={effectiveCollabMode}
             data-r32-switch-bar="true"
           >
-            <div className="collab-switch r32-mode-switch-wrap" role="group" aria-label="协作模式开关">
+            <div
+              className="collab-switch r32-mode-switch-wrap r32-mode-segmented"
+              role="radiogroup"
+              aria-label="协作模式选择（日常咨询 / 深度合作 / Gemini 主导）"
+            >
               <span className="r32-mode-label">
-                {effectiveCollabMode === "deep" ? "深度合作" : "日常咨询"}
+                {effectiveCollabMode === "deep"
+                  ? "深度合作"
+                  : effectiveCollabMode === "gemini_lead"
+                    ? "Gemini 主导"
+                    : "日常咨询"}
               </span>
               <button
                 type="button"
-                role="switch"
+                role="radio"
+                aria-checked={effectiveCollabMode === "daily"}
+                aria-label="日常咨询"
+                className={`r32-mode-btn r32-daily-btn ${effectiveCollabMode === "daily" ? "is-active" : ""}`}
+                data-collab-mode-btn="daily"
+                data-r32-daily-switch="true"
+                onClick={() => handleCollabModeSelect("daily")}
+                title="日常咨询：仅对话与咨询，不自动推进任务"
+              >
+                日常
+              </button>
+              <button
+                type="button"
+                role="radio"
                 aria-checked={effectiveCollabMode === "deep"}
-                aria-label="日常咨询 / 深度合作开关"
-                className={`r32-switch ${effectiveCollabMode === "deep" ? "is-on" : ""}`}
+                aria-label="深度合作"
+                className={`r32-mode-btn r32-deep-btn ${effectiveCollabMode === "deep" ? "is-active" : ""}`}
                 data-r32-deep-switch="true"
+                data-collab-mode-btn="deep"
                 disabled={!deepLoopEnabled && effectiveCollabMode !== "deep"}
+                onClick={() => handleCollabModeSelect("deep")}
                 title={
                   deepLoopEnabled
                     ? effectiveCollabMode === "deep"
-                      ? "关闭后回到日常咨询（后台深度任务不会中止）"
-                      : "打开后自动进入深度合作"
+                      ? "深度合作：路线图 / 工单 / 自动推进（切回其他模式不会中止后台任务）"
+                      : "切换到深度合作（输入目标后自动启动任务）"
                     : "deep_loop_enabled=false，深度合作已禁用"
                 }
-                onClick={handleDeepSwitchToggle}
               >
-                <span className="r32-switch-knob" aria-hidden="true" />
+                深度
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveCollabMode === "gemini_lead"}
+                aria-label="Gemini 主导"
+                className={`r32-mode-btn r32-gemini-lead-btn ${effectiveCollabMode === "gemini_lead" ? "is-active" : ""}`}
+                data-collab-mode-btn="gemini_lead"
+                data-gemini-lead-btn="true"
+                onClick={() => handleCollabModeSelect("gemini_lead")}
+                title="Gemini 主导：Gemini 作为 BOSS 提出指令，需本地确认后由中层子代理执行；仅作用于当前会话及已登记的 fork"
+              >
+                Gemini 主导
               </button>
             </div>
             {loopHasActive && (
@@ -7322,7 +7839,7 @@ function OverlayApp() {
                 {loopProgressText || "深度任务"}
               </span>
             )}
-            {effectiveCollabMode === "daily" && loopHasActive && (
+            {effectiveCollabMode !== "deep" && loopHasActive && (
               <div className="r32-bg-wrap">
                 <button
                   type="button"
@@ -7426,7 +7943,240 @@ function OverlayApp() {
             )}
           </div>
           <div
-            className={`r32-main ${effectiveCollabMode === "deep" ? "is-deep" : "is-daily"} ${
+            className="ui-bar r32-global-ui-bar"
+            data-r41-gemini-ui-bar="true"
+            title={geminiUi.error || "Gemini 网页控件联动（最佳努力，网页未暴露时显示不可调）"}
+          >
+            <span className="ui-label">Gemini 网页</span>
+            <span
+              className="ui-policy-default"
+              data-r41-default-policy="true"
+              title="未手动指定时，发送前自动选择当前可用的最强模型与最高思考强度"
+            >
+              默认 {geminiUi.recommended_model || "Neon"} · {thinkingLabel(geminiUi.recommended_thinking || "High")}
+            </span>
+            {(geminiUi.model || geminiUi.thinking) && (
+              <span className="ui-actual" data-r41-actual-ui="true">
+                实际 {geminiUi.model || "-"} / {thinkingLabel(geminiUi.thinking || "-")}
+              </span>
+            )}
+            {(geminiUi.model_auto_promoted || geminiUi.model_policy_reason === "auto_new_model") ? (
+              <span
+                className="model-auto-promoted-badge"
+                data-r22-auto-promoted="true"
+                title={`检测到网页新增模型，已自动优先选择：${geminiUi.model || geminiUi.recommended_model || ""}`}
+              >
+                自动升级 · {geminiUi.model || geminiUi.recommended_model || "新模型"}
+              </span>
+            ) : null}
+            {modelEnforceError ? (
+              <span className="model-enforce-error" data-r22-model-error="true" role="alert">
+                <span title={modelEnforceError.message}>
+                  {modelEnforceError.message}
+                  {modelEnforceError.target_model ? `（目标 ${modelEnforceError.target_model}/${modelEnforceError.target_thinking || "High"}，实际 ${modelEnforceError.actual_model || "-"}/${modelEnforceError.actual_thinking || "-"}）` : ""}
+                </span>
+                <button
+                  type="button"
+                  className="ui-refresh"
+                  onClick={() => {
+                    setModelEnforceError(null);
+                    runAction("set_gemini_model", { model: geminiUi.recommended_model || modelSelectValue });
+                  }}
+                >
+                  重试
+                </button>
+              </span>
+            ) : null}
+            {uiCarbonUnavailableNotice(geminiUi) ? (
+              <span className="model-unavailable-notice" title={uiCarbonUnavailableNotice(geminiUi)}>
+                {uiCarbonUnavailableNotice(geminiUi)}
+              </span>
+            ) : null}
+            {!uiControlsAvailable ? (
+              <span className="ui-unavailable">模型/思考：网页不可调</span>
+            ) : (
+              <>
+                {geminiUi.controls?.model || geminiUi.model ? (
+                  <span className="ui-field">
+                    模型
+                    <OverlaySelect
+                      id="model"
+                      ariaLabel="Gemini 模型"
+                      value={modelSelectValue}
+                      options={modelOptions.map((m) => ({ value: m, label: m }))}
+                      onChange={(v) => runAction("set_gemini_model", { model: v })}
+                      open={openDropdownId === "model"}
+                      onOpenChange={handleDropdownOpenChange}
+                    />
+                  </span>
+                ) : (
+                  <span className="ui-unavailable">模型：网页不可调</span>
+                )}
+                {geminiUi.controls?.thinking || geminiUi.thinking ? (
+                  <span className="ui-field">
+                    思考
+                    <OverlaySelect
+                      id="thinking"
+                      ariaLabel="Gemini 思考深度"
+                      value={thinkingSelectValue}
+                      options={thinkingOptions.map((t) => ({ value: t, label: thinkingLabel(t) }))}
+                      onChange={(v) => runAction("set_gemini_thinking", { thinking: v })}
+                      open={openDropdownId === "thinking"}
+                      onOpenChange={handleDropdownOpenChange}
+                    />
+                  </span>
+                ) : (
+                  <span className="ui-unavailable">思考：网页不可调</span>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              className="ui-refresh"
+              title="读取 Gemini 网页当前模型/思考选项"
+              onClick={() => runAction("refresh_gemini_ui", { inspect: true })}
+            >
+              ↻ 刷新
+            </button>
+          </div>
+          {effectiveCollabMode === "gemini_lead" && (
+            <div
+              className="r32-gemini-lead-panel"
+              data-gemini-lead-panel="true"
+              aria-label="Gemini 主导状态与本地指令确认"
+            >
+              <div className="r32-gemini-lead-head">
+                <span className="r32-gemini-lead-boss" data-gemini-lead-boss="true">
+                  BOSS · Gemini 主导
+                </span>
+                <span
+                  className={`r32-gemini-lead-chip ${advisorLead?.hub_connected ? "is-ok" : "is-warn"}`}
+                  data-gemini-lead-hub={advisorLead?.hub_connected ? "connected" : "offline"}
+                >
+                  Hub {advisorLead?.hub_connected ? "已连接" : "未连接"}
+                </span>
+                <span
+                  className="r32-gemini-lead-chip"
+                  data-gemini-lead-pending={String(geminiLeadPendingCount)}
+                >
+                  待本地确认 {geminiLeadPendingCount}
+                </span>
+                {(advisorLead?.kill_switch || loopState?.writes_paused) && (
+                  <span className="r32-gemini-lead-chip is-danger">
+                    Kill Switch 已激活
+                  </span>
+                )}
+                {advisorLead?.exit_pending && (
+                  <span className="r32-gemini-lead-chip is-warn">退出待同步</span>
+                )}
+                <span className="collab-bar-spacer" />
+                <button
+                  type="button"
+                  className="r24-btn r28-btn r32-compact-btn"
+                  data-gemini-lead-refresh="true"
+                  onClick={() => sendLoopCommand("get_advisor_lead")}
+                  title="刷新 Gemini 主导状态与待确认指令"
+                >
+                  刷新
+                </button>
+              </div>
+              {geminiLeadLatestReport && (
+                <div className="r32-gemini-lead-report" data-gemini-lead-last-report="true">
+                  最近汇报：{String(geminiLeadLatestReport.summary || geminiLeadLatestReport.status || "已更新")}
+                  {geminiLeadLatestReport.code ? `（${geminiLeadLatestReport.code}）` : ""}
+                </div>
+              )}
+              <div className="r32-gemini-lead-list">
+                {geminiLeadVisibleDirectives.length === 0 ? (
+                  <div className="r32-gemini-lead-empty">
+                    暂无待确认指令。Gemini 提出指令后会在此显示，需你在本地确认或拒绝；远端/MCP 无法代替本地确认。
+                  </div>
+                ) : (
+                  geminiLeadVisibleDirectives.slice(0, 8).map((d) => {
+                    const did = String(d?.directiveId || "");
+                    const st = String(d?.status || "");
+                    const pendingLocal = st === "PENDING_LOCAL_CONFIRMATION";
+                    const busy = Boolean(advisorDirectiveBusy) || !did;
+                    return (
+                      <div
+                        key={did}
+                        className={`r32-gemini-lead-item is-${st.toLowerCase()}`}
+                        data-gemini-lead-directive={did}
+                        data-directive-status={st}
+                      >
+                        <div className="r32-gemini-lead-item-head">
+                          <span className="r32-gemini-lead-kind">
+                            {String(d?.kind || "task_packet")} · {String(d?.permissionMode || "plan")}
+                          </span>
+                          <span className="r32-gemini-lead-status">{st}</span>
+                          <span className="r32-gemini-lead-hops">
+                            {Number(d?.hopCount || 0)}/{Number(d?.maxHops || 0)} 跳
+                          </span>
+                        </div>
+                        <div className="r32-gemini-lead-objective">
+                          {String(d?.objective || "（无目标）")}
+                        </div>
+                        {(d?.writeDomain || (Array.isArray(d?.allowedPaths) && d.allowedPaths.length > 0)) && (
+                          <div className="r32-gemini-lead-scope">
+                            写域：{String(d?.writeDomain || "未指定")}
+                            {Array.isArray(d?.allowedPaths) && d.allowedPaths.length > 0
+                              ? ` · 路径：${d.allowedPaths.slice(0, 4).join(", ")}`
+                              : ""}
+                          </div>
+                        )}
+                        {pendingLocal && (
+                          <div className="r32-gemini-lead-actions">
+                            <button
+                              type="button"
+                              className="r24-btn r28-btn r24-btn-primary r32-compact-btn"
+                              data-gemini-lead-confirm="true"
+                              disabled={busy}
+                              onClick={() => {
+                                if (!did || advisorDirectiveBusy) return;
+                                setAdvisorDirectiveBusy(did);
+                                sendLoopCommand("confirm_directive", { directive_id: did });
+                              }}
+                            >
+                              本地确认放行
+                            </button>
+                            <button
+                              type="button"
+                              className="r24-btn r28-btn r32-compact-btn"
+                              data-gemini-lead-reject="true"
+                              disabled={busy}
+                              onClick={() => {
+                                if (!did || advisorDirectiveBusy) return;
+                                setAdvisorDirectiveBusy(did);
+                                sendLoopCommand("reject_directive", {
+                                  directive_id: did,
+                                  reason: "overlay_user_rejected",
+                                });
+                              }}
+                            >
+                              拒绝
+                            </button>
+                          </div>
+                        )}
+                        {st === "RELEASED" && (
+                          <div className="r32-gemini-lead-wait">
+                            已放行，等待中层管理子代理认领执行…
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+          <div
+            className={`r32-main ${
+              effectiveCollabMode === "deep"
+                ? "is-deep"
+                : effectiveCollabMode === "gemini_lead"
+                  ? "is-gemini-lead"
+                  : "is-daily"
+            } ${
               r32LayoutMode === "deep_wide" ? "r32-wide" : "r32-narrow"
             } ${loopView === "chat" ? "r32-chat-view" : ""} ${loopDrawerOpen ? "has-workbench" : ""}`}
             data-r32-main="true"
@@ -8603,10 +9353,18 @@ function OverlayApp() {
                 feedback={loopFeedback}
                 history={loopActionHistory}
                 pendingCount={loopPendingActions.length}
+                pendingActions={loopPendingActions}
                 onRetry={retryLastLoopAction}
                 onDismiss={dismissLoopFeedback}
                 onRefresh={refreshLoopState}
               />
+              {pendingAggregate.count > 0 ? (
+                <PendingActionBanner
+                  pending={pendingAggregate}
+                  busy={loopPendingActions.length > 0 || workspaceBusy}
+                  onAction={handlePendingAction}
+                />
+              ) : null}
               {loopView === "chat" ? (
                 <div className="r32-chat-tab-hint" data-r32-chat-tab-hint="true">
                   <div className="r24-section-title">对话与插话</div>
@@ -8635,6 +9393,29 @@ function OverlayApp() {
                 />
               ) : (
                 <>
+                  {loopHasActive && loopDecisionsEnabled && loopDecisionPoints.length > 0 ? (
+                    <LoopDecisionCard
+                      decisions={loopDecisionPoints}
+                      pendingCount={loopPendingDecisionCount}
+                      enabled={loopDecisionsEnabled}
+                      busy={loopPendingActions.length > 0}
+                      onResolve={(decisionId, optionId, rationale, decision) =>
+                        sendLoopScopedCommand("resolve_decision_point", {
+                          decision_id: decisionId,
+                          option_id: optionId,
+                          rationale: rationale || "",
+                          user_confirmed: true,
+                          roadmap_version: decision?.roadmap_version,
+                        })
+                      }
+                      onAutoRecommend={(decisionId) =>
+                        sendLoopScopedCommand("authorize_decision_auto_recommended", {
+                          decision_id: decisionId,
+                          user_confirmed: true,
+                        })
+                      }
+                    />
+                  ) : null}
                   <LoopR24PrimaryCard
                     action={r24Action}
                     goalInput={loopGoalInput}
@@ -8671,6 +9452,12 @@ function OverlayApp() {
                           sendLoopCommand("get_policy");
                           sendLoopCommand("get_metrics");
                           sendLoopCommand("get_events", loopEventFilter);
+                        }
+                        setLoopWorkspaceListLoading(true);
+                        runAction("list_workspaces");
+                        if (workspaceView.allowed) {
+                          setLoopMemoryLoading(true);
+                          runAction("project_memory_op", { op: "list" });
                         }
                       }
                     }}
@@ -8930,6 +9717,281 @@ function OverlayApp() {
                           </div>
                         </div>
                       )}
+                      <div className="r24-tool-card" data-r23-memory-panel="true">
+                        <div className="r24-section-title">项目记忆（project_memory_op）</div>
+                        <div className="r24-inline-note" data-r23-memory-workspace="true">
+                          {workspaceView.allowed
+                            ? `当前工作区：${workspaceView.basename || workspaceView.path || "-"} · 仅显示活跃条目`
+                            : workspaceView.disabledReason || "当前工作区尚未加入白名单，无法读写项目记忆"}
+                        </div>
+                        <div className="r24-advanced-grid">
+                          <button
+                            type="button"
+                            className="r24-btn"
+                            data-r23-memory-refresh="true"
+                            disabled={!workspaceView.allowed || loopMemoryLoading || connection !== "online"}
+                            title={
+                              !workspaceView.allowed
+                                ? workspaceView.disabledReason || "当前工作区尚未加入白名单"
+                                : connection !== "online"
+                                  ? "Daemon 离线/重连中，连接恢复后可用"
+                                  : "刷新活跃项目记忆"
+                            }
+                            onClick={() => {
+                              if (!workspaceView.allowed) return;
+                              setLoopMemoryLoading(true);
+                              runAction("project_memory_op", { op: "list" });
+                            }}
+                          >
+                            {loopMemoryLoading ? "加载中…" : "刷新项目记忆"}
+                          </button>
+                        </div>
+                        {loopMemoryEntries.length > 0 ? (
+                          <div data-r23-memory-list="true">
+                            {loopMemoryEntries.slice(0, 20).map((mem) => (
+                              <div
+                                className="r24-tool-card"
+                                key={mem.mem_id}
+                                data-r23-memory-item={mem.mem_id}
+                              >
+                                <div className="r24-section-title">
+                                  [{mem.category}] {mem.title}
+                                </div>
+                                <div data-r23-memory-content="true">{mem.content}</div>
+                                <div className="r24-advanced-grid">
+                                  <button
+                                    type="button"
+                                    className="r24-btn r24-btn-warn"
+                                    data-r23-memory-deactivate={mem.mem_id}
+                                    disabled={loopMemoryBusy || !workspaceView.allowed}
+                                    title={
+                                      !workspaceView.allowed
+                                        ? workspaceView.disabledReason || "当前工作区尚未加入白名单"
+                                        : "一键停用该条活跃记忆"
+                                    }
+                                    onClick={() => {
+                                      if (!workspaceView.allowed) return;
+                                      setLoopMemoryBusy(true);
+                                      runAction("project_memory_op", {
+                                        op: "deactivate",
+                                        mem_id: mem.mem_id,
+                                      });
+                                    }}
+                                  >
+                                    一键停用
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="r24-inline-note" data-r23-memory-empty="true">
+                            暂无活跃项目记忆。可在下方快捷新增（≤600 字符）。
+                          </div>
+                        )}
+                        <div className="r24-advanced-grid">
+                          <select
+                            aria-label="记忆分类"
+                            value={loopMemoryCategory}
+                            onChange={(e) => setLoopMemoryCategory(e.target.value)}
+                            disabled={loopMemoryBusy}
+                          >
+                            <option value="constraint">constraint（约束）</option>
+                            <option value="decision">decision（决策）</option>
+                            <option value="pitfall">pitfall（坑点）</option>
+                            <option value="glossary">glossary（术语）</option>
+                          </select>
+                          <input
+                            type="text"
+                            className="r24-input"
+                            placeholder="标题（≤120 字符）"
+                            value={loopMemoryTitle}
+                            maxLength={120}
+                            onChange={(e) => setLoopMemoryTitle(e.target.value)}
+                          />
+                        </div>
+                        <textarea
+                          className="r24-input"
+                          rows={2}
+                          placeholder="内容（≤600 字符）"
+                          value={loopMemoryContent}
+                          maxLength={600}
+                          onChange={(e) => setLoopMemoryContent(e.target.value)}
+                        />
+                        <div className="r24-inline-note" data-r23-memory-limit="true">
+                          已输入 {loopMemoryContent.length}/600 字符
+                        </div>
+                        <button
+                          type="button"
+                          className="r24-btn r24-btn-primary"
+                          data-r23-memory-add="true"
+                          disabled={
+                            loopMemoryBusy ||
+                            !workspaceView.allowed ||
+                            !loopMemoryTitle.trim() ||
+                            !loopMemoryContent.trim()
+                          }
+                          title={
+                            !workspaceView.allowed
+                              ? workspaceView.disabledReason || "当前工作区尚未加入白名单"
+                              : !loopMemoryTitle.trim() || !loopMemoryContent.trim()
+                                ? "请填写标题和内容（内容 ≤600 字符）"
+                                : "快捷新增项目记忆"
+                          }
+                          onClick={() => {
+                            if (!workspaceView.allowed || loopMemoryBusy) return;
+                            if (!loopMemoryTitle.trim() || !loopMemoryContent.trim()) return;
+                            setLoopMemoryBusy(true);
+                            runAction("project_memory_op", {
+                              op: "upsert",
+                              category: loopMemoryCategory,
+                              title: loopMemoryTitle.trim(),
+                              content: loopMemoryContent.trim(),
+                            });
+                          }}
+                        >
+                          {loopMemoryBusy ? "处理中…" : "新增项目记忆"}
+                        </button>
+                      </div>
+                      <div className="r24-tool-card" data-r23-fork-panel="true">
+                        <div className="r24-section-title">封存 / 接续（session_fork_snapshot）</div>
+                        <div className="r24-inline-note" data-r23-fork-note="true">
+                          六字段接续摘要仅由本地显式操作生成；不会静默改绑现有对话。
+                        </div>
+                        <div className="r24-advanced-grid">
+                          <button
+                            type="button"
+                            className="r24-btn r24-btn-primary"
+                            data-r23-fork-seal="true"
+                            disabled={loopForkBusy || !workspaceView.allowed || connection !== "online"}
+                            title={
+                              !workspaceView.allowed
+                                ? workspaceView.disabledReason || "当前工作区尚未加入白名单"
+                                : connection !== "online"
+                                  ? "Daemon 离线/重连中，连接恢复后可用"
+                                  : "封存当前阶段并生成六字段接续快照"
+                            }
+                            onClick={() => {
+                              if (!workspaceView.allowed) return;
+                              setLoopForkBusy(true);
+                              runAction("session_fork_snapshot", { op: "seal" });
+                            }}
+                          >
+                            {loopForkBusy ? "处理中…" : "封存当前阶段"}
+                          </button>
+                          <button
+                            type="button"
+                            className="r24-btn"
+                            data-r23-fork-continue="true"
+                            disabled={loopForkBusy || !workspaceView.allowed || connection !== "online"}
+                            title={
+                              !workspaceView.allowed
+                                ? workspaceView.disabledReason || "当前工作区尚未加入白名单"
+                                : connection !== "online"
+                                  ? "Daemon 离线/重连中，连接恢复后可用"
+                                  : "生成接续快照（六字段摘要）"
+                            }
+                            onClick={() => {
+                              if (!workspaceView.allowed) return;
+                              setLoopForkBusy(true);
+                              runAction("session_fork_snapshot", { op: "get" });
+                            }}
+                          >
+                            生成接续快照
+                          </button>
+                          <button
+                            type="button"
+                            className="r24-btn"
+                            data-r23-fork-copy="true"
+                            disabled={!loopForkSnapshot}
+                            title={
+                              !loopForkSnapshot ? "请先点击「生成接续快照」" : "复制六字段摘要到剪贴板"
+                            }
+                            onClick={() => {
+                              if (!loopForkSnapshot) return;
+                              const summary = formatForkSnapshotSixFields(loopForkSnapshot);
+                              try {
+                                if (navigator.clipboard && navigator.clipboard.writeText) {
+                                  navigator.clipboard.writeText(summary).then(
+                                    () => showToast("已复制六字段接续摘要"),
+                                    () => showToast("复制失败，请手动选择文本")
+                                  );
+                                } else {
+                                  showToast("当前环境不支持剪贴板复制");
+                                }
+                              } catch (e) {
+                                showToast("复制失败，请手动选择文本");
+                              }
+                            }}
+                          >
+                            复制六字段摘要
+                          </button>
+                        </div>
+                        {loopForkSnapshot ? (
+                          <div
+                            className="loop-mono"
+                            data-r23-fork-summary="true"
+                            style={{ whiteSpace: "pre-wrap" }}
+                          >
+                            {formatForkSnapshotSixFields(loopForkSnapshot)}
+                          </div>
+                        ) : (
+                          <div className="r24-inline-note" data-r23-fork-empty="true">
+                            尚未生成快照。可点击「封存当前阶段」或「生成接续快照」。
+                          </div>
+                        )}
+                      </div>
+                      <div className="r24-tool-card" data-r23-whitelist-panel="true">
+                        <div className="r24-section-title">工作区白名单（只读核对）</div>
+                        <div
+                          className="r24-inline-note"
+                          data-r23-whitelist-current="true"
+                          data-current-workspace-status={workspaceView.status}
+                        >
+                          当前会话匹配态：{workspaceView.label} · {workspaceView.path || "未绑定工作区"}
+                          {workspaceView.allowed ? " · 已匹配白名单" : " · 未匹配白名单"}
+                        </div>
+                        <div className="r24-advanced-grid">
+                          <button
+                            type="button"
+                            className="r24-btn"
+                            data-r23-whitelist-refresh="true"
+                            disabled={loopWorkspaceListLoading || connection !== "online"}
+                            title={
+                              connection !== "online"
+                                ? "Daemon 离线/重连中，连接恢复后可用"
+                                : "只读刷新 allowed_workspaces 清单"
+                            }
+                            onClick={() => {
+                              setLoopWorkspaceListLoading(true);
+                              runAction("list_workspaces");
+                            }}
+                          >
+                            {loopWorkspaceListLoading ? "刷新中…" : "刷新白名单清单"}
+                          </button>
+                        </div>
+                        {loopWorkspaceList.length > 0 ? (
+                          <ul data-r23-whitelist-list="true">
+                            {loopWorkspaceList.map((ws, idx) => (
+                              <li
+                                key={ws.path || idx}
+                                data-r23-whitelist-item={ws.path || idx}
+                                data-current-match={ws.current ? "true" : "false"}
+                              >
+                                <span className="loop-mono">{ws.path || "-"}</span>
+                                {ws.current ? " · 当前会话匹配" : ""}
+                                {ws.exists === false ? " · 目录不存在" : ""}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <div className="r24-inline-note" data-r23-whitelist-empty="true">
+                            {loopWorkspaceListLoading
+                              ? "加载白名单中…"
+                              : "尚未加载白名单清单；点击刷新进行只读核对。"}
+                          </div>
+                        )}
+                      </div>
                       <div className="r24-tool-card">
                         <div className="r24-section-title">放行、授权与恢复</div>
                         <div className="r24-advanced-grid">
@@ -9200,62 +10262,6 @@ function OverlayApp() {
 
           {renderDataGrants()}
 
-          {inputOpen && (
-            <div className="ui-bar" title={geminiUi.error || "Gemini 网页控件联动（最佳努力，网页未暴露时显示不可调）"}>
-              <span className="ui-label">Gemini 网页</span>
-              {uiCarbonUnavailableNotice(geminiUi) ? (
-                <span className="model-unavailable-notice" title={uiCarbonUnavailableNotice(geminiUi)}>
-                  {uiCarbonUnavailableNotice(geminiUi)}
-                </span>
-              ) : null}
-              {!uiControlsAvailable ? (
-                <span className="ui-unavailable">模型/思考：网页不可调</span>
-              ) : (
-                <>
-                  {geminiUi.controls?.model || geminiUi.model ? (
-                    <span className="ui-field">
-                      模型
-                      <OverlaySelect
-                        id="model"
-                        ariaLabel="Gemini 模型"
-                        value={modelSelectValue}
-                        options={modelOptions.map((m) => ({ value: m, label: m }))}
-                        onChange={(v) => runAction("set_gemini_model", { model: v })}
-                        open={openDropdownId === "model"}
-                        onOpenChange={handleDropdownOpenChange}
-                      />
-                    </span>
-                  ) : (
-                    <span className="ui-unavailable">模型：网页不可调</span>
-                  )}
-                  {geminiUi.controls?.thinking || geminiUi.thinking ? (
-                    <span className="ui-field">
-                      思考
-                      <OverlaySelect
-                        id="thinking"
-                        ariaLabel="Gemini 思考深度"
-                        value={thinkingSelectValue}
-                        options={thinkingOptions.map((t) => ({ value: t, label: thinkingLabel(t) }))}
-                        onChange={(v) => runAction("set_gemini_thinking", { thinking: v })}
-                        open={openDropdownId === "thinking"}
-                        onOpenChange={handleDropdownOpenChange}
-                      />
-                    </span>
-                  ) : (
-                    <span className="ui-unavailable">思考：网页不可调</span>
-                  )}
-                </>
-              )}
-              <button
-                type="button"
-                className="ui-refresh"
-                title="读取 Gemini 网页当前模型/思考选项"
-                onClick={() => runAction("refresh_gemini_ui", { inspect: true })}
-              >
-                ↻ 刷新
-              </button>
-            </div>
-          )}
 
           {inputOpen && editTarget && (
             <div className="edit-bar" role="status">
@@ -9321,6 +10327,43 @@ function OverlayApp() {
           style={{ left: menu.x, top: menu.y }}
           onPointerDown={(e) => e.stopPropagation()}
         >
+          <div className="menu-meta" data-r33-workspace-meta="true" title={workspaceView.path || ""}>
+            {`目录：${workspaceView.basename || "未绑定"} · ${workspaceView.label}`}
+          </div>
+          <button
+            type="button"
+            className="menu-btn"
+            data-action="workspace-add-current"
+            data-workspace-status={workspaceView.status}
+            disabled={!workspaceView.canConfirm || workspaceBusy}
+            title={
+              workspaceView.canConfirm
+                ? `将当前会话工作区加入白名单：${workspaceView.path}`
+                : workspaceView.disabledReason || workspaceView.label
+            }
+            onClick={() => {
+              setMenu(null);
+              if (workspaceView.canConfirm && !workspaceBusyRef.current) setWorkspaceConfirmOpen(true);
+            }}
+          >
+            {workspaceBusy ? "正在加入白名单…" : workspaceView.actionLabel}
+          </button>
+          {workspaceView.path && (
+            <div
+              className="menu-meta"
+              data-r33-workspace-path="true"
+              title={workspaceView.path}
+              style={{ wordBreak: "break-all", maxWidth: 320 }}
+            >
+              {workspaceView.path}
+            </div>
+          )}
+          {workspaceView.disabledReason && workspaceView.status !== "allowed" && (
+            <div className="menu-meta" data-r33-workspace-reason="true">
+              {workspaceView.disabledReason}
+            </div>
+          )}
+          <div className="menu-sep" />
           <button
             type="button"
             className="menu-btn"
@@ -9765,6 +10808,69 @@ function OverlayApp() {
               {thinkingModal.has_thinking && String(thinkingModal.text || "").trim()
                 ? String(thinkingModal.text)
                 : "该消息未记录思考步骤"}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {workspaceConfirmOpen && (
+        <div
+          className="r24-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="将当前工作区加入白名单"
+          data-r33-confirm="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !workspaceBusy) setWorkspaceConfirmOpen(false);
+          }}
+        >
+          <div className="r24-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="r24-modal-head">
+              <div className="r24-modal-title">将当前工作区加入白名单</div>
+              <button
+                type="button"
+                className="web-window-btn"
+                data-action="workspace-confirm-close"
+                disabled={workspaceBusy}
+                onClick={() => setWorkspaceConfirmOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+            <div className="r24-modal-body">
+              <p className="r24-modal-lead">
+                确认后会把当前绑定会话的工作区绝对路径写入 allowed_workspaces，并即时热更新。
+              </p>
+              <div className="r33-ws-path" data-r33-confirm-path="true">
+                {workspaceView.path || "（未绑定工作区）"}
+              </div>
+              <div className="menu-meta">仅开放受控读取与审阅，脱敏与安全路径规则保持生效</div>
+              {workspaceView.basename && (
+                <div className="menu-meta" data-r33-confirm-basename="true">
+                  {`将放行目录：${workspaceView.basename}`}
+                </div>
+              )}
+            </div>
+            <div className="r24-modal-footer">
+              <div className="r24-modal-footer-spacer" />
+              <button
+                type="button"
+                className="web-window-btn"
+                data-action="workspace-confirm-cancel"
+                disabled={workspaceBusy}
+                onClick={() => setWorkspaceConfirmOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="web-window-btn r33-confirm-btn"
+                data-action="workspace-add-confirm"
+                disabled={workspaceBusy || !workspaceView.canConfirm}
+                onClick={confirmWorkspaceAdd}
+              >
+                {workspaceBusy ? "正在加入白名单…" : "确认加入"}
+              </button>
             </div>
           </div>
         </div>

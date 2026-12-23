@@ -30,6 +30,8 @@ export const LOOP_READ_ONLY_ACTIONS = Object.freeze([
   "list_plan_reviews",
   "get_plan_graph",
   "plan_graph_get",
+  "list_directives",
+  "get_advisor_lead",
 ]);
 
 export function isReadOnlyLoopAction(action) {
@@ -258,4 +260,56 @@ export function saveLoopActionHistory(history, storage, key = LOOP_FEEDBACK_STOR
   } catch (e) {
     return false;
   }
+}
+
+export const LOOP_ELAPSED_DISPLAY_THRESHOLD_MS = 1000;
+
+/**
+ * R23 loading elapsed helper: show "已等待 Xs" only after >1s for pending buttons.
+ */
+export function formatPendingElapsed(pending, now = Date.now(), fallbackStartedAt = 0) {
+  const list = Array.isArray(pending)
+    ? pending
+    : pending && typeof pending === "object"
+      ? [pending]
+      : [];
+  if (!list.length) return "";
+  const starts = list
+    .map((item) =>
+      Number(item && (item.created_at || item.started_at || item.updated_at) || fallbackStartedAt || 0)
+    )
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (!starts.length) return "";
+  const startedAt = Math.min(...starts);
+  const current = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const elapsed = Math.max(0, current - startedAt);
+  if (elapsed < LOOP_ELAPSED_DISPLAY_THRESHOLD_MS) return "";
+  return `已等待 ${Math.floor(elapsed / 1000)}s`;
+}
+
+/**
+ * R23 unified disabled-reason resolver (tooltip + inline hint + next step).
+ */
+export function describeDisabledAction(action = {}, { online = true, busy = false } = {}) {
+  const src = action && typeof action === "object" ? action : {};
+  if (busy) {
+    return {
+      disabled: true,
+      reason: src.disabledReason || "操作处理中，请稍候",
+      nextStep: src.nextStep || "等待当前操作确认返回",
+    };
+  }
+  if (online === false && !src.keepEnabledWhenOffline) {
+    return {
+      disabled: true,
+      reason: src.disabledReason || "Daemon 离线/重连中，操作将在连接恢复后可用",
+      nextStep: src.nextStep || "连接恢复后重试",
+    };
+  }
+  const disabled = Boolean(src.disabled);
+  return {
+    disabled,
+    reason: disabled ? src.disabledReason || src.hint || "当前操作暂不可用" : "",
+    nextStep: disabled ? src.nextStep || "请按提示完成前置步骤" : "",
+  };
 }

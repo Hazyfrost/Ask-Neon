@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "advisor": {
+      "command": "python",
+      "args": [
+        "-m",
+        "mcp_bridge.server"
+      ],
+      "env": {
+        "PYTHONPATH": "${PLUGIN_ROOT}/../.."
+      }
+    }
+  }
+}

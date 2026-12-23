@@ -9,7 +9,7 @@ removes the temporary zip. Re-running with the same Stable version is a no-op.
 Usage:
     python scripts/provision_cft.py
     python scripts/provision_cft.py --check
-    python scripts/provision_cft.py --dest ./cft --force
+    python scripts/provision_cft.py --dest "C:/path/to/cft" --force
 """
 
 from __future__ import annotations

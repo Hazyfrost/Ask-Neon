@@ -154,6 +154,95 @@ class PlanGraphBridge:
             self._store_cache[lid] = store
         return store
 
+    def _decision_rows_for_version(
+        self, loop_run_id: str, roadmap_row: Any = None
+    ) -> list[Mapping[str, Any]]:
+        try:
+            store_obj = getattr(self.orchestrator, "store", None)
+            fn = getattr(store_obj, "list_decision_points", None)
+            if not callable(fn):
+                return []
+            version = None
+            rid = None
+            if isinstance(roadmap_row, Mapping):
+                try:
+                    version = int(roadmap_row.get("version") or 0) or None
+                except Exception:
+                    version = None
+                rid = str(roadmap_row.get("roadmap_id") or "") or None
+            if version:
+                rows = fn(str(loop_run_id), roadmap_version=version, limit=200)
+            elif rid:
+                rows = fn(str(loop_run_id), roadmap_id=rid, limit=200)
+            else:
+                rows = fn(str(loop_run_id), limit=200)
+            return [
+                r
+                for r in rows
+                if isinstance(r, Mapping) and str(r.get("status") or "") != "superseded"
+            ]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _decision_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+        opts = row.get("options") if isinstance(row.get("options"), list) else []
+        rec_id = ""
+        chosen_id = str(row.get("chosen_option_id") or "")
+        chosen_label = ""
+        for opt in opts:
+            if not isinstance(opt, Mapping):
+                continue
+            oid = str(opt.get("option_id") or "")
+            if bool(opt.get("recommended")) and not rec_id:
+                rec_id = oid
+            if oid and oid == chosen_id:
+                chosen_label = str(opt.get("label") or "")
+        status = str(row.get("status") or "pending")
+        return {
+            "decision_id": str(row.get("decision_id") or ""),
+            "title": str(row.get("title") or ""),
+            "category": str(row.get("category") or ""),
+            "status": status,
+            "trigger_point": str(row.get("trigger_point") or ""),
+            "trigger_phase_seq": int(row.get("trigger_phase_seq") or 0),
+            "pending": status in ("pending", "waiting_user"),
+            "decided": status in ("decided", "auto_recommended_applied"),
+            "recommended_option_id": rec_id,
+            "chosen_option_id": chosen_id,
+            "chosen_label": chosen_label,
+            "options_count": len(opts),
+        }
+
+    def _decision_overview(self, loop_run_id: str) -> dict[str, Any]:
+        lid = str(loop_run_id or "").strip()
+        if not lid:
+            return {"items": [], "pending_count": 0, "decided_count": 0}
+        store_obj = getattr(self.orchestrator, "store", None)
+        roadmap_row = None
+        get_rm = getattr(store_obj, "get_latest_roadmap", None)
+        if callable(get_rm):
+            try:
+                roadmap_row = get_rm(lid)
+            except Exception:
+                roadmap_row = None
+        rows = self._decision_rows_for_version(lid, roadmap_row)
+        latest: dict[str, Mapping[str, Any]] = {}
+        for row in rows:
+            did = str(row.get("decision_id") or "")
+            if not did:
+                continue
+            prev = latest.get(did)
+            if prev is None or int(row.get("roadmap_version") or 0) >= int(prev.get("roadmap_version") or 0):
+                latest[did] = row
+        items = [self._decision_summary(r) for r in latest.values()]
+        items.sort(key=lambda d: (int(d.get("trigger_phase_seq") or 0), str(d.get("decision_id") or "")))
+        return {
+            "items": items,
+            "pending_count": sum(1 for d in items if d.get("pending")),
+            "decided_count": sum(1 for d in items if d.get("decided")),
+        }
+
     # ------------------------------------------------------------------
     # Seed / sync from roadmap + phase rows
     # ------------------------------------------------------------------
@@ -246,6 +335,12 @@ class PlanGraphBridge:
                 for seq, p in sorted(plan_by_seq.items()):
                     seq_to_phase_row[int(seq)] = p
 
+            decisions_all: list[dict[str, Any]] = [
+                self._decision_summary(d)
+                for d in self._decision_rows_for_version(lid, roadmap_row)
+            ]
+            min_phase_seq = min(seq_to_phase_row.keys()) if seq_to_phase_row else 1
+
             def _dep_node_ids(depends_raw: Any) -> list[str]:
                 deps_out: list[str] = []
                 if isinstance(depends_raw, str):
@@ -329,6 +424,20 @@ class PlanGraphBridge:
                     "depends_on_raw": depends_raw,
                     "source": "roadmap_seed",
                 }
+                node_decisions = [
+                    d
+                    for d in decisions_all
+                    if int(d.get("trigger_phase_seq") or 0) == seq
+                    or (int(d.get("trigger_phase_seq") or 0) == 0 and seq == min_phase_seq)
+                ]
+                pending_d = sum(1 for d in node_decisions if d.get("pending"))
+                decided_d = sum(1 for d in node_decisions if d.get("decided"))
+                meta["decision_points"] = node_decisions
+                meta["pending_decision_count"] = pending_d
+                meta["decided_decision_count"] = decided_d
+                meta["decision_status"] = (
+                    "pending" if pending_d else ("decided" if decided_d else None)
+                )
                 if orders_by_phase and pid and pid in orders_by_phase:
                     order_info = orders_by_phase.get(pid)
                     if isinstance(order_info, Mapping):
@@ -552,6 +661,9 @@ class PlanGraphBridge:
                     self._cfg("r29_plan_graph_max_nodes_before_summary", 60) or 60
                 )
             view = project_view(state, opts)
+            decision_overview = self._decision_overview(str(loop_run_id or ""))
+            view["decision_points"] = decision_overview
+            view["pending_decision_count"] = int(decision_overview.get("pending_count") or 0)
             theme_obj = theme
             hv = compute_hashes(view, theme_obj)
             svg = self._debounced.renderer.render_full(view, theme_obj)

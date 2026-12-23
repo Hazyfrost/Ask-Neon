@@ -12,10 +12,22 @@
 
   const CHAT_ID_RE = /\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{6,})/;
   const STREAM_DEBOUNCE_MS = 60;
-  const SOFT_REFRESH_MAX_NODES = 18000;
+  const SOFT_REFRESH_MAX_NODES = 12000;
+  const SOFT_REFRESH_MAX_NODES_MIN = 10000;
+  const SOFT_REFRESH_MAX_NODES_MAX = 12000;
+  let softRefreshMaxNodes = SOFT_REFRESH_MAX_NODES;
   const SOFT_REFRESH_IDLE_MS = 180000;
+  // R9: avoid reload loops if the freshly loaded page still exceeds the DOM threshold.
+  const SOFT_REFRESH_COOLDOWN_MS = 600000;
   let softRefreshPending = false;
   let lastDomActivityAt = Date.now();
+  let lastSoftRefreshAt = 0;
+  try {
+    const storedRefreshAt = Number(sessionStorage.getItem("ag_soft_refresh_at") || "0");
+    if (Number.isFinite(storedRefreshAt) && storedRefreshAt > 0) {
+      lastSoftRefreshAt = storedRefreshAt;
+    }
+  } catch (e) {}
 
   let advisorSessionId = null;
   let activeTaskId = null;
@@ -211,11 +223,12 @@
   // Gemini web UI controls (best-effort model / thinking linkage)
   // -------------------------------------------------------------------------
 
-  const MODE_NAMES = ["Hydrogen", "Neon", "Carbon"];
+  const MODE_NAMES = ["Auto", "Helium", "Neon", "Carbon"];
   const THINKING_NAMES = ["Low", "Medium", "High"];
-  const MODEL_CONTROL_RE = /(模型|model|gemini\s*(pro|flash|ultra|advanced|hydrogen|neon|carbon)|(?:mode|model)\s*(?:picker|switcher|selector)|模式选择|当前模式|模式)/i;
+  const NON_MODEL_LABEL_RE = /^(?:thinking(?:\s+(?:level|strength))?|low|medium|high|off|on|send|attach|attachment|upload|microphone|camera|settings|help|search|copy|share|everyday(?:\s+help)?)$/i;
+  const MODEL_CONTROL_RE = /(模型|model|gemini\s*(pro|flash|ultra|advanced|helium|hydrogen|neon|carbon)|(?:mode|model)\s*(?:picker|switcher|selector)|模式选择|当前模式|模式)/i;
   const MODEL_EXCLUDE_RE = /(发送|send|附件|attach|上传|upload|麦克风|microphone|mic\b|摄像头|camera|登录|sign\s*in|设置|settings|帮助|help|搜索|search|复制|copy|分享|share)/i;
-  const MODE_PICKER_RE = /(mode\s*(?:picker|switcher|selector)|模式选择|选择模式|当前模式|currently\s+(?:gemini\s+)?(?:auto|hydrogen|neon|carbon)\b|currently\s+(?:gemini\s+)?(?:low|medium|high)\b)/i;
+  const MODE_PICKER_RE = /(mode\s*(?:picker|switcher|selector)|模式选择|选择模式|当前模式|currently\s+(?:gemini\s+)?(?:auto|everyday\s+help|helium|hydrogen|neon|carbon)\b|currently\s+(?:gemini\s+)?(?:low|medium|high)\b)/i;
   const THINKING_CONTROL_RE = /(思考|thinking|deep\s*think|深思|延长思考)/i;
   const THINKING_OPTION_RE = /(思考|thinking|deep\s*think|深思)/i;
   const THINKING_TRIGGER_RE = /(thinking\s*level|thinking\s*strength|思考等级|思考级别|推理强度)/i;
@@ -264,15 +277,21 @@
   function canonicalModelName(label) {
     const text = cleanText(label, 120);
     if (!text) return null;
-    const m = /\b(hydrogen|neon|carbon)\b/i.exec(text);
+    const m = /\b(helium|hydrogen|neon|carbon)\b/i.exec(text);
     return m ? capitalizeWord(m[1]) : null;
   }
 
   function canonicalOptionModel(label) {
     const model = canonicalModelName(label);
     if (model) return model;
-    if (/^\s*auto\b/i.test(String(label || ""))) return "Auto";
-    return null;
+    const raw = cleanText(label, 120);
+    if (!raw || isThinkingTriggerLabel(raw) || NON_MODEL_LABEL_RE.test(raw)) return null;
+    if (/^\s*auto\b/i.test(raw)) return "Auto";
+    if (/\b(low|medium|high)\b/i.test(raw)) return null;
+    let cleaned = raw.replace(/^(?:everyday\s+help|everyday|help|advanced|pro|plus|gemini)\s+/i, "");
+    cleaned = cleaned.replace(/\s+/g, " ").replace(/^[\-:：|,\s]+|[\-:：|,\s]+$/g, "");
+    if (!cleaned || NON_MODEL_LABEL_RE.test(cleaned)) return null;
+    return cleaned.length <= 60 ? cleaned : cleaned.slice(0, 60).trim();
   }
 
   function canonicalThinkingName(label) {
@@ -303,16 +322,18 @@
       thinking = capitalizeWord(tm[1]);
       rest = rest.replace(/\b(low|medium|high)\b/ig, " ");
     }
-    const mm = /\b(hydrogen|neon|carbon)\b/i.exec(rest);
+    const mm = /\b(helium|hydrogen|neon|carbon)\b/i.exec(rest);
     if (mm) return { model: capitalizeWord(mm[1]), thinking };
     if (/^\s*auto\b/i.test(rest)) return { model: "Auto", thinking };
-    const cleaned = rest
+    let cleaned = rest
       .replace(/\bgemini\b/ig, " ")
+      .replace(/^(?:everyday\s+help|everyday|help)\b/ig, " ")
       .replace(/\b(open|mode|model|picker|currently|current|selected|select)\b/ig, " ")
       .replace(/[,\uFF0C:：|]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
-    const model = cleaned && cleaned.length <= 40 ? cleaned : null;
+    if (cleaned && NON_MODEL_LABEL_RE.test(cleaned.replace(/\b(?:low|medium|high)\b/ig, "").trim())) cleaned = "";
+    const model = cleaned && cleaned.length <= 60 ? cleaned : null;
     return { model, thinking };
   }
 
@@ -870,6 +891,7 @@
         for (const opt of menuOpts) {
           const label = opt && opt.label ? opt.label : "";
           if (!label) continue;
+          if (isThinkingTriggerLabel(label) || NON_MODEL_LABEL_RE.test(String(label).trim())) continue;
           const tName = isThinkingTriggerLabel(label) ? null : canonicalThinkingName(label);
           if (tName) {
             if (!thinkingOptions.some((t) => t.toLowerCase() === tName.toLowerCase())) {
@@ -892,6 +914,7 @@
             }
           } else if (
             !isThinkingTriggerLabel(label) &&
+            !NON_MODEL_LABEL_RE.test(label.trim()) &&
             !models.some((m) => m.toLowerCase() === label.toLowerCase())
           ) {
             models.push(label);
@@ -989,8 +1012,10 @@
   }
 
   async function applyUiPrefs(prefs) {
-    const wantedModel = prefs && typeof prefs.model === "string" ? prefs.model.trim() : "";
-    const wantedThinking = prefs && typeof prefs.thinking === "string" ? prefs.thinking.trim() : "";
+    const wantedModelRaw = prefs && typeof prefs.model === "string" ? prefs.model.trim() : "";
+    const wantedThinkingRaw = prefs && typeof prefs.thinking === "string" ? prefs.thinking.trim() : "";
+    const wantedModel = wantedModelRaw ? canonicalOptionModel(wantedModelRaw) || wantedModelRaw : "";
+    const wantedThinking = wantedThinkingRaw ? canonicalThinkingName(wantedThinkingRaw) || wantedThinkingRaw : "";
     if (uiOpBusy) {
       return {
         ok: false,
@@ -1006,6 +1031,23 @@
       const state = buildUiState();
       return { ok: true, applied: {}, state, errors: [] };
     }
+    try {
+      const currentActual = readModePickerActualState();
+      if (uiStateMatchesExpected(wantedModel, wantedThinking, currentActual)) {
+        try { reportUiState(true); } catch (e) {}
+        return {
+          ok: true,
+          applied: { model: false, thinking: false },
+          already_applied: true,
+          state: buildUiState(),
+          errors: [],
+          target_model: wantedModel || null,
+          target_thinking: wantedThinking || null,
+          actual_model: currentActual.model || null,
+          actual_thinking: currentActual.thinking || null,
+        };
+      }
+    } catch (e) {}
     uiOpBusy = true;
     const applied = { model: false, thinking: false };
     const errors = [];
@@ -1146,23 +1188,44 @@
       } catch (e) {}
       uiOpBusy = false;
     }
-    await sleep(250);
-    const actual = readModePickerActualState();
+    let actual = readModePickerActualState();
+    const confirmDeadline = Date.now() + 3000;
+    while (!uiStateMatchesExpected(wantedModel, wantedThinking, actual) && Date.now() < confirmDeadline) {
+      await sleep(150);
+      try {
+        actual = readModePickerActualState();
+      } catch (e) {}
+    }
     let state = null;
     try {
       state = buildUiState(errors.length ? { error: errors[0] } : {});
     } catch (e) {
       state = null;
     }
+    try {
+      reportUiState(true);
+    } catch (e) {}
+    const mismatchModel = Boolean(
+      wantedModel && !uiStateMatchesExpected(wantedModel, "", actual)
+    );
+    const mismatchThinking = Boolean(
+      wantedThinking && !uiStateMatchesExpected("", wantedThinking, actual)
+    );
     if (errors.length === 0 && !uiStateMatchesExpected(wantedModel, wantedThinking, actual)) {
-      try {
-        reportUiState(true);
-      } catch (e) {}
+      const failCode = mismatchModel ? "MODEL_ENFORCE_FAILED" : "THINKING_ENFORCE_FAILED";
       return {
         ok: false,
-        code: "ui_state_mismatch",
-        error: "ui_state_mismatch",
-        message: "ui state mismatch",
+        ui_state_mismatch: true,
+        code: failCode,
+        error: failCode,
+        message:
+          "Gemini 网页模型/思考强度未能切换到目标值，已中止发送：" +
+          `target=${wantedModel || "-"}/${wantedThinking || "-"} ` +
+          `actual=${actual.model || "-"}/${actual.thinking || "-"}`,
+        target_model: wantedModel || null,
+        target_thinking: wantedThinking || null,
+        actual_model: actual.model || null,
+        actual_thinking: actual.thinking || null,
         expected: { model: wantedModel || null, thinking: wantedThinking || null },
         actual: {
           model: actual.model || null,
@@ -1171,25 +1234,64 @@
         },
         applied,
         state,
-        errors: ["ui_state_mismatch"],
+        errors: [failCode],
       };
     }
-    try {
-      reportUiState(true);
-    } catch (e) {}
     const unavailableNotice =
       errors.includes("UI_MODEL_OPTION_NOT_FOUND") && /carbon/i.test(wantedModel)
         ? "Carbon 未在当前账号可用选项中提供（可能需要 Ultra 订阅），不会绕过订阅限制。"
         : null;
+    if (errors.length) {
+      const failCode = errors.includes("UI_MODEL_OPTION_NOT_FOUND") && wantedModel
+        ? "MODEL_ENFORCE_FAILED"
+        : errors.includes("UI_THINKING_OPTION_NOT_FOUND") && wantedThinking
+        ? "THINKING_ENFORCE_FAILED"
+        : errors[0];
+      return {
+        ok: false,
+        code: failCode,
+        error: failCode,
+        message: `Gemini 网页控件设置失败：${errors.join(",")}`,
+        target_model: wantedModel || null,
+        target_thinking: wantedThinking || null,
+        actual_model: actual.model || null,
+        actual_thinking: actual.thinking || null,
+        applied,
+        state,
+        errors,
+        unavailable_notice: unavailableNotice,
+      };
+    }
     return {
-      ok: errors.length === 0,
+      ok: true,
       applied,
       state,
       errors,
+      target_model: wantedModel || null,
+      target_thinking: wantedThinking || null,
+      actual_model: actual.model || null,
+      actual_thinking: actual.thinking || null,
       unavailable_notice: unavailableNotice,
-      code: errors[0] || null,
-      error: errors[0] || null,
+      code: null,
+      error: null,
     };
+  }
+
+  async function discoverGeminiModels() {
+    try {
+      const state = await inspectGeminiUi();
+      return Array.isArray(state && state.models) ? state.models : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async function setGeminiModel(model) {
+    return applyUiPrefs({ model });
+  }
+
+  async function setGeminiThinking(thinking) {
+    return applyUiPrefs({ thinking });
   }
 
   function reportUiState(force) {
@@ -1227,8 +1329,23 @@
 
   const PERMISSION_TEXT_RE = /(要允许|是否允许|允许.{0,40}(?:使用|调用|访问)|allow\s+gemini\s+to\s+(?:use|call|access)|permission\s+(?:to\s+)?(?:use|call|access))/i;
   const PERMISSION_BLOCK_RE = /(captcha|验证码|密码|password|付款|支付|订阅|手机号|登录|sign\s*in|log\s*in|verify\s+your|安全验证|两步验证|terms\s+of\s+service|隐私政策|privacy\s+policy)/i;
+  const PERMISSION_QUESTION_RE = /(要允许|是否允许|允许.{0,40}(?:使用|调用|访问)|allow\s+gemini\s+to\s+(?:use|call|access)|permission\s+(?:to\s+)?(?:use|call|access))/i;
+  const PERMISSION_ACTION_LABEL_MAX_CHARS = 40;
+  const PERMISSION_CONTAINER_MAX_CHARS = 2500;
+  const PERMISSION_CLOSE_GRACE_MS = 2500;
+  const PERMISSION_CLICK_MAX_ATTEMPTS = 3;
+  const PERMISSION_FAILURE_COOLDOWN_MS = 60000;
+  const PERMISSION_PROMPT_MAX_SENDS = 2;
+  const PERMISSION_PROMPT_RESEND_MS = 3000;
   let activePermission = null;
   let permissionCounter = 0;
+  let lastPermissionSeenAt = 0;
+  let permissionMissingSince = 0;
+  let permissionMissingKey = "";
+  const PERMISSION_AUTO_RESOLVE_WINDOW_MS = 60000;
+  const PERMISSION_AUTO_RESOLVE_MAX_PER_WINDOW = 6;
+  const permissionResolveHistory = new Map();
+  const permissionClickFailures = new Map();
 
   function normalizeToolName(raw) {
     return String(raw || "")
@@ -1271,6 +1388,17 @@
     return "other";
   }
 
+  function isPermissionActionLabel(label) {
+    const text = cleanText(label, 100);
+    if (!text || text.length > PERMISSION_ACTION_LABEL_MAX_CHARS) return false;
+    if (/[?？]\s*$/.test(text)) return false;
+    if (PERMISSION_QUESTION_RE.test(text)) return false;
+    if (/[“”"「」'']/.test(text) && !/^(允许|拒绝|不同意|始终|总是|always|allow|deny|block|disallow)/i.test(text)) {
+      return false;
+    }
+    return classifyPermissionButton(text) !== "other";
+  }
+
   function collectPermissionButtons(container) {
     if (!container || !container.querySelectorAll) return [];
     let nodes = [];
@@ -1288,6 +1416,7 @@
         100
       );
       if (!label || seen.has(label)) continue;
+      if (!isPermissionActionLabel(label)) continue;
       const kind = classifyPermissionButton(label);
       if (kind === "other") continue;
       seen.add(label);
@@ -1303,24 +1432,46 @@
     return true;
   }
 
+  function permissionPromptFingerprint(found) {
+    if (!found) return "";
+    const labels = (found.buttons || [])
+      .map((b) => `${String(b.kind || "other")}:${cleanText(b.label, 60)}`)
+      .sort()
+      .join("|");
+    return `${found.tool_name || ""}|${labels}`;
+  }
+
   function analyzePermissionContainer(container) {
     if (!isPermissionContainer(container)) return null;
-    const text = cleanText(container.innerText || container.textContent || "", 1500);
-    if (!text || text.length > 1500) return null;
+    let rawText = "";
+    try {
+      rawText = String(container.innerText || container.textContent || "");
+    } catch (e) {
+      rawText = "";
+    }
+    if (!rawText || rawText.length > PERMISSION_CONTAINER_MAX_CHARS) return null;
+    const text = cleanText(rawText, PERMISSION_CONTAINER_MAX_CHARS);
+    if (!text) return null;
     if (!PERMISSION_TEXT_RE.test(text) || PERMISSION_BLOCK_RE.test(text)) return null;
+    const buttons = collectPermissionButtons(container);
+    if (buttons.length < 2) return null;
+    const hasAllow = buttons.some((b) => b.kind === "allow_once" || b.kind === "always_allow");
+    const hasDeny = buttons.some((b) => b.kind === "deny");
+    if (!hasAllow || !hasDeny) return null;
     const toolDisplay = extractPermissionTool(text);
     const toolName = normalizeToolName(toolDisplay);
     if (!toolDisplay || !toolName) return null;
-    const buttons = collectPermissionButtons(container);
-    if (!buttons.length) return null;
-    if (!buttons.some((b) => b.kind === "allow_once" || b.kind === "always_allow")) return null;
-    return {
+    const info = {
       container,
       tool_display: toolDisplay,
       tool_name: toolName,
       prompt_text: text.slice(0, 1000),
       buttons,
+      text_length: text.length,
     };
+    info.fingerprint = permissionPromptFingerprint(info);
+    info.key = `${info.tool_name}|${info.fingerprint}`;
+    return info;
   }
 
   function findPermissionPrompt() {
@@ -1337,6 +1488,13 @@
       '[class*="modal" i]',
     ];
     const seen = new Set();
+    let best = null;
+    const consider = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      const info = analyzePermissionContainer(node);
+      if (info && (!best || info.text_length < best.text_length)) best = info;
+    };
     for (const sel of selectors) {
       let nodes = [];
       try {
@@ -1344,32 +1502,31 @@
       } catch (e) {
         continue;
       }
-      for (const node of nodes) {
-        if (seen.has(node)) continue;
-        seen.add(node);
-        const info = analyzePermissionContainer(node);
-        if (info) return info;
-      }
+      for (const node of nodes) consider(node);
     }
-    try {
-      const xpath =
-        "//text()[contains(., '要允许') or contains(., 'Allow Gemini') or contains(., 'allow Gemini') or contains(., '是否允许')]";
-      const snapshot = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-      const count = Math.min(snapshot.snapshotLength, 24);
-      for (let i = 0; i < count; i += 1) {
-        const textNode = snapshot.snapshotItem(i);
-        let el = textNode && textNode.parentElement;
-        for (let depth = 0; el && depth < 8; depth += 1, el = el.parentElement) {
-          const info = analyzePermissionContainer(el);
-          if (info) return info;
+    if (!best) {
+      try {
+        const xpath =
+          "//text()[contains(., '要允许') or contains(., 'Allow Gemini') or contains(., 'allow Gemini') or contains(., '是否允许')]";
+        const snapshot = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        const count = Math.min(snapshot.snapshotLength, 24);
+        for (let i = 0; i < count; i += 1) {
+          const textNode = snapshot.snapshotItem(i);
+          let el = textNode && textNode.parentElement;
+          for (let depth = 0; el && depth < 8; depth += 1, el = el.parentElement) {
+            consider(el);
+          }
         }
-      }
-    } catch (e) {}
-    return null;
+      } catch (e) {}
+    }
+    return best;
   }
 
   function sendPermissionPromptPayload(found) {
     if (!activePermission || !found) return;
+    if ((activePermission.sendAttempts || 0) >= PERMISSION_PROMPT_MAX_SENDS) return;
+    activePermission.sendAttempts = (activePermission.sendAttempts || 0) + 1;
+    activePermission.lastSendAt = Date.now();
     const payload = {
       advisor_session_id: advisorSessionId,
       chat_url: location.href,
@@ -1378,13 +1535,50 @@
       tool_display: activePermission.tool_display,
       prompt_text: activePermission.prompt_text,
       buttons: found.buttons.map((b) => ({ label: b.label, kind: b.kind })),
+      fingerprint: activePermission.fingerprint,
+      turn_id: activePermission.turn_id || null,
+      turn_request_id: activePermission.turn_request_id || null,
+      still_visible: true,
       silent: true,
     };
     sendRuntime({ type: "bridge_permission_prompt", payload }).then((resp) => {
-      if (resp && resp.ok && activePermission && activePermission.request_id === payload.request_id) {
+      if (
+        resp &&
+        (resp.ok || resp.duplicate) &&
+        activePermission &&
+        activePermission.request_id === payload.request_id
+      ) {
+        if (typeof resp.request_id === "string" && resp.request_id.trim()) {
+          activePermission.request_id = resp.request_id.trim();
+        }
         activePermission.sent = true;
       }
     });
+  }
+
+  function sendPermissionClosedPayload(prev, reason) {
+    if (!prev || !prev.sent) return;
+    sendRuntime({
+      type: "bridge_permission_prompt_resolved",
+      payload: {
+        advisor_session_id: advisorSessionId,
+        chat_url: location.href,
+        request_id: prev.request_id,
+        tool_name: prev.tool_name,
+        fingerprint: prev.fingerprint || null,
+        reason: reason || "prompt_closed",
+        ok: true,
+        still_visible: false,
+      },
+    });
+  }
+
+  function permissionPromptBlocking() {
+    if (activePermission) return true;
+    const now = Date.now();
+    if (lastPermissionSeenAt && now - lastPermissionSeenAt < 1800) return true;
+    if (permissionMissingSince && now - permissionMissingSince < PERMISSION_CLOSE_GRACE_MS) return true;
+    return false;
   }
 
   function scanPermissionPrompt() {
@@ -1396,36 +1590,83 @@
     } catch (e) {
       found = null;
     }
+    const now = Date.now();
     if (!found) {
-      if (activePermission && activePermission.sent) {
-        const prev = activePermission;
-        activePermission = null;
+      if (activePermission) {
+        const key = activePermission.key || "";
+        if (permissionMissingKey !== key) {
+          permissionMissingKey = key;
+          permissionMissingSince = now;
+        }
+        if (now - (permissionMissingSince || now) >= PERMISSION_CLOSE_GRACE_MS) {
+          const prev = activePermission;
+          activePermission = null;
+          permissionMissingKey = "";
+          permissionMissingSince = 0;
+          permissionClickFailures.delete(prev.key || "");
+          sendPermissionClosedPayload(prev, "prompt_closed");
+        }
+      }
+      return;
+    }
+    lastPermissionSeenAt = now;
+    permissionMissingSince = 0;
+    permissionMissingKey = "";
+    const key = found.key || `${found.tool_name}|${found.fingerprint}`;
+    if (activePermission && activePermission.key === key) {
+      activePermission.container = found.container;
+      activePermission.buttons = found.buttons;
+      activePermission.tool_display = found.tool_display;
+      if (!activePermission.sent && (activePermission.sendAttempts || 0) < PERMISSION_PROMPT_MAX_SENDS) {
+        const lastSend = activePermission.lastSendAt || 0;
+        if (!lastSend || now - lastSend >= PERMISSION_PROMPT_RESEND_MS) {
+          sendPermissionPromptPayload(found);
+        }
+      }
+      return;
+    }
+    if (activePermission) {
+      const prev = activePermission;
+      activePermission = null;
+      sendPermissionClosedPayload(prev, "prompt_changed");
+    }
+    const failState = permissionClickFailures.get(key);
+    if (failState && failState.cooldownUntil && now < failState.cooldownUntil) {
+      return;
+    }
+    const recentResolutions = (permissionResolveHistory.get(key) || []).filter(
+      (ts) => now - ts < PERMISSION_AUTO_RESOLVE_WINDOW_MS
+    );
+    if (recentResolutions.length) permissionResolveHistory.set(key, recentResolutions);
+    else permissionResolveHistory.delete(key);
+    if (recentResolutions.length >= PERMISSION_AUTO_RESOLVE_MAX_PER_WINDOW) {
+      permissionClickFailures.set(key, {
+        count: (failState && failState.count) || 0,
+        cooldownUntil: now + PERMISSION_FAILURE_COOLDOWN_MS,
+        circuitOpen: true,
+      });
+      if (!failState || !failState.circuitOpen) {
         sendRuntime({
           type: "bridge_permission_prompt_resolved",
           payload: {
             advisor_session_id: advisorSessionId,
             chat_url: location.href,
-            request_id: prev.request_id,
-            reason: "prompt_closed",
+            request_id: null,
+            tool_name: found.tool_name,
+            fingerprint: found.fingerprint || null,
+            reason: "circuit_open",
+            ok: false,
+            still_visible: true,
+            code: "PERMISSION_CIRCUIT_OPEN",
           },
         });
-      }
-      return;
-    }
-    const key = `${found.tool_name}|${found.prompt_text.slice(0, 180)}`;
-    if (activePermission && activePermission.key === key) {
-      activePermission.container = found.container;
-      activePermission.buttons = found.buttons;
-      activePermission.tool_display = found.tool_display;
-      if (!activePermission.sent && Date.now() - (activePermission.sent_at || 0) > 4500) {
-        activePermission.sent_at = Date.now();
-        sendPermissionPromptPayload(found);
       }
       return;
     }
     const requestId = `perm_${Date.now()}_${++permissionCounter}`;
     activePermission = {
       key,
+      fingerprint: found.fingerprint,
       request_id: requestId,
       tool_name: found.tool_name,
       tool_display: found.tool_display,
@@ -1433,7 +1674,11 @@
       buttons: found.buttons,
       container: found.container,
       sent: false,
-      sent_at: Date.now(),
+      sendAttempts: 0,
+      lastSendAt: 0,
+      clickAttempts: 0,
+      turn_id: tracking && tracking.turnId ? tracking.turnId : pendingSend && pendingSend.turnId ? pendingSend.turnId : null,
+      turn_request_id: activeRequestId || null,
     };
     sendPermissionPromptPayload(found);
   }
@@ -1494,8 +1739,22 @@
         };
       }
     }
+    const key = activePermission.key || "";
+    const priorFailure = permissionClickFailures.get(key);
+    if (priorFailure && priorFailure.cooldownUntil && Date.now() < priorFailure.cooldownUntil) {
+      return {
+        ok: false,
+        code: "PERMISSION_BREAKER_OPEN",
+        message: "permission retry cooldown is active",
+        request_id: requestId,
+        still_visible: true,
+        cooldown_until: priorFailure.cooldownUntil,
+        detail: { tool_name: activePermission.tool_name, fingerprint: activePermission.fingerprint || null },
+      };
+    }
     const decision = msg.decision === "deny" ? "deny" : "allow";
     const remember = Boolean(msg.remember);
+    const resolvedKey = activePermission.key || `${current.tool_name}|${current.fingerprint || ""}`;
     const buttons = current.buttons || [];
     let chosen = null;
     const explicit = cleanText(msg.button_label, 100);
@@ -1523,28 +1782,125 @@
         available_buttons: buttons.map((b) => b.label),
       };
     }
+    if (decision === "allow" && !(chosen.kind === "allow_once" || chosen.kind === "always_allow")) {
+      return {
+        ok: false,
+        code: "PERMISSION_ACTION_MISMATCH",
+        message: "selected button does not allow the tool",
+        request_id: requestId,
+        decision,
+        clicked_label: chosen.label,
+        clicked_kind: chosen.kind,
+        still_visible: true,
+        detail: { available_buttons: buttons.map((b) => b.label) },
+      };
+    }
+    if (decision === "deny" && chosen.kind !== "deny") {
+      return {
+        ok: false,
+        code: "PERMISSION_ACTION_MISMATCH",
+        message: "selected button does not deny the tool",
+        request_id: requestId,
+        decision,
+        clicked_label: chosen.label,
+        clicked_kind: chosen.kind,
+        still_visible: true,
+        detail: { available_buttons: buttons.map((b) => b.label) },
+      };
+    }
+    activePermission.clickAttempts = (activePermission.clickAttempts || 0) + 1;
     try {
       chosen.el.click();
     } catch (e) {
-      return { ok: false, code: "PERMISSION_CLICK_FAILED", message: "click failed", detail: null };
+      return {
+        ok: false,
+        code: "PERMISSION_CLICK_FAILED",
+        message: "click failed",
+        request_id: requestId,
+        decision,
+        clicked_label: chosen.label,
+        clicked_kind: chosen.kind,
+        still_visible: true,
+        detail: null,
+      };
     }
-    await sleep(220);
     let stillVisible = null;
-    try {
-      stillVisible = findPermissionPrompt();
-    } catch (e) {
-      stillVisible = null;
+    for (let i = 0; i < 4; i += 1) {
+      await sleep(120);
+      try {
+        stillVisible = findPermissionPrompt();
+      } catch (e) {
+        stillVisible = null;
+      }
+      if (!stillVisible) break;
     }
-    if (!stillVisible) activePermission = null;
+    const resolvedAt = Date.now();
+    const history = (permissionResolveHistory.get(resolvedKey) || []).filter(
+      (ts) => resolvedAt - ts < PERMISSION_AUTO_RESOLVE_WINDOW_MS
+    );
+    history.push(resolvedAt);
+    permissionResolveHistory.set(resolvedKey, history);
+    if (!stillVisible) {
+      activePermission = null;
+      permissionClickFailures.delete(key);
+      return {
+        ok: true,
+        resolved: true,
+        request_id: requestId,
+        decision,
+        remember,
+        clicked_label: chosen.label,
+        clicked_kind: chosen.kind,
+        still_visible: false,
+        chat_url: location.href,
+      };
+    }
+    const state = permissionClickFailures.get(key) || { count: 0, cooldownUntil: 0 };
+    state.count = (state.count || 0) + 1;
+    const clickAttempts = activePermission ? activePermission.clickAttempts || 0 : 1;
+    const threshold = Math.max(
+      PERMISSION_CLICK_MAX_ATTEMPTS,
+      Math.min(history.length, PERMISSION_AUTO_RESOLVE_MAX_PER_WINDOW)
+    );
+    if (
+      clickAttempts >= PERMISSION_CLICK_MAX_ATTEMPTS ||
+      state.count >= threshold ||
+      history.length >= PERMISSION_AUTO_RESOLVE_MAX_PER_WINDOW
+    ) {
+      state.cooldownUntil = resolvedAt + PERMISSION_FAILURE_COOLDOWN_MS;
+      state.circuitOpen = true;
+      sendRuntime({
+        type: "bridge_permission_prompt_resolved",
+        payload: {
+          advisor_session_id: advisorSessionId,
+          chat_url: location.href,
+          request_id: requestId,
+          tool_name: activePermission ? activePermission.tool_name : current.tool_name,
+          fingerprint: activePermission ? activePermission.fingerprint || null : current.fingerprint || null,
+          reason: "circuit_open",
+          ok: false,
+          still_visible: true,
+          code: "PERMISSION_CIRCUIT_OPEN",
+        },
+      });
+    }
+    permissionClickFailures.set(key, state);
+    if (activePermission) activePermission.sent = true;
     return {
-      ok: true,
+      ok: false,
+      resolved: false,
+      code: "PERMISSION_STILL_VISIBLE",
+      message: "permission prompt is still visible after click",
       request_id: requestId,
       decision,
       remember,
       clicked_label: chosen.label,
       clicked_kind: chosen.kind,
-      still_visible: Boolean(stillVisible),
+      still_visible: true,
+      breaker_open: resolvedAt < (state.cooldownUntil || 0),
+      click_attempts: clickAttempts,
       chat_url: location.href,
+      detail: { available_buttons: buttons.map((b) => b.label), fingerprint: current.fingerprint || null },
     };
   }
 
@@ -2494,8 +2850,14 @@
       };
     }
     let uiResult = null;
-    const uiPrefs = msg.ui_prefs && typeof msg.ui_prefs === "object" ? msg.ui_prefs : null;
-    if (uiPrefs && (uiPrefs.model || uiPrefs.thinking)) {
+    const policy = msg.model_policy && typeof msg.model_policy === "object" ? msg.model_policy : null;
+    const strictPolicy = policy ? policy.strict !== false : true;
+    const uiPrefs = msg.ui_prefs && typeof msg.ui_prefs === "object" ? Object.assign({}, msg.ui_prefs) : {};
+    if (policy && strictPolicy) {
+      if (!uiPrefs.model && policy.target_model) uiPrefs.model = policy.target_model;
+      if (!uiPrefs.thinking && policy.target_thinking) uiPrefs.thinking = policy.target_thinking;
+    }
+    if (uiPrefs.model || uiPrefs.thinking) {
       try {
         uiResult = await applyUiPrefs(uiPrefs);
       } catch (e) {
@@ -2510,6 +2872,58 @@
       input = findInput() || input;
       if (expectedUrl && !matchesExpectedChatUrl(expectedUrl, location.href)) {
         return { ok: false, code: "CHAT_MISMATCH", message: "chat URL mismatch", detail: null, ...idemMeta("FAILED") };
+      }
+      const enforcedOk = Boolean(uiResult && uiResult.ok);
+      const afterApply = enforcedOk
+        ? {
+            model: uiResult.actual_model || (uiResult.state && uiResult.state.model) || null,
+            thinking: uiResult.actual_thinking || (uiResult.state && uiResult.state.thinking) || null,
+          }
+        : {
+            model: (uiResult && (uiResult.actual_model || (uiResult.actual && uiResult.actual.model))) || null,
+            thinking: (uiResult && (uiResult.actual_thinking || (uiResult.actual && uiResult.actual.thinking))) || null,
+          };
+      const modelMismatch = Boolean(
+        uiPrefs.model && normalizeMatchText(canonicalOptionModel(afterApply.model) || afterApply.model || "") !== normalizeMatchText(canonicalOptionModel(uiPrefs.model) || uiPrefs.model)
+      );
+      const thinkingMismatch = Boolean(
+        uiPrefs.thinking && normalizeMatchText(canonicalThinkingName(afterApply.thinking) || afterApply.thinking || "") !== normalizeMatchText(canonicalThinkingName(uiPrefs.thinking) || uiPrefs.thinking)
+      );
+      if (!enforcedOk || modelMismatch || thinkingMismatch) {
+        if (strictPolicy || !policy) {
+          const rawCode = String((uiResult && (uiResult.code || uiResult.error)) || "");
+          const failCode = modelMismatch || /MODEL|UI_MODEL/.test(rawCode)
+            ? "MODEL_ENFORCE_FAILED"
+            : thinkingMismatch || /THINKING|UI_THINKING/.test(rawCode)
+            ? "THINKING_ENFORCE_FAILED"
+            : rawCode || "MODEL_ENFORCE_FAILED";
+          const failMessage =
+            (uiResult && uiResult.message) ||
+            `模型/思考强制校验失败，已中止发送：target=${uiPrefs.model || "-"}/${uiPrefs.thinking || "-"} actual=${afterApply.model || "-"}/${afterApply.thinking || "-"}`;
+          return {
+            ok: false,
+            code: failCode,
+            error: failCode,
+            message: failMessage,
+            detail: {
+              target_model: uiPrefs.model || null,
+              target_thinking: uiPrefs.thinking || null,
+              actual_model: afterApply.model || null,
+              actual_thinking: afterApply.thinking || null,
+              expected: { model: uiPrefs.model || null, thinking: uiPrefs.thinking || null },
+              actual: { model: afterApply.model || null, thinking: afterApply.thinking || null },
+              applied: uiResult ? uiResult.applied : null,
+              raw_code: rawCode || null,
+            },
+            target_model: uiPrefs.model || null,
+            target_thinking: uiPrefs.thinking || null,
+            actual_model: afterApply.model || null,
+            actual_thinking: afterApply.thinking || null,
+            model_enforce_failed: failCode === "MODEL_ENFORCE_FAILED",
+            thinking_enforce_failed: failCode === "THINKING_ENFORCE_FAILED",
+            ...idemMeta("FAILED"),
+          };
+        }
       }
     }
     // Draft protection: never overwrite or auto-send over an active user draft.
@@ -2689,6 +3103,13 @@
       chat_url: location.href,
       ui_applied: uiResult ? uiResult.applied : null,
       ui_state: uiResult ? uiResult.state : null,
+      model: (uiResult && (uiResult.actual_model || (uiResult.state && uiResult.state.model))) || activeTurnModel || null,
+      thinking: (uiResult && (uiResult.actual_thinking || (uiResult.state && uiResult.state.thinking))) || activeTurnThinking || null,
+      actual_model: (uiResult && uiResult.actual_model) || activeTurnModel || null,
+      actual_thinking: (uiResult && uiResult.actual_thinking) || activeTurnThinking || null,
+      model_auto_promoted: Boolean(policy && policy.model_auto_promoted),
+      auto_new_model: Boolean(policy && policy.auto_new_model),
+      model_policy_reason: (policy && policy.model_reason) || null,
       submitted_confirmed: true,
       submit_confirmation: confirmation.reason || "confirmed",
       submitted_at_ms: confirmedAtMs,
@@ -2891,6 +3312,98 @@
     return cleanBlockText(parts.join("\n"));
   }
 
+  function looksLikePermissionPromptText(value) {
+    const text = String(value || "").trim();
+    if (!text || text.length > PERMISSION_CONTAINER_MAX_CHARS) return false;
+    if (!PERMISSION_TEXT_RE.test(text) || PERMISSION_BLOCK_RE.test(text)) return false;
+    const hasAllow = /(允许|allow|approve|同意|确认)/i.test(text);
+    const hasDeny = /(拒绝|不允许|deny|disallow|block|cancel|取消)/i.test(text);
+    return hasAllow && hasDeny;
+  }
+
+  function extractDeepText(node, depth) {
+    if (!node || depth > 28) return "";
+    const nodeType = node.nodeType;
+    if (nodeType === 3) return String(node.nodeValue || "");
+    if (nodeType !== 1 && nodeType !== 9 && nodeType !== 11) return "";
+    let tag = "";
+    try {
+      tag = String(node.tagName || "").toUpperCase();
+    } catch (e) {
+      tag = "";
+    }
+    if (
+      tag === "SCRIPT" ||
+      tag === "STYLE" ||
+      tag === "NOSCRIPT" ||
+      tag === "SVG" ||
+      tag === "TEXTAREA" ||
+      tag === "TEMPLATE" ||
+      tag === "BUTTON" ||
+      tag === "MAT-ICON"
+    ) {
+      return "";
+    }
+    if (node.id === "ag-advisor-root") return "";
+    if (tag === "BR") return "\n";
+    if (node.shadowRoot) {
+      let shadowText = "";
+      try {
+        shadowText = extractDeepText(node.shadowRoot, depth + 1);
+      } catch (e) {
+        shadowText = "";
+      }
+      if (shadowText && shadowText.trim()) return shadowText;
+    }
+    const parts = [];
+    const children = node.childNodes || [];
+    for (let i = 0; i < children.length; i += 1) {
+      const piece = extractDeepText(children[i], depth + 1);
+      if (piece) parts.push(piece);
+    }
+    let out = parts.join("");
+    const block =
+      tag === "P" ||
+      tag === "DIV" ||
+      tag === "PRE" ||
+      tag === "LI" ||
+      tag === "TR" ||
+      tag === "CODE-BLOCK" ||
+      tag === "H1" ||
+      tag === "H2" ||
+      tag === "H3" ||
+      tag === "H4" ||
+      tag === "BLOCKQUOTE";
+    if (block && out && !out.endsWith("\n")) out += "\n";
+    return out;
+  }
+
+  function extractReadableText(node) {
+    if (!node) return "";
+    let visible = "";
+    try {
+      visible = String(node.innerText || node.textContent || "");
+    } catch (e) {
+      visible = "";
+    }
+    let deep = "";
+    try {
+      deep = extractDeepText(node, 0);
+    } catch (e) {
+      deep = "";
+    }
+    if (!deep || !deep.trim()) return visible;
+    if (!visible || !visible.trim()) return deep;
+    const visibleTrim = visible.trim();
+    const deepTrim = deep.trim();
+    if (deepTrim === visibleTrim) return visible;
+    const deepHasCodeMarkers = /```|<code|code-block/i.test(deep);
+    if (deepTrim.length > visibleTrim.length + 16 || deepHasCodeMarkers) {
+      return deep;
+    }
+    return visible;
+  }
+
   function extractAnswer(el, thinkingText) {
     if (!el) return "";
     const thoughtNodes = collectThinkingNodes(el);
@@ -2916,8 +3429,8 @@
     // Prefer outermost roots and drop nested duplicates.
     roots = roots.filter((node) => !roots.some((other) => other !== node && other.contains(node)));
     const rootTexts = roots
-      .map((node) => cleanBlockText(node.innerText || node.textContent || ""))
-      .filter(Boolean);
+      .map((node) => cleanBlockText(extractReadableText(node)))
+      .filter((text) => text && !looksLikePermissionPromptText(text));
     const substantive = rootTexts.filter((text) => !isConnectorNoiseText(text));
     let answer = "";
     if (substantive.length) {
@@ -2925,7 +3438,7 @@
     } else if (rootTexts.length) {
       answer = cleanBlockText(rootTexts.join("\n"));
     } else {
-      let raw = String(el.innerText || el.textContent || "");
+      let raw = extractReadableText(el);
       for (const node of thoughtNodes) {
         const thoughtText = String(node.innerText || node.textContent || "").trim();
         if (thoughtText && raw.includes(thoughtText)) {
@@ -2939,6 +3452,7 @@
       answer = cleanBlockText(answer.replace(cleanThinking, ""));
     }
     if (isConnectorNoiseText(answer)) return "";
+    if (looksLikePermissionPromptText(answer)) return "";
     return answer;
   }
 
@@ -3347,6 +3861,7 @@
   function finalizeTracking(reason) {
     if (!tracking || tracking.finalized) return;
     if (isGenerating()) return;
+    if (permissionPromptBlocking()) return;
     tracking.finalized = true;
     const current = tracking;
     let finalThinking = current.thinking;
@@ -3412,6 +3927,15 @@
     reportChatUrl(false);
     if (navAborted) return;
     if (stopSuppress) return;
+    if (permissionPromptBlocking()) {
+      if (tracking) {
+        tracking.lastChangedAt = now;
+        tracking.lastProgressAt = Math.max(tracking.lastProgressAt || 0, now);
+        tracking.stableScans = 0;
+        tracking.stalledEmitted = false;
+      }
+      return;
+    }
 
     if (!baselineInitialized) {
       baselineInitialized = true;
@@ -3743,6 +4267,46 @@
         });
         return false;
       }
+      if (msg.type === "AG_ADVISOR_SET_SOFT_REFRESH") {
+        const requested = Number(msg.max_nodes);
+        if (Number.isFinite(requested)) {
+          softRefreshMaxNodes = Math.min(
+            SOFT_REFRESH_MAX_NODES_MAX,
+            Math.max(SOFT_REFRESH_MAX_NODES_MIN, Math.floor(requested))
+          );
+        }
+        sendResponse({ ok: true, soft_refresh_max_nodes: softRefreshMaxNodes });
+        return false;
+      }
+      if (msg.type === "AG_ADVISOR_GET_BRIDGE_DIAG") {
+        let domNodes = null;
+        try {
+          domNodes = document.getElementsByTagName("*").length;
+        } catch (e) {}
+        sendResponse({
+          ok: true,
+          href: location.href,
+          dom_nodes: domNodes,
+          soft_refresh_max_nodes: softRefreshMaxNodes,
+          soft_refresh_idle_ms: SOFT_REFRESH_IDLE_MS,
+          visibility_state: (() => {
+            try {
+              return document.visibilityState || null;
+            } catch (e) {
+              return null;
+            }
+          })(),
+          has_focus: (() => {
+            try {
+              return Boolean(document.hasFocus());
+            } catch (e) {
+              return null;
+            }
+          })(),
+          advisor_session_id: advisorSessionId,
+        });
+        return false;
+      }
       if (msg.type === "AG_ADVISOR_GET_UI_STATE") {
         const expectedUrl = expectedChatUrlFrom(msg);
         if (expectedUrl && !matchesExpectedChatUrl(expectedUrl, location.href)) {
@@ -3938,15 +4502,37 @@
     try {
       const ts = typeof now === "number" ? now : Date.now();
       if (softRefreshPending) return false;
+      if (pendingSend || sendPromptInFlight) {
+        lastDomActivityAt = ts;
+        return false;
+      }
       if (typeof shellDetectStreaming === "function" && shellDetectStreaming()) {
         lastDomActivityAt = ts;
         return false;
       }
+      // Never reload while the user has an unfinished draft in the composer.
+      try {
+        if (typeof findInput === "function") {
+          const input = findInput();
+          if (input) {
+            const draft = typeof input.value === "string" ? input.value : input.textContent || "";
+            if (String(draft).trim()) {
+              lastDomActivityAt = ts;
+              return false;
+            }
+          }
+        }
+      } catch (e) {}
+      if (lastSoftRefreshAt > 0 && ts - lastSoftRefreshAt < SOFT_REFRESH_COOLDOWN_MS) return false;
       const nodeCount = document.getElementsByTagName("*").length;
-      if (nodeCount < SOFT_REFRESH_MAX_NODES) return false;
+      if (nodeCount < softRefreshMaxNodes) return false;
       if (ts - lastDomActivityAt < SOFT_REFRESH_IDLE_MS) return false;
       if (!isGeminiUrl(location.href)) return false;
       softRefreshPending = true;
+      lastSoftRefreshAt = ts;
+      try {
+        sessionStorage.setItem("ag_soft_refresh_at", String(ts));
+      } catch (e) {}
       try {
         console.debug("[ag-advisor] dom soft refresh", {
           advisor_session_id: advisorSessionId || null,
@@ -3970,8 +4556,26 @@
 
   try {
     installManualSendListeners();
-    const observer = new MutationObserver(() => {
-      lastDomActivityAt = Date.now();
+    const observer = new MutationObserver((mutations) => {
+      try {
+        let externalMutation = false;
+        for (const mutation of mutations || []) {
+          const target = mutation && mutation.target;
+          let inAdvisorUi = false;
+          try {
+            const el = target && target.nodeType === 1 ? target : (target && target.parentElement) || null;
+            inAdvisorUi = Boolean(el && el.closest && el.closest("#ag-advisor-root"));
+          } catch (e) {}
+          if (!inAdvisorUi) {
+            externalMutation = true;
+            break;
+          }
+        }
+        // R9: our own overlay updates must not keep resetting the idle timer.
+        if (externalMutation) lastDomActivityAt = Date.now();
+      } catch (e) {
+        lastDomActivityAt = Date.now();
+      }
       scheduleScan();
     });
     if (document.documentElement) {

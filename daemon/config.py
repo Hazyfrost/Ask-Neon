@@ -43,6 +43,18 @@ def compute_workspace_id(workspace_path: str | os.PathLike[str]) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
+def compute_hub_workspace_id(workspace_path: str | os.PathLike[str]) -> str:
+    """Hub-compatible workspace id: 'ws_' + sha256(realpath case-preserving)[:12].
+
+    Mirrors Hub's computeWorkspaceId(path.resolve(workspacePath)) so Gemini-lead
+    scope and BossFacts keys agree across the daemon/Hub boundary.
+    """
+
+    resolved = normalize_workspace_path(workspace_path)
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+    return f"ws_{digest}"
+
+
 def is_path_within(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
     """Return True only if realpath(path) is inside realpath(root)."""
 
@@ -143,6 +155,15 @@ class AdvisorConfig(BaseModel):
     deep_loop_gc_savepoint_keep: int = Field(default=5, ge=0, le=10000)
     deep_loop_gc_retention_days: int = Field(default=7, ge=0, le=3650)
     deep_loop_gc_shadow_max_total_mb: int = Field(default=1024, ge=1, le=1048576)
+    r31_decision_points_enabled: bool = False
+    r21_pre_gate_enabled: bool = False
+    r21_batching_enabled: bool = False
+    r21_compact_output_enabled: bool = False
+    r21_shadow_measure_only: bool = False
+    r21_input_slim_enabled: bool = False
+    r21_pull_files_enabled: bool = False
+    r21_ledger_enabled: bool = False
+    r21_phase_session_rotate_enabled: bool = False
     dialog_shell_mode: Literal["overlay_proxy", "pwa_shell", "embedded_legacy"] = "overlay_proxy"
     shell_dock_mode: Literal["popover", "dock_right"] = "popover"
     shell_topmost: bool = False
@@ -155,6 +176,7 @@ class AdvisorConfig(BaseModel):
     shell_block_notifications: bool = True
     shell_gpu_mode: Literal["disabled", "lite", "full"] = "lite"
     shell_renderer_process_limit: int = Field(default=2, ge=1, le=8)
+    shell_soft_refresh_max_nodes: int = Field(default=12000, ge=10000, le=12000)
     shell_disable_site_isolation: bool = True
     shell_v8_heap_mb: int = Field(default=384, ge=0, le=2048)
     shell_background_service_trim: bool = True
@@ -203,6 +225,9 @@ class AdvisorConfig(BaseModel):
     r30_reviewer_provider: str = ""
     r30_subagent_hub_command: list[str] = Field(default_factory=list)
     r30_subagent_hub_endpoint: str = ""
+    # R22: consult model policy (highest available model + highest thinking).
+    consult_model_override: str | None = None
+    consult_strict_model_enforce: bool = True
 
     @field_validator("auto_handoff_cooldown_seconds", mode="before")
     @classmethod

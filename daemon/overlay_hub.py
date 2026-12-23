@@ -488,7 +488,13 @@ class OverlayStore:
                 "retry_of_turn_id": turn.get("retry_of_turn_id"),
             }
 
-    def mark_turn_complete(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+    def mark_turn_complete(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        fact_warnings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             turns = self._turns.get(session_id, {})
             if turn_id not in turns:
@@ -507,6 +513,12 @@ class OverlayStore:
                         msg["thinking"] = thinking_text
                     if seq_value > int(msg.get("event_seq") or 0):
                         msg["event_seq"] = seq_value
+                    if (
+                        fact_warnings is not None
+                        and msg.get("role") == "gemini"
+                        and msg.get("kind") == "answer"
+                    ):
+                        msg["fact_warnings"] = [dict(item) for item in fact_warnings]
                     bubbles.append(dict(msg))
             turn["updated_at"] = now_iso()
             self._save_locked()
@@ -519,6 +531,7 @@ class OverlayStore:
                 "thinking_level": turn.get("thinking_level"),
                 "request_id": turn.get("request_id"),
                 "retry_of_turn_id": turn.get("retry_of_turn_id"),
+                "fact_warnings": [dict(item) for item in fact_warnings] if fact_warnings is not None else None,
             }
 
     def get_turn(self, session_id: str, turn_id: str) -> dict[str, Any] | None:

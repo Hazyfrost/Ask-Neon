@@ -242,6 +242,20 @@ def project_view(
                 "focused": False,
                 "hop": None,
             }
+            sum_decisions: list[dict[str, Any]] = []
+            for _m in members:
+                _mm = _m.get("meta") if isinstance(_m.get("meta"), Mapping) else {}
+                for _d in (_mm.get("decision_points") or []):
+                    if isinstance(_d, Mapping):
+                        sum_decisions.append(copy.deepcopy(dict(_d)))
+            _sum_pending = sum(1 for _d in sum_decisions if bool(_d.get("pending")))
+            _sum_decided = sum(1 for _d in sum_decisions if bool(_d.get("decided")))
+            summary["meta"]["decision_points"] = sum_decisions
+            summary["meta"]["pending_decision_count"] = _sum_pending
+            summary["meta"]["decided_decision_count"] = _sum_decided
+            summary["meta"]["decision_status"] = (
+                "pending" if _sum_pending else ("decided" if _sum_decided else None)
+            )
             summary_nodes.append(summary)
             summary_by_group[gid] = summary
             group_to_visible[gid].append(sid)

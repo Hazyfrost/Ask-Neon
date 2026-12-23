@@ -24,11 +24,41 @@ from typing import Any, Mapping, Sequence
 
 from daemon.capability_probe import probe_executor_profile, run_tier1_micro_probe
 from daemon.config import WorkspaceNotAllowedError, compute_workspace_id
+from daemon.advisor_lead import AdvisorHubError
+from daemon.directive_store import DirectiveError, normalize_collab_mode
 from daemon.db import OptimisticLockError, RecordNotFoundError, utc_now_iso
 from daemon.loop_executor import LoopExecutionError, LoopExecutor, WorkspaceWriteLock
 from daemon.loop_gc import LoopGC, LoopGCError
-from daemon.loop_policy import AUTO_POLICY_MODES, evaluate_auto_order
+from daemon.loop_policy import (
+    AUTO_POLICY_MODES,
+    BatchReadinessDecision,
+    evaluate_auto_order,
+    evaluate_batch_readiness,
+)
+from daemon.loop_context_slim import (
+    build_repo_map,
+    estimate_tokens_mixed,
+    filter_and_trim_diff,
+    truncate_structured_log,
+)
+from daemon.loop_ledger import (
+    LedgerError,
+    apply_ledger_patch,
+    compact_ledger_to_budget,
+    seal_phase_summary,
+)
+from daemon.loop_compact_verdict import (
+    CompactReviewError,
+    format_executor_feedback,
+    map_compact_to_verdict,
+    parse_compact_review,
+)
 from daemon.loop_store import LoopStore
+from daemon.loop_decisions import (
+    option_by_id as _decision_option_by_id,
+    recommended_option as _decision_recommended_option,
+    validate_decision_points as _validate_decision_points,
+)
 from daemon.loop_verifier import (
     BUILTIN_VERIFY_IDS,
     auto_escalate_risk,
@@ -37,6 +67,7 @@ from daemon.loop_verifier import (
     is_protected_path,
     is_sensitive_path,
     order_expected_hash_paths,
+    run_deterministic_pre_gate,
     stable_error_signature,
     validate_order_contract,
 )
@@ -102,6 +133,7 @@ AGENT_LOOP_READ_ACTIONS = (
     "plan_review_status",
     "list_plan_reviews",
     "get_plan_graph",
+    "list_decisions",
 )
 AGENT_LOOP_WRITE_ACTIONS = (
     "set_collab_mode",
@@ -136,6 +168,7 @@ AGENT_LOOP_WRITE_ACTIONS = (
     "plan_review_run",
     "plan_review_cancel",
     "plan_graph_patch",
+    "resolve_decision_point",
 )
 AGENT_LOOP_WRITE_ALIASES: dict[str, str] = {
     "set_session_mode": "set_collab_mode",
@@ -160,6 +193,7 @@ AGENT_EXPLICIT_AUTH_ACTIONS = (
     "refresh_baseline",
     "set_auto_policy",
     "trigger_blind_review",
+    "resolve_decision_point",
 )
 
 PHASE_RESTAGE_STATES = frozenset(
@@ -207,6 +241,7 @@ ROADMAP_TOP_KEYS = frozenset(
         "workspace_strategy",
         "baseline_ref",
         "phases",
+        "decision_points",
         "notes",
     }
 )
@@ -1913,6 +1948,240 @@ class LoopOrchestrator:
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # R21: context slimming / State Ledger helpers (all flags default off)
+    # ------------------------------------------------------------------
+    def _r21_flag(self, name: str) -> bool:
+        return bool(getattr(self.config, name, False))
+
+    def _r21_review_flags_active(self) -> bool:
+        return any(
+            self._r21_flag(name)
+            for name in (
+                "r21_pre_gate_enabled",
+                "r21_batching_enabled",
+                "r21_compact_output_enabled",
+                "r21_shadow_measure_only",
+                "r21_input_slim_enabled",
+                "r21_pull_files_enabled",
+            )
+        )
+
+    @staticmethod
+    def _r21_changed_files_from_report(report_row: Mapping[str, Any] | None) -> list[str]:
+        if not isinstance(report_row, Mapping):
+            return []
+        raw = report_row.get("changed_files_json")
+        parsed: Any = None
+        if isinstance(raw, str) and raw.strip():
+            parsed = _loads(raw, None)
+        elif isinstance(raw, (list, tuple)):
+            parsed = list(raw)
+        out: list[str] = []
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, Mapping):
+                    path = item.get("path") or item.get("file")
+                    if isinstance(path, str) and path.strip() and path not in out:
+                        out.append(path.replace("\\", "/"))
+                elif isinstance(item, str) and item.strip() and item not in out:
+                    out.append(item.replace("\\", "/"))
+        return out
+
+    def _r21_diff_lines_from_report(self, report_row: Mapping[str, Any] | None) -> int:
+        if not isinstance(report_row, Mapping):
+            return 0
+        raw = report_row.get("diff_stat_json")
+        parsed = _loads(raw, None) if isinstance(raw, str) else raw
+        if isinstance(parsed, Mapping):
+            for key in ("added_lines", "removed_lines", "lines", "total_lines", "diff_lines"):
+                if key in parsed:
+                    try:
+                        return max(0, int(parsed.get(key) or 0))
+                    except Exception:
+                        pass
+        return 0
+
+    def _r21_default_ledger(self, loop: Mapping[str, Any] | None) -> dict[str, Any]:
+        return {
+            "ledger_version": 0,
+            "goal": str((loop or {}).get("root_goal") or "")[:500],
+            "locked_decisions": [],
+            "contracts": [],
+            "milestones": [],
+            "acceptance_criteria": [],
+            "phase_summaries": {},
+            "open_issues": [],
+        }
+
+    def _r21_load_ledger(self, loop_id: str, loop: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            row = self.store._fetchone(
+                "SELECT * FROM loop_state_ledgers WHERE loop_run_id = ?", (loop_id,)
+            )
+        except Exception:
+            row = None
+        if row and isinstance(row.get("ledger_json"), str):
+            parsed = _loads(row.get("ledger_json"), None)
+            if isinstance(parsed, dict):
+                parsed.setdefault("ledger_version", int(row.get("ledger_version") or 0))
+                return parsed
+        return self._r21_default_ledger(loop)
+
+    def _r21_save_ledger(self, loop_id: str, ledger: Mapping[str, Any]) -> dict[str, Any]:
+        body = dict(ledger or {})
+        version = int(body.get("ledger_version") or 0)
+        ledger_json = _canonical_json(body)
+        est = estimate_tokens_mixed(ledger_json)
+        last_phase_id = str(body.get("last_phase_id") or "")
+        last_snapshot_hash = str(body.get("last_snapshot_hash") or "")
+        now = utc_now_iso()
+        try:
+            existing = self.store._fetchone(
+                "SELECT loop_run_id FROM loop_state_ledgers WHERE loop_run_id = ?", (loop_id,)
+            )
+            if existing:
+                self.store._execute(
+                    "UPDATE loop_state_ledgers SET ledger_version = ?, ledger_json = ?, "
+                    "est_tokens = ?, last_phase_id = ?, last_snapshot_hash = ?, updated_at = ? "
+                    "WHERE loop_run_id = ?",
+                    (version, ledger_json, est, last_phase_id, last_snapshot_hash, now, loop_id),
+                )
+            else:
+                self.store._execute(
+                    "INSERT INTO loop_state_ledgers (loop_run_id, ledger_version, ledger_json, "
+                    "est_tokens, last_phase_id, last_snapshot_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (loop_id, version, ledger_json, est, last_phase_id, last_snapshot_hash, now),
+                )
+        except Exception:
+            pass
+        return {
+            "ledger_version": version,
+            "est_tokens": est,
+            "last_phase_id": last_phase_id,
+            "last_snapshot_hash": last_snapshot_hash,
+        }
+
+    def _r21_archive_context(
+        self,
+        *,
+        loop_id: str,
+        phase_id: str,
+        review_round: int,
+        kind: str,
+        content: str,
+    ) -> str:
+        try:
+            text = redact_secrets(str(content or ""))
+            raw_bytes = text.encode("utf-8", errors="replace")
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            archive_id = f"arch_{uuid.uuid4().hex[:16]}"
+            self.store._execute(
+                "INSERT INTO loop_context_archives (archive_id, loop_run_id, phase_id, "
+                "review_round, kind, content_path_or_blob, sha256, byte_size, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    archive_id,
+                    loop_id,
+                    str(phase_id or ""),
+                    int(review_round or 0),
+                    str(kind or "context"),
+                    f"inline:{text}",
+                    digest,
+                    len(raw_bytes),
+                    utc_now_iso(),
+                ),
+            )
+            return archive_id
+        except Exception:
+            return ""
+
+    def _r21_record_locked_decision(
+        self,
+        loop_id: str,
+        row: Mapping[str, Any],
+        *,
+        option_id: str,
+        option_label: str = "",
+        rationale: str = "",
+    ) -> None:
+        if not self._r21_flag("r21_ledger_enabled"):
+            return
+        decision_id = str(row.get("decision_id") or "").strip()
+        if not decision_id:
+            return
+        try:
+            loop = self.store.get_loop_run(loop_id)
+            ledger = self._r21_load_ledger(loop_id, loop)
+            current = list(ledger.get("locked_decisions") or [])
+            entry = f"{decision_id}={option_id}"
+            if option_label:
+                entry += f" ({str(option_label)[:80]})"
+            new_locked = [item for item in current if not str(item).startswith(f"{decision_id}=")]
+            new_locked.append(entry[:240])
+            patch = {
+                "expected_ledger_version": int(ledger.get("ledger_version") or 0),
+                "locked_decisions": new_locked,
+            }
+            if rationale:
+                patch["last_decision_rationale"] = redact_secrets(str(rationale))[:160]
+            updated, _applied = apply_ledger_patch(ledger, patch, user_confirmed=True)
+            compacted = compact_ledger_to_budget(updated, max_tokens=800)
+            self._r21_save_ledger(loop_id, compacted)
+        except Exception:
+            pass
+
+    def _r21_seal_phase_after_accept(
+        self,
+        loop_id: str,
+        phase_row: Mapping[str, Any],
+        report_row: Mapping[str, Any] | None,
+        *,
+        current_hash: str,
+        verdict: str | None,
+        updated_phase: Mapping[str, Any],
+    ) -> tuple[Mapping[str, Any], dict[str, Any] | None]:
+        if not self._r21_flag("r21_ledger_enabled"):
+            return updated_phase, None
+        try:
+            loop = self.store.get_loop_run(loop_id)
+            ledger = self._r21_load_ledger(loop_id, loop)
+            seq = phase_row.get("phase_seq")
+            title = str(phase_row.get("title") or phase_row.get("phase_id") or "")[:80]
+            changed = self._r21_changed_files_from_report(report_row)
+            summary_lines = [
+                f"阶段 {seq}「{title}」已验收",
+                f"Diff Gate verdict={verdict or 'PASS'}；快照 {str(current_hash or '')[:16]}",
+                f"涉及文件 {len(changed)} 个" + (f"：{', '.join(changed[:4])}" if changed else ""),
+            ]
+            sealed = seal_phase_summary(ledger, str(phase_row.get("phase_id") or ""), summary_lines, str(current_hash or ""))
+            compacted = compact_ledger_to_budget(sealed, max_tokens=800)
+            ledger_meta = self._r21_save_ledger(loop_id, compacted)
+            self._r21_archive_context(
+                loop_id=loop_id,
+                phase_id=str(phase_row.get("phase_id") or ""),
+                review_round=int(phase_row.get("review_round") or 0),
+                kind="phase_summary",
+                content="\n".join(summary_lines),
+            )
+            phase_updates: dict[str, Any] = {"needs_session_rotate": 1}
+            try:
+                refreshed = self.store.update_phase(
+                    str(phase_row.get("phase_id") or ""),
+                    expected_generation=int((updated_phase or {}).get("generation") or phase_row.get("generation") or 1),
+                    sealed_summary="\n".join(summary_lines),
+                    needs_session_rotate=1,
+                )
+                updated_phase = refreshed
+            except Exception:
+                pass
+            if self._r21_flag("r21_phase_session_rotate_enabled"):
+                # Flag-only marker; never silently rebind gemini_chat_url here.
+                ledger_meta["needs_session_rotate"] = True
+            return updated_phase, ledger_meta
+        except Exception:
+            return updated_phase, None
+
     def _safe_autonomy_view(self, loop_run_id: str) -> dict[str, Any]:
         try:
             return self.get_autonomy_status(str(loop_run_id))
@@ -2592,6 +2861,82 @@ class LoopOrchestrator:
     # ------------------------------------------------------------------
     # Mode switch + loop start
     # ------------------------------------------------------------------
+    def _leave_gemini_lead_for_session(self, advisor_session_id: str) -> dict[str, Any]:
+        lead_manager = getattr(self.daemon, "advisor_lead", None)
+        if lead_manager is None:
+            return {}
+        session = self.db.get_session(str(advisor_session_id))
+        if session is None:
+            return {}
+        try:
+            info = lead_manager.exit_lead(
+                str(advisor_session_id),
+                str(session.get("ag_session_id") or ""),
+                str(session.get("workspace_path") or ""),
+            )
+        except Exception:
+            info = {"had_lead": True, "hub_exit_ok": False, "exit_pending": True, "error_code": "HUB_EXIT_FAILED"}
+        for other_sid in info.get("scope_advisor_session_ids") or []:
+            if str(other_sid) == str(advisor_session_id):
+                continue
+            try:
+                other = self.db.get_session(str(other_sid))
+                if other is None or normalize_collab_mode(other.get("collab_mode") or "daily") != "gemini_lead":
+                    continue
+                updated_other = self._update_session(str(other_sid), collab_mode="daily")
+                self._broadcast_to_session(
+                    updated_other,
+                    {
+                        "type": "collab_mode_changed",
+                        "step": "collab_mode_changed",
+                        "advisor_session_id": updated_other.get("advisor_session_id"),
+                        "ag_session_id": updated_other.get("ag_session_id"),
+                        "collab_mode": "daily",
+                        "previous_mode": "gemini_lead",
+                        "reason": "LEAD_SCOPE_EXITED",
+                        "advisor_lead": lead_manager.get_status(updated_other),
+                    },
+                )
+            except Exception:
+                continue
+        return info
+
+    def _deactivate_loop_for_lead(self, loop_run_id: str, *, actor: str = "user") -> None:
+        """Stop a deep loop when the session switches to Gemini-lead mode."""
+
+        loop_id = str(loop_run_id or "").strip()
+        if not loop_id:
+            return
+        try:
+            active_grant = self.store.get_latest_autonomy_grant(loop_id)
+            if active_grant and str(active_grant.get("status") or "") in (
+                "active",
+                "paused_user",
+                "paused_blocker",
+            ):
+                try:
+                    self.cancel_autonomy(loop_id, reason="switched_to_gemini_lead", actor=actor)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            self._autonomy_cancel_running_phases(loop_id)
+        except Exception:
+            pass
+        try:
+            loop_row = self.store.get_loop_run(loop_id)
+            if loop_row and str(loop_row.get("status") or "ACTIVE") == "ACTIVE":
+                self.store.update_loop_run(loop_id, status="ABORTED")
+                self._emit_event(
+                    loop_id,
+                    "loop_deactivated",
+                    actor=str(actor or "user"),
+                    payload={"reason": "switched_to_gemini_lead"},
+                )
+        except Exception:
+            pass
+
     def set_session_mode(
         self,
         advisor_session_id: str,
@@ -2604,22 +2949,106 @@ class LoopOrchestrator:
         workspace_strategy: str | None = None,
         client_action_id: str | None = None,
     ) -> dict[str, Any]:
-        clean = str(mode or "").strip().lower()
-        if clean not in ("daily", "deep"):
-            raise LoopError("INVALID_MODE", "mode must be 'daily' or 'deep'", status_code=400)
+        raw_mode = str(mode or "").strip().lower()
+        if raw_mode not in ("daily", "deep", "gemini_lead", "gemini-lead", "gemini lead"):
+            raise LoopError(
+                "INVALID_MODE",
+                "mode must be 'daily', 'deep', or 'gemini_lead'",
+                status_code=400,
+                details={
+                    "supported_modes": ["daily", "deep", "gemini_lead"],
+                    "hint": (
+                        "If gemini_lead is rejected with INVALID_MODE, the running daemon is stale. "
+                        "Hot-reload/restart the daemon (scripts/daemon_ctl.py restart) and retry."
+                    ),
+                },
+            )
+        clean = normalize_collab_mode(raw_mode)
+        if clean == "gemini_lead" and actor not in ("user", "local_user", "overlay", "console"):
+            raise LoopError(
+                "MODE_NOT_ALLOWED",
+                "gemini_lead can only be switched by the local user",
+                status_code=403,
+            )
         if clean == "deep":
             self._require_enabled()
+        lead_info: dict[str, Any] = {}
         with self._lock:
             session = self.db.get_session(str(advisor_session_id))
             if session is None:
                 raise LoopError("SESSION_NOT_FOUND", f"session not found: {advisor_session_id}", status_code=404)
-            previous = str(session.get("collab_mode") or "daily")
+            previous = normalize_collab_mode(session.get("collab_mode") or "daily")
             changed = previous != clean
-            if changed:
+            stopped_loop_id: str | None = None
+            if clean == "gemini_lead":
+                ws_candidate = workspace_path or session.get("workspace_path")
+                if not ws_candidate:
+                    raise LoopError("WORKSPACE_REQUIRED", "workspace_path is required for gemini_lead", status_code=409)
+                lead_manager = getattr(self.daemon, "advisor_lead", None)
+                if lead_manager is None:
+                    raise LoopError("ADVISOR_UNAVAILABLE", "advisor lead manager is not initialized", status_code=503)
+                # Re-enter/re-push facts even when the local mode already says gemini_lead
+                # (recovers the Hub lead scope after a Hub restart).
+                try:
+                    lead_info = lead_manager.enter_lead(
+                        str(advisor_session_id),
+                        str(session.get("ag_session_id") or ""),
+                        str(ws_candidate),
+                    )
+                except AdvisorHubError as exc:
+                    code = (
+                        "HUB_UNAVAILABLE"
+                        if exc.code in ("HUB_OFFLINE", "HUB_INVALID_RESPONSE", "HUB_TIMEOUT")
+                        else exc.code
+                    )
+                    raise LoopError(
+                        code,
+                        exc.message or "Hub unavailable; Gemini lead mode was not entered",
+                        status_code=exc.status_code,
+                        details={"hub_code": exc.code, **(dict(exc.details) if exc.details else {})},
+                    ) from None
+                except DirectiveError as exc:
+                    raise LoopError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from None
+                existing_active_loop = str(session.get("active_loop_id") or "").strip() or None
+                if changed:
+                    try:
+                        session = self._update_session(
+                            str(advisor_session_id),
+                            collab_mode="gemini_lead",
+                            active_loop_id=None,
+                        )
+                    except Exception:
+                        try:
+                            lead_manager.exit_lead(
+                                str(advisor_session_id),
+                                str(session.get("ag_session_id") or ""),
+                                str(ws_candidate),
+                            )
+                        except Exception:
+                            pass
+                        raise
+                elif existing_active_loop:
+                    session = self._update_session(str(advisor_session_id), active_loop_id=None)
+                if existing_active_loop:
+                    stopped_loop_id = existing_active_loop
+                    self._deactivate_loop_for_lead(existing_active_loop, actor=actor)
+            elif previous == "gemini_lead":
+                lead_info = self._leave_gemini_lead_for_session(str(advisor_session_id))
                 session = self._update_session(str(advisor_session_id), collab_mode=clean)
+            elif changed:
+                session = self._update_session(str(advisor_session_id), collab_mode=clean)
+            if changed or clean == "gemini_lead":
+                reset_permissions = getattr(
+                    self.daemon, "_reset_session_permissions_on_mode_change", None
+                )
+                if callable(reset_permissions):
+                    try:
+                        reset_permissions(str(advisor_session_id), reason="mode_changed")
+                    except Exception:
+                        pass
             active_loop = session.get("active_loop_id")
             loop_state = None
-            if active_loop:
+            if active_loop and clean != "gemini_lead":
                 try:
                     loop_state = self.get_loop_state(active_loop)
                 except Exception:
@@ -2662,6 +3091,13 @@ class LoopOrchestrator:
                             except Exception:
                                 auto_start_error = "AUTO_START_FAILED"
                                 auto_start_blocked = "AUTO_START_FAILED"
+            advisor_lead_status = None
+            try:
+                lead_status_manager = getattr(self.daemon, "advisor_lead", None)
+                if lead_status_manager is not None:
+                    advisor_lead_status = lead_status_manager.get_status(session)
+            except Exception:
+                advisor_lead_status = None
             msg = {
                 "type": "collab_mode_changed",
                 "step": "collab_mode_changed",
@@ -2677,6 +3113,8 @@ class LoopOrchestrator:
                 "auto_start_blocked": auto_start_blocked or None,
                 "auto_start_error": auto_start_error or None,
                 "loop_state": loop_state,
+                "advisor_lead": advisor_lead_status,
+                "hub_lead": lead_info or None,
             }
             self._broadcast_to_session(session, msg)
             return {
@@ -2697,6 +3135,9 @@ class LoopOrchestrator:
                 "client_action_id": client_action_id,
                 "deep_loop_enabled": self.is_enabled(),
                 "loop_state": loop_state,
+                "stopped_loop_id": stopped_loop_id,
+                "advisor_lead": advisor_lead_status,
+                "hub_lead": lead_info or None,
             }
 
     def get_session_mode(self, advisor_session_id: str) -> dict[str, Any]:
@@ -2794,6 +3235,9 @@ class LoopOrchestrator:
                 advisor_session_id=str(advisor_session_id),
                 mode_b_enabled=mode_b_enabled,
             )
+            prior_session = self.db.get_session(str(advisor_session_id))
+            if prior_session is not None and normalize_collab_mode(prior_session.get("collab_mode") or "daily") == "gemini_lead":
+                self._leave_gemini_lead_for_session(str(advisor_session_id))
             self._update_session(
                 str(advisor_session_id),
                 collab_mode="deep",
@@ -3158,6 +3602,12 @@ class LoopOrchestrator:
                         }
                     )
 
+        raw_decisions = raw_plan.get("decision_points")
+        normalized_decisions, decision_errors = _validate_decision_points(
+            raw_decisions, phase_count=len(normalized_phases)
+        )
+        errors.extend(decision_errors)
+
         if errors:
             first = errors[0]
             raise LoopError(
@@ -3178,6 +3628,7 @@ class LoopOrchestrator:
                 "baseline_tests_summary": (self._parse_loop_row(loop) or {}).get("baseline_test", {}),
             },
             "phases": normalized_phases,
+            "decision_points": normalized_decisions,
         }
         if isinstance(raw_plan.get("notes"), str) and raw_plan.get("notes"):
             normalized["notes"] = redact_secrets(str(raw_plan.get("notes")))[:1000]
@@ -3265,6 +3716,15 @@ class LoopOrchestrator:
             plan_with_ids["version"] = int(roadmap.get("version") or 1)
             plan_with_ids["phases"] = plan_phases
             roadmap = self.store.update_roadmap(roadmap_id, plan_json=_canonical_json(plan_with_ids))
+            try:
+                self.store.replace_roadmap_decision_points(
+                    loop_id,
+                    roadmap_id,
+                    int(roadmap.get("version") or 1),
+                    plan_with_ids.get("decision_points") or [],
+                )
+            except Exception:
+                pass
 
             plan_task_id = self._create_gate_task(
                 loop,
@@ -3374,6 +3834,9 @@ class LoopOrchestrator:
                             status_code=409,
                             details={"task_id": plan_task_id, "verdict": "BLOCK"},
                         )
+            self.check_blocking_decision_points(
+                loop_id, 0, "before_plan_approve", roadmap=roadmap
+            )
             roadmap = self.store.update_roadmap(
                 roadmap["roadmap_id"],
                 status="approved",
@@ -3545,6 +4008,10 @@ class LoopOrchestrator:
                     )
             assert target_phase_row is not None
             target_phase_id = str(target_phase_row["phase_id"])
+            if not already_approved:
+                self.check_blocking_decision_points(
+                    loop_id, 0, "before_plan_approve", roadmap=roadmap
+                )
             key = str(idempotency_key or "").strip() or self._approve_release_idempotency_key(
                 loop_id, str(roadmap["roadmap_id"]), version
             )
@@ -4137,6 +4604,8 @@ class LoopOrchestrator:
             if task is not None:
                 raw_verdict = str(task.get("verdict") or "").strip().upper()
                 task_verdict = raw_verdict or None
+                if task_verdict == "REVISE":
+                    task_verdict = "BLOCK"
                 task_state = task.get("review_state")
         if task_verdict == "BLOCK" or explicit_norm == "BLOCK":
             raise LoopError(
@@ -4762,6 +5231,12 @@ class LoopOrchestrator:
                     status_code=409,
                     details={"phase_id": phase_id, "state": phase_state},
                 )
+            self.check_blocking_decision_points(
+                loop_id,
+                int(phase_row.get("phase_seq") or 0),
+                "before_phase_start",
+                phase_id=phase_id,
+            )
             order_payload = _loads(order_row.get("order_json"), {})
             if not isinstance(order_payload, dict):
                 order_payload = {}
@@ -6878,6 +7353,57 @@ class LoopOrchestrator:
             if not report_row:
                 raise LoopError("REPORT_NOT_READY", "no passed report for phase", status_code=409)
 
+            if self._r21_review_flags_active():
+                r21_changed = self._r21_changed_files_from_report(report_row) or list(
+                    phase_row.get("allowed_files") or []
+                )
+                r21_diff_lines = self._r21_diff_lines_from_report(report_row)
+                r21_ws_root = str(loop.get("workspace_path") or "")
+                if self._r21_flag("r21_pre_gate_enabled") and r21_ws_root:
+                    pre_result = run_deterministic_pre_gate(r21_ws_root, r21_changed)
+                    pre_status = str(pre_result.get("status") or "UNKNOWN")
+                    shadow_only = self._r21_flag("r21_shadow_measure_only")
+                    stored_status = f"SHADOW_{pre_status}" if shadow_only else pre_status
+                    try:
+                        self.store._execute(
+                            "UPDATE loop_phases SET pre_gate_status = ?, updated_at = ? WHERE phase_id = ?",
+                            (stored_status, utc_now_iso(), phase_id),
+                        )
+                    except Exception:
+                        pass
+                    if not pre_result.get("ok") and not shadow_only:
+                        self._emit_event(
+                            loop_id,
+                            "pre_gate_failed",
+                            phase_id=phase_id,
+                            actor=actor,
+                            payload={
+                                "phase_id": phase_id,
+                                "failed_checks": pre_result.get("failed_checks") or [],
+                                "skip_reason": "PRE_GATE_FAILED",
+                                "checks": pre_result.get("checks") or [],
+                            },
+                        )
+                        raise LoopError(
+                            "PRE_GATE_FAILED",
+                            "deterministic pre-gate failed; fix locally before LLM review",
+                            status_code=409,
+                            details={
+                                "phase_id": phase_id,
+                                "failed_checks": pre_result.get("failed_checks") or [],
+                                "checks": pre_result.get("checks") or [],
+                            },
+                        )
+                if self._r21_flag("r21_batching_enabled") and not self._r21_flag("r21_shadow_measure_only"):
+                    readiness = evaluate_batch_readiness(phase_row, r21_changed, r21_diff_lines)
+                    if not readiness.ready:
+                        raise LoopError(
+                            "BATCH_NOT_READY",
+                            f"semantic batch is not ready for review: {readiness.reason_code}",
+                            status_code=409,
+                            details=readiness.to_dict(),
+                        )
+
             session = self._session_for_loop(loop)
             if session is None and session_id:
                 session = self.db.get_session(str(session_id))
@@ -7029,6 +7555,13 @@ class LoopOrchestrator:
                 "state": new_state,
                 "review_task_id": task_id if task_id else phase_row.get("review_task_id"),
             }
+            if self._r21_review_flags_active():
+                current_round = int(phase_row.get("review_round") or 0)
+                slot_round = current_round + 1 if state != "DIFF_GATE_PENDING" else max(1, current_round)
+                phase_updates["review_round"] = slot_round
+                phase_updates["active_review_slot_hash"] = hashlib.sha256(
+                    f"{phase_id}:{slot_round}".encode("utf-8")
+                ).hexdigest()[:16]
             if blind_needed:
                 phase_updates["blind_review_required"] = 1
             if blind_active:
@@ -7290,6 +7823,12 @@ class LoopOrchestrator:
                     status_code=409,
                     details={"phase_id": phase_id, "state": state},
                 )
+            self.check_blocking_decision_points(
+                loop_id,
+                int(phase_row.get("phase_seq") or 0),
+                "before_phase_accept",
+                phase_id=phase_id,
+            )
             report_row = self.store.get_latest_report(phase_id, status="passed")
             if not report_row:
                 raise LoopError("REPORT_NOT_READY", "no passed report for phase", status_code=409)
@@ -7497,7 +8036,17 @@ class LoopOrchestrator:
                 loop_id, phase_id, reason="phase_accepted", actor=actor
             )
             self._sync_plan_graph(loop_id, stage="phase_accepted")
-            return {
+            _r21_ledger_meta: dict[str, Any] | None = None
+            if self._r21_flag("r21_ledger_enabled"):
+                updated_phase, _r21_ledger_meta = self._r21_seal_phase_after_accept(
+                    loop_id,
+                    phase_row,
+                    report_row,
+                    current_hash=current_hash,
+                    verdict=verdict,
+                    updated_phase=updated_phase,
+                )
+            result: dict[str, Any] = {
                 "ok": True,
                 "loop_run_id": loop_id,
                 "phase_id": phase_id,
@@ -7519,6 +8068,10 @@ class LoopOrchestrator:
                 "phase": self._parse_phase_row(updated_phase, roadmap),
                 "loop_state": self.get_loop_state(loop_id),
             }
+            if _r21_ledger_meta is not None:
+                result["state_ledger"] = _r21_ledger_meta
+                result["needs_session_rotate"] = bool((updated_phase or {}).get("needs_session_rotate"))
+            return result
 
     def reject_phase(
         self,
@@ -8142,6 +8695,8 @@ class LoopOrchestrator:
                         self._update_session(str(old_sid), active_loop_id=None)
                 except Exception:
                     pass
+            if normalize_collab_mode(target.get("collab_mode") or "daily") == "gemini_lead":
+                self._leave_gemini_lead_for_session(str(target["advisor_session_id"]))
             updated_session = self._update_session(
                 target["advisor_session_id"],
                 collab_mode="deep",
@@ -8528,11 +9083,73 @@ class LoopOrchestrator:
             ] or list((phase_parsed or {}).get("allowed_files") or [])
             intent = f"[深度合作 Diff Gate] phase {gen}: {str((phase_parsed or {}).get('title') or '')[:160]}"
             stage = "loop:diff_gate"
+            if self._r21_flag("r21_input_slim_enabled"):
+                raw_diff = str((report_parsed or {}).get("diff_excerpt_redacted") or "")
+                if raw_diff:
+                    slim = filter_and_trim_diff(raw_diff, max_chars=8000)
+                    if slim.diff:
+                        context["diff_excerpt_redacted"] = _clip(redact_secrets(slim.diff), 4000)
+                    context["r21_slim_stats"] = slim.stats
+                ws_root = Path(str(loop.get("workspace_path") or "."))
+
+                def _r21_cache_get(cache_key: str) -> Any:
+                    try:
+                        return self.store._fetchone(
+                            "SELECT extractor, skeleton_text FROM loop_repo_map_cache WHERE cache_key = ?",
+                            (cache_key,),
+                        )
+                    except Exception:
+                        return None
+
+                def _r21_cache_put(cache_key: str, extractor: str, skeleton: str) -> None:
+                    try:
+                        self.store._execute(
+                            "INSERT INTO loop_repo_map_cache (cache_key, extractor, skeleton_text, updated_at) "
+                            "VALUES (?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
+                            "extractor = excluded.extractor, skeleton_text = excluded.skeleton_text, "
+                            "updated_at = excluded.updated_at",
+                            (cache_key, extractor, skeleton, utc_now_iso()),
+                        )
+                    except Exception:
+                        pass
+
+                if changed_files:
+                    try:
+                        map_rows = build_repo_map(ws_root, list(changed_files[:12]), _r21_cache_get, _r21_cache_put)
+                        context["repo_map_skeletons"] = [
+                            {
+                                "path": row.path,
+                                "extractor": row.extractor,
+                                "skeleton": _clip(row.skeleton, 1200),
+                            }
+                            for row in map_rows
+                            if not row.error
+                        ][:12]
+                    except Exception:
+                        pass
+                if self._r21_flag("r21_pull_files_enabled"):
+                    context["need_files_contract"] = {
+                        "max_requests": 3,
+                        "max_lines_per_request": 120,
+                        "max_lines_per_round": 300,
+                        "max_rounds": 2,
+                    }
+            elif self._r21_flag("r21_shadow_measure_only"):
+                raw_diff = str((report_parsed or {}).get("diff_excerpt_redacted") or "")
+                if raw_diff:
+                    try:
+                        context["r21_shadow_slim_stats"] = filter_and_trim_diff(raw_diff, max_chars=8000).stats
+                    except Exception:
+                        pass
         else:
             target_id = str((phase_parsed or {}).get("phase_id") or "")
             gen = int((phase_parsed or {}).get("generation") or 1)
             extra = dict(extra_context or {})
-            recent = extra.get("recent_attempts") or self._recent_report_summaries(target_id, limit=3)
+            recent = (
+                []
+                if self._r21_flag("r21_input_slim_enabled")
+                else (extra.get("recent_attempts") or self._recent_report_summaries(target_id, limit=3))
+            )
             context = {
                 "gate_type": "escalation",
                 "loop_run_id": loop_id,
@@ -8570,7 +9187,24 @@ class LoopOrchestrator:
                 ),
             }
             if isinstance(extra.get("escalation_bundle"), Mapping):
-                context["escalation_bundle"] = extra.get("escalation_bundle")
+                bundle_ctx = dict(extra.get("escalation_bundle") or {})
+                if self._r21_flag("r21_input_slim_enabled"):
+                    bundle_ctx["attempts"] = []
+                context["escalation_bundle"] = bundle_ctx
+            if self._r21_flag("r21_input_slim_enabled"):
+                raw_log = str((report_parsed or {}).get("log_excerpt_redacted") or context.get("log_excerpt_redacted") or "")
+                if raw_log:
+                    structured = truncate_structured_log(
+                        raw_log,
+                        int((report_parsed or {}).get("verify_exit_code") or 1),
+                        max_chars=1800,
+                    )
+                    context["log_excerpt_redacted"] = structured.get("excerpt") or ""
+                    context["r21_log_summary"] = {
+                        "failed_tests": structured.get("failed_tests") or [],
+                        "truncated": bool(structured.get("truncated")),
+                        "estimated_tokens": int(structured.get("estimated_tokens") or 0),
+                    }
             changed_files = list((phase_parsed or {}).get("allowed_files") or [])
             intent = f"[深度合作 Escalation] phase {gen}: {str((phase_parsed or {}).get('title') or '')[:160]}"
             stage = "loop:escalation"
@@ -8728,6 +9362,21 @@ class LoopOrchestrator:
                 "next_action": vd.get("next_action"),
                 "loop_action": vd.get("loop_action"),
             }
+            if self._r21_flag("r21_compact_output_enabled") and (
+                "blockers" in vd or "need_files" in vd or str(vd.get("verdict") or "").upper() == "REVISE"
+            ):
+                try:
+                    compact = parse_compact_review(vd)
+                    mapped = map_compact_to_verdict(compact)
+                    out["verdict_doc"]["verdict"] = mapped["verdict"]
+                    out["verdict_doc"]["summary"] = mapped["summary_one_line"]
+                    out["verdict_doc"]["advice_for_ag"] = mapped["advice_for_ag"]
+                    out["verdict_doc"]["loop_action"] = mapped["loop_action"]
+                    out["verdict_doc"]["blockers"] = mapped["blockers"]
+                    out["verdict_doc"]["need_files"] = mapped["need_files"]
+                    out["verdict_doc"]["compact_feedback"] = format_executor_feedback(compact)
+                except Exception:
+                    pass
         return out
 
     def _order_brief(
@@ -9153,6 +9802,445 @@ class LoopOrchestrator:
     # ------------------------------------------------------------------
     # State / recon / report reads
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # R31: major decision points
+    # ------------------------------------------------------------------
+    def _decision_points_enabled(self) -> bool:
+        return bool(getattr(self.config, "r31_decision_points_enabled", False))
+
+    def _decision_brief(self, row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+        options = payload.get("options") if isinstance(payload.get("options"), list) else row.get("options")
+        out = {
+            "loop_run_id": row.get("loop_run_id"),
+            "roadmap_version": int(row.get("roadmap_version") or 0),
+            "roadmap_id": row.get("roadmap_id"),
+            "decision_id": row.get("decision_id"),
+            "trigger_phase_seq": int(row.get("trigger_phase_seq") or 0),
+            "trigger_point": row.get("trigger_point"),
+            "title": row.get("title"),
+            "category": row.get("category"),
+            "context": payload.get("context", row.get("context", "")),
+            "why_now": payload.get("why_now", row.get("why_now", "")),
+            "late_change_cost": payload.get("late_change_cost", row.get("late_change_cost", "")),
+            "options": options if isinstance(options, list) else [],
+            "payload_sha256": row.get("payload_sha256"),
+            "status": row.get("status"),
+            "chosen_option_id": row.get("chosen_option_id") or "",
+            "decision_rationale": row.get("decision_rationale") or "",
+            "decided_by": row.get("decided_by") or "",
+            "auto_allow_recommended": bool(row.get("auto_allow_recommended")),
+            "auto_grant_actor": row.get("auto_grant_actor") or "",
+            "auto_grant_at": row.get("auto_grant_at"),
+            "decided_at": row.get("decided_at"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+        }
+        return out
+
+    def list_decision_points(
+        self, loop_run_id: str, *, include_history: bool = False
+    ) -> dict[str, Any]:
+        loop = self._resolve_loop(loop_run_id)
+        if loop is None:
+            raise LoopError("LOOP_NOT_FOUND", f"loop run not found: {loop_run_id}", status_code=404)
+        loop_id = str(loop["loop_run_id"])
+        roadmap = self.store.get_latest_roadmap(loop_id)
+        roadmap_id = roadmap.get("roadmap_id") if roadmap else None
+        version = int((roadmap or {}).get("version") or 0)
+        rows = (
+            self.store.list_decision_points(loop_id, limit=300)
+            if include_history
+            else (
+                self.store.list_decision_points(loop_id, roadmap_version=version)
+                if roadmap
+                else []
+            )
+        )
+        briefs = [self._decision_brief(r) for r in rows if r]
+        pending = sum(
+            1 for r in rows if str(r.get("status") or "") in ("pending", "waiting_user")
+        )
+        return {
+            "ok": True,
+            "loop_run_id": loop_id,
+            "roadmap_id": roadmap_id,
+            "roadmap_version": version,
+            "enabled": self._decision_points_enabled(),
+            "decisions": briefs,
+            "pending_count": pending,
+        }
+
+    def _apply_decision_auto_recommended(
+        self,
+        loop_id: str,
+        row: Mapping[str, Any],
+        *,
+        actor: str,
+        trigger_point: str | None = None,
+        phase_id: str | None = None,
+        event_type: str = "decision_auto_applied_by_user_grant",
+        extra_payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else row
+        rec = _decision_recommended_option(payload)
+        if not rec:
+            return None
+        option_id = str(rec.get("option_id") or "")
+        now = utc_now_iso()
+        rationale = f"用户已显式授权按推荐项「{str(rec.get('label') or option_id)}」自动执行"
+        updated = self.store.update_decision_point(
+            loop_id,
+            int(row.get("roadmap_version") or 0),
+            str(row.get("decision_id") or ""),
+            status="auto_recommended_applied",
+            chosen_option_id=option_id,
+            decision_rationale=redact_secrets(rationale)[:500],
+            decided_by="user_auto_recommended_grant",
+            auto_allow_recommended=1,
+            decided_at=now,
+        )
+        event_payload = {
+            "loop_run_id": loop_id,
+            "roadmap_id": row.get("roadmap_id"),
+            "roadmap_version": int(row.get("roadmap_version") or 0),
+            "decision_id": row.get("decision_id"),
+            "option_id": option_id,
+            "trigger_point": trigger_point or row.get("trigger_point"),
+            "trigger_phase_seq": int(row.get("trigger_phase_seq") or 0),
+            "decided_by": "user_auto_recommended_grant",
+            "auto_grant_actor": row.get("auto_grant_actor") or actor,
+            "reused_grant": bool(row.get("auto_allow_recommended")),
+            "user_confirmed": True,
+        }
+        if extra_payload:
+            event_payload.update(dict(extra_payload))
+        self._emit_event(
+            loop_id,
+            event_type,
+            phase_id=phase_id,
+            actor=actor,
+            payload=event_payload,
+        )
+        try:
+            self._r21_record_locked_decision(
+                loop_id,
+                row,
+                option_id=option_id,
+                option_label=str(rec.get("label") or option_id),
+                rationale=rationale,
+            )
+        except Exception:
+            pass
+        return self._decision_brief(updated)
+
+    def check_blocking_decision_points(
+        self,
+        loop_run_id: str,
+        phase_seq: int,
+        trigger_point: str,
+        *,
+        roadmap: Mapping[str, Any] | None = None,
+        phase_id: str | None = None,
+    ) -> dict[str, Any]:
+        """R31 gate: block at before_plan_approve / before_phase_start / before_phase_accept."""
+        loop_id = str(loop_run_id)
+        if not self._decision_points_enabled():
+            return {"ok": True, "skipped": True, "reason": "R31_DISABLED", "auto_applied": []}
+        roadmap_row = roadmap or self.store.get_latest_roadmap(loop_id)
+        if not roadmap_row:
+            return {"ok": True, "skipped": True, "reason": "NO_ROADMAP", "auto_applied": []}
+        roadmap_id = str(roadmap_row.get("roadmap_id") or "")
+        version = int(roadmap_row.get("version") or 1)
+        rows = self.store.list_decision_points(loop_id, roadmap_version=version)
+        applicable = [
+            r
+            for r in rows
+            if str(r.get("trigger_point") or "") == str(trigger_point)
+            and int(r.get("trigger_phase_seq") or 0) == int(phase_seq)
+            and str(r.get("status") or "") in ("pending", "waiting_user")
+            and (not roadmap_id or str(r.get("roadmap_id") or "") in ("", roadmap_id))
+        ]
+        auto_applied: list[dict[str, Any]] = []
+        unresolved: list[dict[str, Any]] = []
+        for row in applicable:
+            did = str(row.get("decision_id") or "")
+            if bool(row.get("auto_allow_recommended")):
+                applied = self._apply_decision_auto_recommended(
+                    loop_id,
+                    row,
+                    actor="daemon",
+                    trigger_point=trigger_point,
+                    phase_id=phase_id,
+                )
+                if applied is not None:
+                    auto_applied.append(applied)
+                    continue
+            if str(row.get("status") or "") != "waiting_user":
+                row = self.store.update_decision_point(
+                    loop_id,
+                    version,
+                    did,
+                    status="waiting_user",
+                )
+                self._emit_event(
+                    loop_id,
+                    "decision_point_required",
+                    phase_id=phase_id,
+                    actor="daemon",
+                    payload={
+                        "decision_id": did,
+                        "roadmap_version": version,
+                        "trigger_point": trigger_point,
+                        "trigger_phase_seq": int(phase_seq),
+                        "title": row.get("title"),
+                        "blocking_code": "DECISION_POINT_PENDING",
+                    },
+                )
+            unresolved.append(self._decision_brief(row) or {"decision_id": did})
+        if unresolved:
+            raise LoopError(
+                "DECISION_POINT_REQUIRED",
+                f"{len(unresolved)} major decision point(s) require local user decision before {trigger_point}",
+                status_code=409,
+                details={
+                    "blocking_code": "DECISION_POINT_PENDING",
+                    "trigger_point": trigger_point,
+                    "trigger_phase_seq": int(phase_seq),
+                    "phase_id": phase_id,
+                    "roadmap_id": roadmap_id,
+                    "roadmap_version": version,
+                    "decisions": unresolved,
+                },
+            )
+        return {
+            "ok": True,
+            "trigger_point": trigger_point,
+            "trigger_phase_seq": int(phase_seq),
+            "auto_applied": auto_applied,
+            "checked": len(applicable),
+        }
+
+    def resolve_decision_point(
+        self,
+        loop_run_id: str,
+        decision_id: str,
+        *,
+        option_id: str,
+        rationale: str = "",
+        user_confirmed: bool = False,
+        actor: str = "local_user",
+        auth_source: str = "local_user",
+        authorization_summary: str | None = None,
+        client_action_id: str | None = None,
+        roadmap_version: int | None = None,
+    ) -> dict[str, Any]:
+        self._require_writes_allowed()
+        with self._lock:
+            loop = self._resolve_loop(loop_run_id)
+            if loop is None:
+                raise LoopError("LOOP_NOT_FOUND", f"loop run not found: {loop_run_id}", status_code=404)
+            loop_id = str(loop["loop_run_id"])
+            did = str(decision_id or "").strip()
+            oid = str(option_id or "").strip()
+            row = self.store.get_decision_point(loop_id, did, roadmap_version=roadmap_version)
+            if not row:
+                raise LoopError(
+                    "DECISION_POINT_NOT_FOUND",
+                    f"decision point not found: {did}",
+                    status_code=404,
+                    details={"decision_id": did},
+                )
+            status = str(row.get("status") or "")
+            if status == "superseded":
+                raise LoopError(
+                    "DECISION_POINT_SUPERSEDED",
+                    "decision point was superseded by a newer roadmap version",
+                    status_code=409,
+                    details={"decision_id": did, "roadmap_version": row.get("roadmap_version")},
+                )
+            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else row
+            opt = _decision_option_by_id(payload, oid)
+            if opt is None:
+                raise LoopError(
+                    "INVALID_DECISION_OPTION",
+                    f"option_id is not valid for decision {did}: {oid}",
+                    status_code=422,
+                    details={"decision_id": did, "option_id": oid},
+                )
+            if status in ("decided", "auto_recommended_applied"):
+                if str(row.get("chosen_option_id") or "") == oid:
+                    return {
+                        "ok": True,
+                        "already_decided": True,
+                        "decision": self._decision_brief(row),
+                        "loop_state": self.get_loop_state(loop_id),
+                    }
+                raise LoopError(
+                    "DECISION_POINT_ALREADY_DECIDED",
+                    f"decision {did} is already decided with option {row.get('chosen_option_id')}",
+                    status_code=409,
+                    details={"decision_id": did, "chosen_option_id": row.get("chosen_option_id")},
+                )
+            source = str(auth_source or "local_user").strip().lower()
+            if source == "conversation_authorized":
+                summary = str(authorization_summary or "")
+                if did.lower() not in summary.lower() or oid.lower() not in summary.lower():
+                    raise LoopError(
+                        "AUTHORIZATION_SUMMARY_MISSING",
+                        "conversation authorization summary must explicitly mention decision_id and option_id",
+                        status_code=403,
+                        details={"decision_id": did, "option_id": oid},
+                    )
+                decided_by = "conversation_authorized"
+            elif user_confirmed is True:
+                decided_by = "local_user"
+            else:
+                raise LoopError(
+                    "USER_CONFIRMATION_REQUIRED",
+                    "resolving a major decision point requires explicit local user confirmation",
+                    status_code=409,
+                    details={"decision_id": did, "option_id": oid},
+                )
+            now = utc_now_iso()
+            updated = self.store.update_decision_point(
+                loop_id,
+                int(row.get("roadmap_version") or 0),
+                did,
+                status="decided",
+                chosen_option_id=oid,
+                decision_rationale=redact_secrets(str(rationale or ""))[:500],
+                decided_by=decided_by,
+                decided_at=now,
+            )
+            self._emit_event(
+                loop_id,
+                "decision_point_resolved",
+                actor=actor,
+                payload={
+                    "loop_run_id": loop_id,
+                    "roadmap_id": row.get("roadmap_id"),
+                    "roadmap_version": int(row.get("roadmap_version") or 0),
+                    "decision_id": did,
+                    "option_id": oid,
+                    "option_label": opt.get("label"),
+                    "rationale": redact_secrets(str(rationale or ""))[:500],
+                    "decided_by": decided_by,
+                    "auth_source": source,
+                    "client_action_id": str(client_action_id or "")[:120],
+                    "user_confirmed": bool(user_confirmed),
+                },
+            )
+            try:
+                self._sync_plan_graph(loop_id, stage="decision_resolved")
+            except Exception:
+                pass
+            try:
+                opt_label = opt.get("label") if isinstance(opt, Mapping) else getattr(opt, "label", "")
+                self._r21_record_locked_decision(
+                    loop_id,
+                    row,
+                    option_id=oid,
+                    option_label=str(opt_label or oid),
+                    rationale=str(rationale or ""),
+                )
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "already_decided": False,
+                "decision": self._decision_brief(updated),
+                "loop_state": self.get_loop_state(loop_id),
+            }
+
+    def authorize_decision_auto_recommended(
+        self,
+        loop_run_id: str,
+        decision_id: str,
+        *,
+        user_confirmed: bool = False,
+        actor: str = "local_user",
+        client_action_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Local-UI-only explicit grant: auto-apply the recommended option (audited)."""
+        self._require_writes_allowed()
+        if user_confirmed is not True:
+            raise LoopError(
+                "USER_CONFIRMATION_REQUIRED",
+                "authorizing auto-recommended execution requires local user_confirmed=true",
+                status_code=409,
+            )
+        with self._lock:
+            loop = self._resolve_loop(loop_run_id)
+            if loop is None:
+                raise LoopError("LOOP_NOT_FOUND", f"loop run not found: {loop_run_id}", status_code=404)
+            loop_id = str(loop["loop_run_id"])
+            did = str(decision_id or "").strip()
+            row = self.store.get_decision_point(loop_id, did)
+            if not row:
+                raise LoopError(
+                    "DECISION_POINT_NOT_FOUND",
+                    f"decision point not found: {did}",
+                    status_code=404,
+                    details={"decision_id": did},
+                )
+            status = str(row.get("status") or "")
+            if status == "superseded":
+                raise LoopError(
+                    "DECISION_POINT_SUPERSEDED",
+                    "decision point was superseded by a newer roadmap version",
+                    status_code=409,
+                )
+            if status in ("decided", "auto_recommended_applied"):
+                return {
+                    "ok": True,
+                    "already_decided": True,
+                    "decision": self._decision_brief(row),
+                    "loop_state": self.get_loop_state(loop_id),
+                }
+            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else row
+            rec = _decision_recommended_option(payload)
+            if not rec:
+                raise LoopError(
+                    "DECISION_NO_RECOMMENDED_OPTION",
+                    "decision point has no recommended option to auto-apply",
+                    status_code=409,
+                    details={"decision_id": did},
+                )
+            now = utc_now_iso()
+            granted = self.store.update_decision_point(
+                loop_id,
+                int(row.get("roadmap_version") or 0),
+                did,
+                auto_allow_recommended=1,
+                auto_grant_actor=actor,
+                auto_grant_at=now,
+            )
+            applied = self._apply_decision_auto_recommended(
+                loop_id,
+                granted,
+                actor=actor,
+                trigger_point=str(row.get("trigger_point") or ""),
+                event_type="decision_auto_applied_by_user_grant",
+                extra_payload={
+                    "authorization_mode": "local_explicit_auto_recommend",
+                    "auto_grant_actor": actor,
+                    "client_action_id": str(client_action_id or "")[:120],
+                },
+            )
+            try:
+                self._sync_plan_graph(loop_id, stage="decision_resolved")
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "already_decided": False,
+                "decision": applied or self._decision_brief(granted),
+                "loop_state": self.get_loop_state(loop_id),
+            }
+
     def get_loop_state(
         self,
         loop_run_id: str | None = None,
@@ -9337,6 +10425,22 @@ class LoopOrchestrator:
                     "base_snapshot_hash": snap.get("base_snapshot_hash"),
                     "created_at": snap.get("created_at"),
                 }
+            decision_rows: list[dict[str, Any]] = []
+            try:
+                if roadmap_row:
+                    _rd_version = int(
+                        (roadmap_row or {}).get("version")
+                        or (roadmap_parsed or {}).get("version")
+                        or 1
+                    )
+                    decision_rows = self.store.list_decision_points(
+                        loop_id, roadmap_version=_rd_version
+                    )
+            except Exception:
+                decision_rows = []
+            decision_phase_map = {
+                int(p.get("phase_seq") or 0): p.get("phase_id") for p in phases_brief
+            }
             blocking: list[dict[str, Any]] = []
             if not roadmap_parsed:
                 blocking.append(
@@ -9364,6 +10468,29 @@ class LoopOrchestrator:
                             "phase_id": None,
                             "roadmap_id": roadmap_parsed.get("roadmap_id"),
                             "message": "Roadmap requires local user confirmation (approve_roadmap)",
+                        }
+                    )
+            if self._decision_points_enabled():
+                for _drow in decision_rows:
+                    if str(_drow.get("status") or "") not in ("pending", "waiting_user"):
+                        continue
+                    _dbrief = self._decision_brief(_drow) or {}
+                    _dseq = int(_drow.get("trigger_phase_seq") or 0)
+                    blocking.append(
+                        {
+                            "code": "DECISION_POINT_PENDING",
+                            "phase_id": decision_phase_map.get(_dseq),
+                            "decision_id": _drow.get("decision_id"),
+                            "roadmap_id": _drow.get("roadmap_id"),
+                            "roadmap_version": int(_drow.get("roadmap_version") or 0),
+                            "trigger_phase_seq": _dseq,
+                            "trigger_point": _drow.get("trigger_point"),
+                            "title": _drow.get("title"),
+                            "decision_status": _drow.get("status"),
+                            "message": (
+                                "Major decision point requires local user decision: "
+                                f"{_drow.get('title') or _drow.get('decision_id')}"
+                            ),
                         }
                     )
             for p in phases_brief:
@@ -9570,6 +10697,13 @@ class LoopOrchestrator:
                 "progress": {"total": total_phases, "accepted": accepted_count},
                 "blocking": blocking,
                 "next_action": next_action,
+                "decision_points": [self._decision_brief(r) for r in decision_rows if r],
+                "pending_decision_count": sum(
+                    1
+                    for r in decision_rows
+                    if str(r.get("status") or "") in ("pending", "waiting_user")
+                ),
+                "decision_points_enabled": self._decision_points_enabled(),
                 "release_arm": self._release_arm_view(roadmap_parsed),
                 "roadmap_projection": self._project_roadmap(loop, roadmap_row, phases_brief),
                 "phase_authorization": phase_authorization,
@@ -10679,6 +11813,7 @@ class LoopOrchestrator:
             "plan_review_status",
             "list_plan_reviews",
             "get_plan_graph",
+            "list_decisions",
         )
         if action_n not in allowed:
             raise LoopError(
@@ -10705,6 +11840,17 @@ class LoopOrchestrator:
             loop = self._resolve_loop(loop_run_id, session, required=(action_n != "get_state"))
             target_loop_id = str(loop["loop_run_id"]) if loop else None
             sid = session.get("advisor_session_id") if session else None
+            if action_n == "list_decisions":
+                if not target_loop_id:
+                    raise LoopError("LOOP_NOT_FOUND", "no loop_run_id resolved", status_code=404)
+                out = {
+                    "ok": True,
+                    "action": "list_decisions",
+                    "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+                    "generated_at": utc_now_iso(),
+                    **self.list_decision_points(target_loop_id),
+                }
+                return self._enforce_budget(out, budget)
             if action_n == "autonomy_status":
                 if not target_loop_id:
                     raise LoopError("LOOP_NOT_FOUND", "no loop_run_id resolved", status_code=404)
@@ -11089,6 +12235,9 @@ class LoopOrchestrator:
         reviewer_provider: str | None = None,
         review_id: str | None = None,
         decision: str | None = None,
+        decision_id: str | None = None,
+        option_id: str | None = None,
+        client_action_id: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         self._require_writes_allowed()
@@ -11154,6 +12303,33 @@ class LoopOrchestrator:
             loop_run_id=loop_run_id,
             required=True,
         )
+        gate_service = getattr(getattr(self, "daemon", None), "fact_gate", None)
+        if session is not None and gate_service is not None and hasattr(gate_service, "get_blocking_gate"):
+            gate_ws_id = str(session.get("workspace_id") or "")
+            if not gate_ws_id and session.get("workspace_path"):
+                try:
+                    gate_ws_id = compute_workspace_id(str(session.get("workspace_path")))
+                except Exception:
+                    gate_ws_id = ""
+            gate_sid = str(session.get("advisor_session_id") or "")
+            active_gate = gate_service.get_blocking_gate(gate_ws_id, gate_sid) if gate_ws_id else None
+            if active_gate:
+                raise LoopError(
+                    "FACT_CORRECTION_BLOCKED",
+                    "implementation/approval is blocked until Gemini confirms the structured fact-correction "
+                    "report and submits a revised conflict-free plan",
+                    status_code=409,
+                    details={
+                        "action": action_n,
+                        "gate_id": active_gate.get("gate_id"),
+                        "status": active_gate.get("status"),
+                        "workspace_id": gate_ws_id,
+                        "advisor_session_id": gate_sid,
+                        "items": list(active_gate.get("items") or []),
+                        "report_text": active_gate.get("report_text") or "",
+                        "prompt_text": active_gate.get("prompt_text") or "",
+                    },
+                )
         if not agent_surface:
             session = self._require_deep_session(session)
             if action_n not in allowed:
@@ -11180,13 +12356,26 @@ class LoopOrchestrator:
         effective_reason = summary_clean or reason_clean or "authorized in antigravity conversation"
 
         if agent_surface and action_n == "set_collab_mode":
-            mode_val = str(mode_hint or "").strip().lower()
-            if not mode_val:
+            raw_mode_val = str(mode_hint or "").strip().lower()
+            if not raw_mode_val:
                 raise LoopError(
                     "INVALID_REQUEST",
                     "mode is required for set_collab_mode (daily or deep)",
                     status_code=400,
                 )
+            if raw_mode_val in ("gemini_lead", "gemini-lead", "gemini lead", "lead"):
+                raise LoopError(
+                    "MODE_NOT_ALLOWED",
+                    "gemini_lead can only be switched by the local user overlay/console",
+                    status_code=403,
+                )
+            if raw_mode_val not in ("daily", "deep"):
+                raise LoopError(
+                    "INVALID_MODE",
+                    "mode must be 'daily' or 'deep' for agent set_collab_mode",
+                    status_code=400,
+                )
+            mode_val = raw_mode_val
             result = self.set_session_mode(session_sid_early, mode_val, actor="conversation_agent")
             out = dict(result)
             out["action"] = "set_collab_mode"
@@ -11366,6 +12555,25 @@ class LoopOrchestrator:
             result = self.save_roadmap(
                 loop_id, dict(plan_obj), actor="gemini", session_id=session_sid
             )
+        elif action_n == "resolve_decision_point":
+            if not decision_id:
+                raise LoopError("DECISION_ID_REQUIRED", "decision_id is required for resolve_decision_point", status_code=400)
+            if not option_id:
+                raise LoopError("OPTION_ID_REQUIRED", "option_id is required for resolve_decision_point", status_code=400)
+            if agent_surface:
+                result = self.resolve_decision_point(
+                    str(loop_id), str(decision_id), option_id=str(option_id),
+                    rationale=str(reason or note or ""), user_confirmed=False,
+                    actor="conversation_agent", auth_source="conversation_authorized",
+                    authorization_summary=authorization_summary,
+                    client_action_id=client_action_id,
+                )
+            else:
+                result = self.resolve_decision_point(
+                    str(loop_id), str(decision_id), option_id=str(option_id),
+                    rationale=str(reason or note or ""), user_confirmed=False,
+                    actor="local_user", client_action_id=client_action_id,
+                )
         elif action_n == "stage_order":
             if not phase_id:
                 raise LoopError("PHASE_REQUIRED", "phase_id is required for stage_order", status_code=400)
@@ -11891,6 +13099,12 @@ class LoopOrchestrator:
             return "SECURITY_OR_POLICY_BLOCK", False
         if c in ("MODE_B_DISABLED", "WORKSPACE_STRATEGY_UNSUPPORTED", "WORKSPACE_NOT_ALLOWED", "PRIVILEGE_OR_RISK_ESCALATION", "MODE_B_NOT_AUTHORIZED", "ALLOWED_FILES_EXPANDED"):
             return "PRIVILEGE_OR_RISK_ESCALATION", True
+        if c in (
+            "DECISION_POINT_REQUIRED",
+            "DECISION_POINT_PENDING",
+            "MAJOR_DECISION_REQUIRED",
+        ):
+            return "MAJOR_DECISION_REQUIRED", False
         if c in ("RETRY_BUDGET_EXHAUSTED", "ESCALATED", "INTERRUPTED", "MODE_B_ABORTED", "EXECUTOR_ERROR"):
             return "RETRY_BUDGET_EXHAUSTED", False
         if c.startswith("AUTH") or "AUTH" in c or "CREDENTIAL" in c:

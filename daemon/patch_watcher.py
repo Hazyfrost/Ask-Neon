@@ -443,6 +443,8 @@ class OverlayPatchWatcher:
             payload.get("state"),
             payload.get("ag_version"),
             payload.get("asar_sha256_short"),
+            bool(payload.get("patched")),
+            bool(payload.get("up_to_date")),
             int(payload.get("fail_count") or 0),
         )
         if key != self._last_log_key:
@@ -471,8 +473,13 @@ class OverlayPatchWatcher:
                             "watcher_detail": payload.get("detail"),
                             "watcher_updated_at": payload.get("updated_at"),
                             "watcher_poll_ts": ts,
-                            "ag_version": payload.get("ag_version"),
-                            "asar_sha256_short": payload.get("asar_sha256_short"),
+                            "ag_version": payload.get("ag_version") or payload.get("antigravity_version"),
+                            "antigravity_version": payload.get("antigravity_version") or payload.get("ag_version"),
+                            "asar_sha256": str(payload.get("asar_sha256") or ""),
+                            "asar_sha256_short": payload.get("asar_sha256_short")
+                            or str(payload.get("asar_sha256") or "")[:12],
+                            "patched": bool(payload.get("patched")),
+                            "up_to_date": bool(payload.get("up_to_date")),
                             "last_error": payload.get("last_error"),
                             "next_retry_at": payload.get("next_retry_at"),
                         }

@@ -92,6 +92,12 @@ class LoopStore:
         "blind_review_task_id",
         "blind_review_session_id",
         "cost_summary_json",
+        "batch_group_id",
+        "review_round",
+        "pre_gate_status",
+        "active_review_slot_hash",
+        "sealed_summary",
+        "needs_session_rotate",
     }
     ORDER_UPDATE_FIELDS = {
         "status",
@@ -1832,4 +1838,217 @@ class LoopStore:
             (str(loop_run_id),),
         )
         return int((row or {}).get("m") or 0)
+
+    # ------------------------------------------------------------------
+    # R31: loop_decision_points
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_decision_row(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        out = dict(row)
+        try:
+            payload = json.loads(out.get("payload_json") or "{}")
+        except Exception:
+            payload = {}
+        out["payload"] = payload if isinstance(payload, dict) else {}
+        out["auto_allow_recommended"] = bool(int(out.get("auto_allow_recommended") or 0))
+        for key, value in out["payload"].items():
+            if key not in out or out.get(key) in (None, ""):
+                out[key] = value
+        return out
+
+    def replace_roadmap_decision_points(
+        self,
+        loop_run_id: str,
+        roadmap_id: str,
+        roadmap_version: int,
+        points: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist decision_points for a roadmap version with cross-version inheritance."""
+        loop_id = str(loop_run_id)
+        version = int(roadmap_version)
+        now = utc_now_iso()
+        new_ids = {str(p.get("decision_id") or "") for p in points}
+        prior = self._fetchall(
+            "SELECT * FROM loop_decision_points WHERE loop_run_id = ? AND roadmap_version < ? "
+            "ORDER BY roadmap_version DESC",
+            (loop_id, version),
+        )
+        latest_prev: dict[str, dict[str, Any]] = {}
+        for row in prior:
+            did = str(row.get("decision_id") or "")
+            if did and did not in latest_prev:
+                latest_prev[did] = row
+        with self._lock:
+            for idx, point in enumerate(points):
+                did = str(point.get("decision_id") or "")
+                if not did:
+                    continue
+                payload_json = _canonical_json(dict(point))
+                prev = latest_prev.get(did) or {}
+                same_sha = bool(prev) and str(prev.get("payload_sha256") or "") == str(
+                    point.get("payload_sha256") or ""
+                )
+                status = "pending"
+                chosen = ""
+                rationale = ""
+                decided_by = ""
+                decided_at = None
+                auto_allow = 0
+                grant_actor = ""
+                grant_at = None
+                if same_sha and str(prev.get("status") or "") in (
+                    "decided",
+                    "auto_recommended_applied",
+                ):
+                    status = str(prev.get("status"))
+                    chosen = str(prev.get("chosen_option_id") or "")
+                    rationale = str(prev.get("decision_rationale") or "")
+                    decided_by = str(prev.get("decided_by") or "")
+                    decided_at = prev.get("decided_at")
+                elif same_sha and prev:
+                    auto_allow = int(prev.get("auto_allow_recommended") or 0)
+                    grant_actor = str(prev.get("auto_grant_actor") or "")
+                    grant_at = prev.get("auto_grant_at")
+                self._execute(
+                    """
+                    INSERT OR REPLACE INTO loop_decision_points (
+                        loop_run_id, roadmap_version, decision_id, roadmap_id,
+                        trigger_phase_seq, trigger_point, title, category,
+                        payload_json, payload_sha256, status,
+                        chosen_option_id, decision_rationale, decided_by,
+                        auto_allow_recommended, auto_grant_actor, auto_grant_at,
+                        decided_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        loop_id,
+                        version,
+                        did,
+                        str(roadmap_id),
+                        int(point.get("trigger_phase_seq") or 0),
+                        str(point.get("trigger_point") or "before_plan_approve"),
+                        str(point.get("title") or ""),
+                        str(point.get("category") or "direction"),
+                        payload_json,
+                        str(point.get("payload_sha256") or ""),
+                        status,
+                        chosen,
+                        rationale,
+                        decided_by,
+                        auto_allow,
+                        grant_actor,
+                        grant_at,
+                        decided_at,
+                        now,
+                        now,
+                    ),
+                )
+                # Supersede prior active/different-semantics entries for this decision_id.
+                for old in prior:
+                    if str(old.get("decision_id") or "") != did:
+                        continue
+                    if int(old.get("roadmap_version") or 0) == version:
+                        continue
+                    if str(old.get("payload_sha256") or "") != str(point.get("payload_sha256") or ""):
+                        self._execute(
+                            "UPDATE loop_decision_points SET status='superseded', updated_at=? "
+                            "WHERE loop_run_id=? AND roadmap_version=? AND decision_id=? "
+                            "AND status IN ('pending','waiting_user','decided','auto_recommended_applied')",
+                            (now, loop_id, int(old.get("roadmap_version") or 0), did),
+                        )
+            # Decisions removed from the new roadmap are superseded if still active.
+            for did, old in latest_prev.items():
+                if did in new_ids:
+                    continue
+                self._execute(
+                    "UPDATE loop_decision_points SET status='superseded', updated_at=? "
+                    "WHERE loop_run_id=? AND roadmap_version=? AND decision_id=? "
+                    "AND status IN ('pending','waiting_user','decided','auto_recommended_applied')",
+                    (now, loop_id, int(old.get("roadmap_version") or 0), did),
+                )
+        return self.list_decision_points(loop_id, roadmap_version=version)
+
+    def list_decision_points(
+        self,
+        loop_run_id: str,
+        *,
+        roadmap_version: int | None = None,
+        roadmap_id: str | None = None,
+        status: str | None = None,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses = ["loop_run_id = ?"]
+        params: list[Any] = [str(loop_run_id)]
+        if roadmap_version is not None:
+            clauses.append("roadmap_version = ?")
+            params.append(int(roadmap_version))
+        if roadmap_id:
+            clauses.append("roadmap_id = ?")
+            params.append(str(roadmap_id))
+        if status:
+            clauses.append("status = ?")
+            params.append(str(status))
+        if active_only:
+            clauses.append("status IN ('pending','waiting_user')")
+        params.append(max(1, min(int(limit or 100), 500)))
+        rows = self._fetchall(
+            f"SELECT * FROM loop_decision_points WHERE {' AND '.join(clauses)} "
+            "ORDER BY roadmap_version DESC, trigger_phase_seq ASC, decision_id ASC LIMIT ?",
+            params,
+        )
+        return [self._parse_decision_row(r) or {} for r in rows]
+
+    def get_decision_point(
+        self, loop_run_id: str, decision_id: str, *, roadmap_version: int | None = None
+    ) -> dict[str, Any] | None:
+        if roadmap_version is not None:
+            row = self._fetchone(
+                "SELECT * FROM loop_decision_points WHERE loop_run_id=? AND roadmap_version=? AND decision_id=?",
+                (str(loop_run_id), int(roadmap_version), str(decision_id)),
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM loop_decision_points WHERE loop_run_id=? AND decision_id=? "
+                "ORDER BY roadmap_version DESC LIMIT 1",
+                (str(loop_run_id), str(decision_id)),
+            )
+        return self._parse_decision_row(row)
+
+    def update_decision_point(
+        self, loop_run_id: str, roadmap_version: int, decision_id: str, **fields: Any
+    ) -> dict[str, Any]:
+        allowed = {
+            "status",
+            "chosen_option_id",
+            "decision_rationale",
+            "decided_by",
+            "auto_allow_recommended",
+            "auto_grant_actor",
+            "auto_grant_at",
+            "decided_at",
+        }
+        assignments: list[str] = []
+        params: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"decision point field is not updatable: {key}")
+            assignments.append(f"{key} = ?")
+            params.append(int(bool(value)) if key == "auto_allow_recommended" else value)
+        assignments.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.extend([str(loop_run_id), int(roadmap_version), str(decision_id)])
+        changed = self._execute(
+            f"UPDATE loop_decision_points SET {', '.join(assignments)} "
+            "WHERE loop_run_id = ? AND roadmap_version = ? AND decision_id = ?",
+            params,
+        )
+        if changed == 0:
+            raise RecordNotFoundError(f"decision point not found: {decision_id}")
+        return self.get_decision_point(
+            str(loop_run_id), str(decision_id), roadmap_version=int(roadmap_version)
+        ) or {}
+
 

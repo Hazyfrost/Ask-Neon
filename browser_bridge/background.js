@@ -219,6 +219,30 @@ function isAuthRequiredUrl(url) {
   );
 }
 
+function pickModelPolicyFields(obj) {
+  const out = {};
+  if (!obj || typeof obj !== "object") return out;
+  for (const key of [
+    "model",
+    "thinking",
+    "actual_model",
+    "actual_thinking",
+    "target_model",
+    "target_thinking",
+    "model_auto_promoted",
+    "model_policy_reason",
+    "auto_new_model",
+    "model_enforce_failed",
+    "thinking_enforce_failed",
+  ]) {
+    const val = obj[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "boolean") out[key] = val;
+    else out[key] = String(val).slice(0, 120);
+  }
+  return out;
+}
+
 function extractRespError(resp, fallbackCode, fallbackMsg) {
   const fbCode = fallbackCode || "BRIDGE_ERROR";
   const rawCode = (resp && (resp.code || resp.error)) || fbCode;
@@ -405,6 +429,7 @@ function sendDispatchAck(msg, ok, extra) {
     ts_ms: Number.isFinite(tsNum) && tsNum > 0 ? Math.floor(tsNum) : Date.now(),
     ok: Boolean(ok),
     duplicate: Boolean(details.duplicate),
+    ...pickModelPolicyFields(details),
   };
   const rawTurn = details.turn_id || (msg && msg.turn_id);
   if (typeof rawTurn === "string" && rawTurn.trim()) {
@@ -1326,6 +1351,10 @@ function handleServerMessage(raw) {
     handleUiStateCommand(msg).catch((err) => reportBridgeError(msg.advisor_session_id, err));
     return;
   }
+  if (type === "get_bridge_diag") {
+    handleBridgeDiag(msg).catch((err) => reportBridgeError(msg.advisor_session_id, err));
+    return;
+  }
   if (type === "permission_decision") {
     handlePermissionDecision(msg).catch((err) => reportBridgeError(msg.advisor_session_id, err));
     return;
@@ -1664,10 +1693,19 @@ async function handleDispatch(msg) {
         expected_chat_url: resolved.expectedUrl,
         silent: true,
         ui_prefs: msg.ui_prefs && typeof msg.ui_prefs === "object" ? msg.ui_prefs : null,
+        model_policy: msg.model_policy && typeof msg.model_policy === "object" ? msg.model_policy : null,
       });
       if (!response || !response.ok) {
         const err = extractRespError(response, "PROMPT_SEND_FAILED", "prompt_send_failed");
-        throw bridgeError(err.code, err.message);
+        const wrapped = bridgeError(err.code, err.message);
+        wrapped.modelFields = pickModelPolicyFields(response);
+        if (!wrapped.modelFields.model_enforce_failed && /MODEL_ENFORCE|UI_MODEL/.test(String(err.code || ""))) {
+          wrapped.modelFields.model_enforce_failed = true;
+        }
+        if (!wrapped.modelFields.thinking_enforce_failed && /THINKING_ENFORCE|UI_THINKING/.test(String(err.code || ""))) {
+          wrapped.modelFields.thinking_enforce_failed = true;
+        }
+        throw wrapped;
       }
       if (injectOnly) {
         if (response.ui_state) {
@@ -1757,6 +1795,7 @@ async function handleDispatch(msg) {
           submit_confirmation: response && response.submit_confirmation,
           submitted_at_ms: response && response.submitted_at_ms,
           injected_at_ms: response && response.injected_at_ms,
+          ...pickModelPolicyFields(response),
         });
       }
       return response;
@@ -1771,6 +1810,7 @@ async function handleDispatch(msg) {
           inject_only: injectOnly,
           code: (err && err.code) || "DISPATCH_FAILED",
           error: (err && err.message) || String(err),
+          ...(err && err.modelFields ? err.modelFields : {}),
           bridge_epoch: msgBridgeEpoch,
           session_nonce: sessionNonce,
           chat_id: msgChatId,
@@ -1898,6 +1938,7 @@ async function handleFork(msg) {
           expected_chat_url: getDefaultGemUrl(),
           silent: true,
           ui_prefs: msg.ui_prefs && typeof msg.ui_prefs === "object" ? msg.ui_prefs : null,
+          model_policy: msg.model_policy && typeof msg.model_policy === "object" ? msg.model_policy : null,
         });
         if (!response || !response.ok) {
           const err = extractRespError(
@@ -2228,6 +2269,57 @@ async function handleUiStateCommand(msg) {
   });
 }
 
+async function handleBridgeDiag(msg) {
+  let tabs = [];
+  try {
+    if (typeof chrome !== "undefined" && chrome && chrome.tabs && typeof chrome.tabs.query === "function") {
+      tabs = await chrome.tabs.query({});
+    }
+  } catch (e) {}
+  const tabRows = [];
+  for (const tab of tabs) {
+    if (!tab) continue;
+    const url = String(tab.url || tab.pendingUrl || "");
+    const gemini = /gemini\.google\.com/i.test(url);
+    tabRows.push({
+      tab_id: tab.id != null ? tab.id : null,
+      window_id: tab.windowId != null ? tab.windowId : null,
+      active: Boolean(tab.active),
+      title: String(tab.title || "").slice(0, 80),
+      gemini,
+      url_kind: gemini ? "gemini" : (url ? "other" : "blank"),
+    });
+  }
+  let contentDiag = null;
+  try {
+    const controlled = getControlledTabId();
+    if (controlled != null) {
+      contentDiag = await sendToContent(
+        controlled,
+        { type: "AG_ADVISOR_GET_BRIDGE_DIAG" },
+        { retries: 2, delayMs: 120, attemptTimeoutMs: 900, totalTimeoutMs: 2000 }
+      );
+    }
+  } catch (e) {
+    contentDiag = null;
+  }
+  const payload = {
+    type: "bridge_diag_ack",
+    ok: true,
+    advisor_session_id: cleanSession(msg && msg.advisor_session_id),
+    tab_count: tabRows.length,
+    gemini_tab_count: tabRows.filter((t) => t.gemini).length,
+    tabs: tabRows.slice(0, 30),
+    controlled_tab_id: getControlledTabId(),
+    mapped_session_count: sessionTargets.size,
+    content: contentDiag,
+    soft_refresh_max_nodes: (contentDiag && contentDiag.soft_refresh_max_nodes) || 12000,
+    ts_ms: Date.now(),
+  };
+  sendJson(payload);
+  return payload;
+}
+
 function sendProxyStopAck(msg, sid, result, err) {
   const ok = !err && Boolean(result && result.ok);
   const payload = {
@@ -2515,18 +2607,25 @@ async function handleSwitchSession(msg) {
   });
 }
 
-function sendPermissionResolved(sid, msg, ok, clickedLabel, errorCode) {
+function sendPermissionResolved(sid, msg, ok, clickedLabel, errorCode, extra) {
   if (!isBridgeReady()) return false;
+  const info = extra && typeof extra === "object" ? extra : {};
+  const stillVisible = info.still_visible === true;
   return sendJson({
     type: "permission_prompt_resolved",
     advisor_session_id: sid,
     gemini_chat_url: isValidChatUrl(msg.gemini_chat_url || "") ? msg.gemini_chat_url : null,
     request_id: typeof msg.request_id === "string" ? msg.request_id : null,
     tool_name: typeof msg.tool_name === "string" ? msg.tool_name : null,
+    fingerprint: typeof info.fingerprint === "string" ? info.fingerprint : null,
     decision: msg.decision === "deny" ? "deny" : "allow",
     ok: Boolean(ok),
+    resolved: Boolean(ok) && !stillVisible,
+    still_visible: stillVisible,
     clicked_label: clickedLabel || null,
-    error: errorCode || null,
+    clicked_kind: typeof info.clicked_kind === "string" ? info.clicked_kind : null,
+    code: typeof info.code === "string" ? info.code : null,
+    error: errorCode || info.error || null,
   });
 }
 
@@ -2540,14 +2639,20 @@ async function handlePermissionDecision(msg) {
     try {
       resolved = await resolveTargetTab(sid, requested, { forceFresh: false });
     } catch (err) {
-      sendPermissionResolved(sid, msg, false, null, (err && err.code) || "PWA_WINDOW_NOT_FOUND");
+      sendPermissionResolved(sid, msg, false, null, (err && err.code) || "PWA_WINDOW_NOT_FOUND", {
+        still_visible: true,
+        code: (err && err.code) || "PWA_WINDOW_NOT_FOUND",
+      });
       throw err;
     }
     const tabId = resolved.tab.id;
     try {
       const live = (await getTabSafe(tabId)) || resolved.tab;
       if (!matchesExpectedChatUrl(resolved.expectedUrl, live.url || "")) {
-        sendPermissionResolved(sid, msg, false, null, "CHAT_BIND_MISMATCH");
+        sendPermissionResolved(sid, msg, false, null, "CHAT_BIND_MISMATCH", {
+          still_visible: true,
+          code: "CHAT_BIND_MISMATCH",
+        });
         throw bridgeError("CHAT_BIND_MISMATCH", `permission target chat mismatch: ${live.url || "(empty)"}`);
       }
       const response = await sendToContent(
@@ -2564,13 +2669,24 @@ async function handlePermissionDecision(msg) {
         },
         { retries: 4, delayMs: 200 }
       );
-      const ok = Boolean(response && response.ok);
+      const ok =
+        Boolean(response && response.ok) &&
+        Boolean(response && response.still_visible !== true) &&
+        Boolean(response && response.code !== "PERMISSION_STILL_VISIBLE");
+      const legacyOk = Boolean(response && response.ok);
       sendPermissionResolved(
         sid,
         msg,
         ok,
-        ok ? response.clicked_label || null : null,
-        ok ? null : (response && (response.code || response.error)) || "PERMISSION_ANSWER_FAILED"
+        legacyOk ? response.clicked_label || null : null,
+        ok ? null : (response && (response.code || response.error)) || "PERMISSION_ANSWER_FAILED",
+        {
+          still_visible: response ? Boolean(response.still_visible) : true,
+          clicked_kind: response && response.clicked_kind ? response.clicked_kind : null,
+          code: response && response.code ? response.code : null,
+          error: response && response.error ? response.error : null,
+          fingerprint: response && response.fingerprint ? response.fingerprint : null,
+        }
       );
       return response;
     } finally {
@@ -3437,6 +3553,10 @@ async function handleRuntimeMessage(msg, sender) {
       tool_display: typeof payload.tool_display === "string" ? payload.tool_display.slice(0, 120) : toolName,
       prompt_text: typeof payload.prompt_text === "string" ? payload.prompt_text.slice(0, 1200) : "",
       buttons,
+      fingerprint: typeof payload.fingerprint === "string" ? payload.fingerprint.slice(0, 240) : null,
+      turn_id: typeof payload.turn_id === "string" ? payload.turn_id.slice(0, 120) : null,
+      turn_request_id: typeof payload.turn_request_id === "string" ? payload.turn_request_id.slice(0, 120) : null,
+      still_visible: payload.still_visible !== false,
       timestamp: new Date().toISOString(),
     });
     return { ok: sent };
@@ -3455,9 +3575,14 @@ async function handleRuntimeMessage(msg, sender) {
       advisor_session_id: sid,
       gemini_chat_url: isValidChatUrl(chatUrl) ? chatUrl : null,
       request_id: typeof payload.request_id === "string" ? payload.request_id : null,
+      tool_name: typeof payload.tool_name === "string" ? payload.tool_name : null,
+      fingerprint: typeof payload.fingerprint === "string" ? payload.fingerprint : null,
       reason: typeof payload.reason === "string" ? payload.reason : "prompt_closed",
       ok: Boolean(payload.ok !== false),
+      still_visible: payload.still_visible === true,
       clicked_label: typeof payload.clicked_label === "string" ? payload.clicked_label : null,
+      clicked_kind: typeof payload.clicked_kind === "string" ? payload.clicked_kind : null,
+      code: typeof payload.code === "string" ? payload.code : null,
       decision: typeof payload.decision === "string" ? payload.decision : null,
     });
     return { ok: sent };

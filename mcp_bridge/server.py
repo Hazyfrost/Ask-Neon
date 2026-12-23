@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ try:  # mcp 2.x (installed in this environment)
     from mcp.server.mcpserver import MCPServer
 except ImportError:  # pragma: no cover - compatibility with older mcp
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore
+
+from mcp.types import ToolAnnotations
 
 
 TOOL_TIMEOUT_SECONDS = 2.0
@@ -112,11 +115,63 @@ def _with_optional(base: dict[str, Any], optional: dict[str, Any]) -> dict[str, 
     return out
 
 
+def _apply_messages_handoff(
+    result: dict[str, Any],
+    payload: dict[str, Any],
+    params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """R36: compact long Gemini answers in advisor_control messages via file handoff."""
+    if not isinstance(result, dict) or not isinstance(result.get("messages"), list) or not result.get("messages"):
+        return result
+    try:
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from daemon.ask_neon import format_bridge_messages_handoff
+    except Exception:
+        return result
+    workspace = payload.get("workspace_path") or (params or {}).get("workspace_path")
+    if not workspace and payload.get("advisor_session_id"):
+        try:
+            sess = _safe_call(
+                "advisor_control",
+                {
+                    "action": "session_state",
+                    "category": payload.get("category") or "auto",
+                    "advisor_session_id": payload.get("advisor_session_id"),
+                },
+            )
+            if isinstance(sess, dict):
+                session = sess.get("session") if isinstance(sess.get("session"), dict) else (
+                    sess.get("state") if isinstance(sess.get("state"), dict) else {}
+                )
+                workspace = session.get("workspace_path") or sess.get("workspace_path")
+        except Exception:
+            workspace = None
+    try:
+        return format_bridge_messages_handoff(
+            result,
+            workspace=workspace or str(Path.cwd()),
+            params=params,
+            payload=payload,
+            full=bool((params or {}).get("full")),
+        )
+    except Exception:
+        return result
+
+
 server = MCPServer(
     name="antigravity-advisor-stdio-bridge",
     instructions=(
         "Local bridge to the Antigravity Advisor daemon. All tools return JSON. "
-        "DAEMON_OFFLINE means the local advisor daemon is not running."
+        "DAEMON_OFFLINE means the local advisor daemon is not running. "
+        "Before implementing any Gemini plan, perform a read-only reality check and use "
+        "advisor_fact_gate(action='open', ...) with structured items (claim/evidence/impact/expected_fix) "
+        "when a factual error is found; implementation writes stay blocked until Gemini confirms the correction."
+        " In Gemini-lead sessions (collab_mode=gemini_lead), Gemini is the lead planner: use get_boss_facts "
+        "and propose_ag_directive. Proposed directives stay PENDING_LOCAL_CONFIRMATION and can only be "
+        "released by an explicit local user confirmation in the overlay; never pass or forge confirmation "
+        "fields. loop_write_op requires collab_mode=deep and is rejected in gemini_lead."
     ),
 )
 
@@ -138,20 +193,21 @@ def advisor_push(
     intent: str,
     question: str = "",
     changed_files: list[str] | None = None,
+    file_manifest: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return _safe_call(
-        "advisor_push",
-        {
-            "workspace_path": workspace_path,
-            "ag_session_id": ag_session_id,
-            "execution_id": execution_id,
-            "event_id": event_id,
-            "stage": stage,
-            "intent": intent,
-            "question": question,
-            "changed_files": list(changed_files or []),
-        },
-    )
+    payload: dict[str, Any] = {
+        "workspace_path": workspace_path,
+        "ag_session_id": ag_session_id,
+        "execution_id": execution_id,
+        "event_id": event_id,
+        "stage": stage,
+        "intent": intent,
+        "question": question,
+        "changed_files": list(changed_files or []),
+    }
+    if file_manifest is not None:
+        payload["file_manifest"] = list(file_manifest)
+    return _safe_call("advisor_push", payload)
 
 
 @server.tool(
@@ -307,6 +363,26 @@ def advisor_status(
         "advisor_status",
         {"workspace_path": workspace_path, "ag_session_id": ag_session_id},
     )
+
+
+@server.tool(
+    name="advisor_sync_planning",
+    description=(
+        "R40: check/init/refresh the workspace docs/planning Markdown fact base "
+        "(00_PROJECT_BRIEF.md, 01_CURRENT_PHASE.md, 02_FILE_INDEX.md) with static "
+        "read-only scanning. mode='check' is read-only; 'init' only creates missing "
+        "docs; 'refresh' updates AG_AUTO fencing and preserves human text/roles."
+    ),
+)
+def advisor_sync_planning(
+    workspace_path: str,
+    mode: str = "check",
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"workspace_path": workspace_path, "mode": mode}
+    if expected_sha256 is not None:
+        payload["expected_sha256"] = expected_sha256
+    return _safe_call("planning_sync", payload)
 
 
 @server.tool(
@@ -478,9 +554,20 @@ def advisor_control(
     expected_version: int | str | None = None,
     expected_snapshot_hash: str | None = None,
     session_id: str | None = None,
+    file_manifest: list[dict[str, Any]] | None = None,
     conversation_authorized: bool = False,
     authorization_summary: str = "",
 ) -> dict[str, Any]:
+    action_name = str(action or "").strip()
+    if action_name.lower() in _APP_PANEL_ONLY_ACTIONS:
+        return {
+            "ok": False,
+            "error": "APP_ACTION_NOT_ALLOWED",
+            "message": (
+                f"action '{action_name}' is app-panel-only; use advisor_app_action "
+                "with an explicit panel UI confirmation"
+            ),
+        }
     payload = _with_optional(
         {
             "action": action,
@@ -499,6 +586,7 @@ def advisor_control(
             "expected_version": expected_version,
             "expected_snapshot_hash": expected_snapshot_hash,
             "session_id": session_id,
+            "file_manifest": file_manifest,
         },
     )
     if params is not None:
@@ -509,7 +597,501 @@ def advisor_control(
                 "message": "params must be a JSON object",
             }
         payload["params"] = dict(params)
-    return _safe_call("advisor_control", payload)
+    result = _safe_call("advisor_control", payload)
+    return _apply_messages_handoff(result, payload, payload.get("params"))
+
+
+@server.tool(
+    name="advisor_fact_gate",
+    description=(
+        "Mandatory local reality-check / fact-correction gate for Gemini plans. "
+        "action='open': after read-only audit, open a structured 《事实纠错单》 with items "
+        "[{claim, evidence, impact, expected_fix}] (evidence = exact relative path + line + export/behavior) "
+        "and dispatch the correction prompt; implementation/approval writes are hard-blocked (409 "
+        "FACT_CORRECTION_BLOCKED) until cleared. action='confirm': clear only when Gemini confirms the "
+        "correction (no_factual_conflict=true) and supplies confirmation_text + revised_plan_summary. "
+        "action='status': read current gate/blocked state."
+    ),
+)
+def advisor_fact_gate(
+    action: str,
+    workspace_path: str = "",
+    advisor_session_id: str = "",
+    ag_session_id: str = "",
+    task_id: str = "",
+    gate_id: str = "",
+    items: list[dict[str, Any]] | None = None,
+    summary: str = "",
+    dispatch: bool = True,
+    no_factual_conflict: bool = False,
+    confirmation_text: str = "",
+    revised_plan_summary: str = "",
+) -> dict[str, Any]:
+    payload = _with_optional(
+        {"action": action},
+        {
+            "workspace_path": workspace_path,
+            "advisor_session_id": advisor_session_id,
+            "ag_session_id": ag_session_id,
+            "task_id": task_id,
+            "gate_id": gate_id,
+            "summary": summary,
+            "confirmation_text": confirmation_text,
+            "revised_plan_summary": revised_plan_summary,
+        },
+    )
+    if items is not None:
+        payload["items"] = list(items)
+    payload["dispatch"] = bool(dispatch)
+    payload["no_factual_conflict"] = bool(no_factual_conflict)
+    return _safe_call("fact_gate", payload)
+
+
+ADVISOR_APP_URI = "ui://advisor/panel.html"
+ADVISOR_APP_HTML_PATH = Path(__file__).with_name("advisor_app.html")
+APP_CONSOLE_URL = "http://127.0.0.1:28799"
+_APP_READ_ACTIONS = frozenset(
+    {
+        "snapshot",
+        "status",
+        "health",
+        "sessions",
+        "pending_actions",
+        "queue_state",
+        "patch_status",
+        "workspaces",
+        "inbox",
+        "get_state",
+        "get_recon",
+        "get_policy",
+        "autonomy_status",
+        "get_events",
+        "get_metrics",
+        "audit_logs",
+        "perf_summary",
+        "tunnel_status",
+        "handoffs",
+        "handoffs_status",
+    }
+)
+_APP_PANEL_ACTIONS = frozenset(
+    {
+        "console_summary",
+        "panel_summary",
+        "admin_summary",
+        "session_detail",
+        "get_session_detail",
+        "planning_doc",
+        "read_planning_doc",
+        "planning_docs",
+        "list_planning_docs",
+        "prepare_action",
+        "prepare_panel_action",
+    }
+)
+_APP_WRITE_ACTIONS = frozenset(
+    {
+        "workspace_add",
+        "workspaces_add",
+        "add_workspace",
+        "workspace_remove",
+        "workspaces_remove",
+        "remove_workspace",
+        "set_paused_writes",
+        "paused_writes",
+        "kill_switch",
+        "toggle_paused_writes",
+        "toggle_kill_switch",
+        "bridge_refresh",
+        "refresh_bridge",
+    }
+)
+# New R38 panel-only action names must never be reachable via the model-visible
+# advisor_control tool. Existing R26 conversation-authorized AgentControl
+# actions remain unchanged.
+_APP_PANEL_ONLY_ACTIONS = frozenset(
+    _APP_PANEL_ACTIONS
+    | {"workspace_add", "workspace_remove", "bridge_refresh", "refresh_bridge"}
+)
+_APP_FORBIDDEN_KEYS = frozenset(
+    {
+        "user_confirmed",
+        "auto_approved",
+        "conversation_authorized",
+        "valve",
+        "consent",
+        "force",
+    }
+)
+_APP_SECRET_KEYS = frozenset(
+    {
+        "pin",
+        "local_token",
+        "access_token",
+        "refresh_token",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "auth_token",
+        "private_key",
+        "client_secret",
+    }
+)
+
+
+def _contains_forbidden_app_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).lower() in _APP_FORBIDDEN_KEYS or _contains_forbidden_app_key(item):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_forbidden_app_key(item) for item in value)
+    return False
+
+
+def _redact_app_text(
+    value: str,
+    *,
+    redact_local_paths: bool = False,
+    workspace_paths: list[str] | None = None,
+) -> str:
+    try:
+        from daemon.redactor import redact_paths, redact_secrets
+
+        cleaned = redact_secrets(value)
+        if redact_local_paths or workspace_paths is not None:
+            cleaned = redact_paths(cleaned, workspace_paths if workspace_paths is not None else [])
+        return cleaned
+    except Exception:
+        return value
+
+
+def _strip_app_secrets(
+    value: Any,
+    *,
+    redact_local_paths: bool = False,
+    workspace_paths: list[str] | None = None,
+) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            key_s = str(key)
+            if key_s.lower() in _APP_SECRET_KEYS:
+                continue
+            out[key_s] = _strip_app_secrets(
+                item,
+                redact_local_paths=redact_local_paths,
+                workspace_paths=workspace_paths,
+            )
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _strip_app_secrets(
+                item,
+                redact_local_paths=redact_local_paths,
+                workspace_paths=workspace_paths,
+            )
+            for item in value
+        ]
+    if isinstance(value, str):
+        return _redact_app_text(
+            value,
+            redact_local_paths=redact_local_paths,
+            workspace_paths=workspace_paths,
+        )
+    return value
+
+
+def _load_advisor_app_html() -> str:
+    override = os.environ.get("ADVISOR_APP_HTML")
+    path = Path(override).expanduser() if override else ADVISOR_APP_HTML_PATH
+    return path.read_text(encoding="utf-8")
+
+
+def _build_panel_snapshot(
+    workspace_path: str | None = None,
+    advisor_session_id: str | None = None,
+) -> dict[str, Any]:
+    status_res = _safe_call("advisor_control", {"action": "status", "category": "auto"})
+    if not status_res.get("ok") and status_res.get("error") == "ADVISOR_DAEMON_OFFLINE":
+        return {
+            "ok": True,
+            "daemon_online": False,
+            "error": "ADVISOR_DAEMON_OFFLINE",
+            "console_url": APP_CONSOLE_URL,
+            "status": {},
+            "sessions": {},
+            "pending_actions": {},
+        }
+    optional = _with_optional(
+        {},
+        {
+            "workspace_path": workspace_path,
+            "advisor_session_id": advisor_session_id,
+        },
+    )
+    sessions_res = _safe_call(
+        "advisor_control",
+        _with_optional({"action": "sessions", "category": "auto"}, optional),
+    )
+    pending_res = _safe_call(
+        "advisor_control",
+        _with_optional({"action": "pending_actions", "category": "auto"}, optional),
+    )
+    patch_status_view: Any = status_res.get("overlay_patch")
+    patch_state = (
+        patch_status_view.get("state")
+        if isinstance(patch_status_view, dict)
+        else None
+    )
+    tunnel_status = status_res.get("tunnel")
+    tunnel_running = (
+        bool(tunnel_status.get("running"))
+        if isinstance(tunnel_status, dict)
+        else None
+    )
+    return {
+        "ok": True,
+        "daemon_online": True,
+        "console_url": APP_CONSOLE_URL,
+        "bridge_online": bool(status_res.get("bridge_connected")),
+        "bridge_status": status_res.get("bridge_connected"),
+        "tunnel_online": tunnel_running,
+        "tunnel_status": tunnel_running,
+        "overlay_patch_applied": patch_state == "patched" if patch_state else None,
+        "overlay_patch_status": patch_state,
+        "active_session": {
+            "active_session_id": status_res.get("active_session_id"),
+            "pending_count": status_res.get("pending_count"),
+            "sessions_count": status_res.get("sessions_count"),
+            "paused_writes": status_res.get("paused_writes"),
+        },
+        "workspace_whitelist": status_res.get("workspaces"),
+        "status": status_res,
+        "sessions": sessions_res,
+        "pending_actions": pending_res,
+    }
+
+
+@server.resource(
+    ADVISOR_APP_URI,
+    name="Gemini Advisor Panel",
+    title="Gemini Advisor",
+    description="Self-contained L1 MCP App panel for Gemini Advisor.",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def advisor_panel_html() -> str:
+    return _load_advisor_app_html()
+
+
+@server.tool(
+    name="advisor_open_panel",
+    title="Gemini Advisor",
+    description=(
+        "Open the L1 Gemini Advisor MCP App panel. Works without patching Antigravity "
+        "app.asar. Returns a compact offline-safe snapshot for rendering."
+    ),
+    meta={
+        "ui": {"resourceUri": ADVISOR_APP_URI},
+        "com.google.antigravity/ui": {
+            "entrypoints": [
+                {
+                    "type": "aux_pane",
+                    "title": "Gemini Advisor",
+                    "hideFloatingComposer": True,
+                },
+                {"type": "global", "title": "Gemini Advisor"},
+            ]
+        },
+    },
+)
+def advisor_open_panel(
+    workspace_path: str | None = None,
+    advisor_session_id: str | None = None,
+) -> dict[str, Any]:
+    return _build_panel_snapshot(
+        workspace_path=workspace_path,
+        advisor_session_id=advisor_session_id,
+    )
+
+
+@server.tool(
+    name="advisor_app_action",
+    title="Gemini Advisor App Action",
+    description=(
+        "App-only data/refresh and explicitly confirmed admin action surface for the Gemini "
+        "Advisor MCP App panel. Read actions and session/planning-doc views are whitelisted; "
+        "panel write actions are limited to workspace whitelist add/remove, Kill Switch "
+        "(set_paused_writes), and bridge refresh, and require a single-use confirmation_nonce "
+        "from prepare_action plus panel_confirmed=true after a second UI confirmation. "
+        "valve, consent, force and other bypass keys are rejected."
+    ),
+    meta={"ui": {"visibility": ["app"]}},
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def advisor_app_action(
+    action: str = "snapshot",
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    action_name = str(action or "snapshot").strip()
+    if (
+        action_name not in _APP_READ_ACTIONS
+        and action_name not in _APP_PANEL_ACTIONS
+        and action_name not in _APP_WRITE_ACTIONS
+    ):
+        return {
+            "ok": False,
+            "error": "APP_ACTION_NOT_ALLOWED",
+            "message": f"action '{action_name}' is not allowed from the MCP App panel",
+        }
+    if params is not None and not isinstance(params, dict):
+        return {
+            "ok": False,
+            "error": "INVALID_REQUEST",
+            "message": "params must be a JSON object",
+        }
+    clean_params = dict(params or {})
+    if _contains_forbidden_app_key(clean_params):
+        return {
+            "ok": False,
+            "error": "APP_ACTION_FORBIDDEN_KEY",
+            "message": "valve or consent keys are not accepted from the MCP App panel",
+        }
+    if action_name == "snapshot":
+        return _strip_app_secrets(
+            _build_panel_snapshot(
+                workspace_path=clean_params.get("workspace_path"),
+                advisor_session_id=clean_params.get("advisor_session_id"),
+            )
+        )
+    if action_name in _APP_PANEL_ACTIONS or action_name in _APP_WRITE_ACTIONS:
+        if action_name in _APP_WRITE_ACTIONS:
+            nonce = clean_params.get("confirmation_nonce")
+            if (
+                clean_params.get("panel_confirmed") is not True
+                or not isinstance(nonce, str)
+                or not nonce.strip()
+            ):
+                return {
+                    "ok": False,
+                    "error": "PANEL_CONFIRMATION_REQUIRED",
+                    "message": (
+                        "panel write actions require explicit UI confirmation "
+                        "(panel_confirmed=true) and a single-use confirmation_nonce "
+                        "from prepare_action"
+                    ),
+                }
+        return _strip_app_secrets(
+            _safe_call("panel_action", {"action": action_name, "params": clean_params})
+        )
+    payload: dict[str, Any] = {
+        "action": action_name,
+        "category": "auto",
+        "params": clean_params,
+    }
+    for key in ("workspace_path", "advisor_session_id", "ag_session_id", "session_id"):
+        value = clean_params.get(key)
+        if isinstance(value, str) and value.strip() and key not in payload:
+            payload[key] = value.strip()
+    return _strip_app_secrets(_safe_call("advisor_control", payload))
+
+
+@server.tool(
+    name="propose_ag_directive",
+    description=(
+        "Gemini lead mode (collab_mode=gemini_lead): propose a task_packet directive for the local "
+        "manager queue. Always stored as PENDING_LOCAL_CONFIRMATION until the local user confirms it "
+        "in the overlay; never accepts confirmation/status/lifecycle fields. Blocked by Kill Switch "
+        "(403 WRITE_PAUSED) and rejected when there is no active gemini_lead scope for the "
+        "workspace/session; Solo/Hub-offline are enforced when entering Gemini lead mode."
+    ),
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def propose_ag_directive(
+    workspace_path: str,
+    objective: str,
+    acceptance_criteria: list[str] | None = None,
+    permission_mode: str = "plan",
+    write_domain: str = ".",
+    allowed_paths: list[str] | None = None,
+    advisor_session_id: str | None = None,
+    ag_session_id: str | None = None,
+    snapshot_hash: str = "",
+    chain_id: str = "",
+    hop_count: int = 1,
+    max_hops: int = 3,
+    budget: dict[str, Any] | None = None,
+    ttl_seconds: int = 600,
+    kind: str = "task_packet",
+    target_driver: str = "api_agent",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": "propose_ag_directive",
+        "workspace_path": workspace_path,
+        "objective": objective,
+        "acceptance_criteria": acceptance_criteria,
+        "permission_mode": permission_mode,
+        "write_domain": write_domain,
+        "allowed_paths": allowed_paths,
+        "advisor_session_id": advisor_session_id or "",
+        "ag_session_id": ag_session_id or "",
+        "snapshot_hash": snapshot_hash,
+        "chain_id": chain_id,
+        "hop_count": hop_count,
+        "max_hops": max_hops,
+        "budget": budget if budget is not None else {},
+        "ttl_seconds": ttl_seconds,
+        "kind": kind,
+        "target_driver": target_driver,
+    }
+    return _strip_app_secrets(
+        _safe_call("advisor_directive_op", payload), workspace_paths=[workspace_path]
+    )
+
+
+@server.tool(
+    name="get_boss_facts",
+    description=(
+        "Read the latest redacted BossFactsV1 pushed by the local Hub (read-only, TTL-bound) before "
+        "proposing directives in Gemini lead mode."
+    ),
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def get_boss_facts(
+    workspace_path: str | None = None,
+    workspace_id: str | None = None,
+    advisor_session_id: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"action": "get_boss_facts"}
+    if workspace_path is not None:
+        payload["workspace_path"] = workspace_path
+    if workspace_id is not None:
+        payload["workspace_id"] = workspace_id
+    if advisor_session_id is not None:
+        payload["advisor_session_id"] = advisor_session_id
+    ws_roots = [workspace_path] if isinstance(workspace_path, str) and workspace_path.strip() else []
+    return _strip_app_secrets(_safe_call("advisor_directive_op", payload), workspace_paths=ws_roots)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from daemon.contracts import (
     normalize_auto_submit_mode,
 )
 from daemon.db import RecordNotFoundError, utc_now_iso
+from daemon.project_context import extract_submitted_files_from_manifest
 
 ACTIVE_UNSUBMITTED_STATES: tuple[str, ...] = (
     HandoffState.PENDING_DEBOUNCE.value,
@@ -686,6 +687,7 @@ class AutoHandoffManager:
             execution_id=str(task["execution_id"]),
             event_id=str(task["event_id"]),
             memories=memories,
+            file_manifest=extract_submitted_files_from_manifest(task.get("input_manifest_json")),
         )
 
     def prewarm_package(
@@ -1382,6 +1384,16 @@ class AutoHandoffManager:
             "submit_confirmation",
             "submitted_at_ms",
             "injected_at_ms",
+            "model",
+            "thinking",
+            "actual_model",
+            "actual_thinking",
+            "target_model",
+            "target_thinking",
+            "model_auto_promoted",
+            "model_policy_reason",
+            "auto_new_model",
+            "model_enforce_failed",
         ):
             if optional_key in payload and payload.get(optional_key) is not None:
                 ack[optional_key] = payload.get(optional_key)

@@ -282,29 +282,48 @@ class Database:
                 continue
             lines.append(line)
         statements = [part.strip() for part in "\n".join(lines).split(";") if part.strip()]
-        self._conn.execute("BEGIN")
+        fk_off = any(
+            re.match(r"(?is)^PRAGMA\s+foreign_keys\s*=\s*OFF$", s) for s in statements
+        )
+        fk_on = any(
+            re.match(r"(?is)^PRAGMA\s+foreign_keys\s*=\s*ON$", s) for s in statements
+        )
+        if fk_off:
+            # Foreign-key enforcement cannot be toggled inside a transaction in SQLite;
+            # table-rebuild migrations (e.g. 011 sessions CHECK update) need it off first.
+            self._conn.execute("PRAGMA foreign_keys = OFF")
         try:
-            for statement in statements:
-                alter_match = re.match(
-                    r"(?is)^ALTER\s+TABLE\s+[\"`\[]?([A-Za-z0-9_]+)[\"`\]]?\s+ADD\s+COLUMN\s+[\"`\[]?([A-Za-z0-9_]+)",
-                    statement,
-                )
-                if alter_match:
-                    table_name, column_name = alter_match.groups()
-                    existing = {
-                        row[1]
-                        for row in self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-                    }
-                    if column_name in existing:
+            self._conn.execute("BEGIN")
+            try:
+                for statement in statements:
+                    if re.match(r"(?is)^PRAGMA\s+foreign_keys\s*=", statement):
                         continue
-                if re.match(r"(?is)^PRAGMA\s+user_version\s*=", statement):
-                    continue
-                self._conn.execute(statement)
-            self._conn.execute(f"PRAGMA user_version = {version}")
-            self._conn.commit()
-        except sqlite3.Error:
-            self._conn.rollback()
-            raise
+                    alter_match = re.match(
+                        r"(?is)^ALTER\s+TABLE\s+[\"`\[]?([A-Za-z0-9_]+)[\"`\]]?\s+ADD\s+COLUMN\s+[\"`\[]?([A-Za-z0-9_]+)",
+                        statement,
+                    )
+                    if alter_match:
+                        table_name, column_name = alter_match.groups()
+                        existing = {
+                            row[1]
+                            for row in self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+                        }
+                        if column_name in existing:
+                            continue
+                    if re.match(r"(?is)^PRAGMA\s+user_version\s*=", statement):
+                        continue
+                    self._conn.execute(statement)
+                self._conn.execute(f"PRAGMA user_version = {version}")
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()
+                raise
+        finally:
+            if fk_off or fk_on:
+                try:
+                    self._conn.execute("PRAGMA foreign_keys = ON")
+                except sqlite3.Error:
+                    pass
 
     def _post_migration_backfill_locked(self, version: int) -> None:
         """R16: backfill per-session nonce/chat-id binding fields idempotently."""
@@ -458,7 +477,7 @@ class Database:
         pref_model_val = _optional_str(preferred_model, "preferred_model")
         pref_thinking_val = _optional_str(preferred_thinking, "preferred_thinking")
         history_epoch_val = _require_int(history_epoch, "history_epoch", minimum=1)
-        if collab_mode not in ("daily", "deep"):
+        if collab_mode not in ("daily", "deep", "gemini_lead"):
             raise ValueError(f"invalid collab_mode: {collab_mode!r}")
         collab_mode_val = str(collab_mode)
         active_loop_val = _optional_str(active_loop_id, "active_loop_id")
@@ -603,7 +622,7 @@ class Database:
             elif key in ("preferred_model", "preferred_thinking"):
                 value = _optional_str(value, key)
             elif key == "collab_mode":
-                if value not in ("daily", "deep"):
+                if value not in ("daily", "deep", "gemini_lead"):
                     raise ValueError(f"invalid collab_mode: {value!r}")
             elif key == "active_loop_id":
                 value = _optional_str(value, key)

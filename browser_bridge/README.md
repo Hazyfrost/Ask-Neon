@@ -1,6 +1,6 @@
 # Antigravity Advisor · Gemini PWA 伴生扩展（MV3）
 
-该扩展是浏览器侧伴生组件：连接本机 Daemon 的 **127.0.0.1:28799**（不接触公网 `28800`，不读取 SQLite / 磁盘），并与 Antigravity 内嵌悬浮层配合。默认模式为 `dialog_shell_mode: "overlay_proxy"`（由 Antigravity 内嵌悬浮层承载主要 UI，扩展负责 Gemini PWA 桥接）；可选 `pwa_shell`（在 Gemini 页面内注入页内对话壳与工具栏）或 `embedded_legacy`（仅使用内嵌悬浮层）。
+该扩展是浏览器侧伴生组件：连接本机 Daemon 的 **127.0.0.1:28799**（不接触公网 `28800`，不读取 SQLite / 磁盘），并与 Antigravity 内嵌悬浮层配合。默认启用 **PWA Shell 对话壳模式**（`dialog_shell_mode: "pwa_shell"`），可在 Gemini PWA 页面内直接承载 Advisor 工具栏与操作卡片；回退模式为 `embedded_legacy`（仅使用 Antigravity 渲染进程内嵌悬浮层）。
 
 ## 功能
 
@@ -40,7 +40,7 @@ PWA Shell 在 Gemini 页面内注入 **closed shadow DOM** 宿主 `#ag-advisor-s
 
 | 键 | 取值 / 默认 | 说明 |
 | --- | --- | --- |
-| `dialog_shell_mode` | `"overlay_proxy"`（默认）/ `"pwa_shell"` / `"embedded_legacy"` | 对话壳/悬浮层载体模式 |
+| `dialog_shell_mode` | `"pwa_shell"`（默认）/ `"embedded_legacy"` | 对话壳载体模式 |
 | `shell_dock_mode` | `"popover"`（默认）/ `"dock_right"` | 壳停靠方式 |
 | `shell_topmost` | `true` | 窗口置顶 |
 | `shell_focus_css` | `true` | 启用 focused 皮肤（hydration 失败自动回退 minimal） |
@@ -51,7 +51,7 @@ PWA Shell 在 Gemini 页面内注入 **closed shadow DOM** 宿主 `#ag-advisor-s
 
 ## 安装（Chrome / Edge）
 
-1. 确认本机 Daemon 已启动：`python scripts/start_advisor.py --config "$HOME/.ag-advisor/config.json"`（监听 28799）。
+1. 确认本机 Daemon 已启动：`python scripts/start_advisor.py --config config.json`（监听 28799）。
 2. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），打开右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择本目录 `browser_bridge/`。
 4. 用同一浏览器（建议使用专门的 Gemini PWA 窗口/Profile）打开 <https://gemini.google.com/app> 并登录。
@@ -62,8 +62,9 @@ PWA Shell 在 Gemini 页面内注入 **closed shadow DOM** 宿主 `#ag-advisor-s
 ## 更新与排障
 
 - **仅扩展改动**：打开 `chrome://extensions` 点击本扩展的「重新加载」，再刷新已打开的 Gemini PWA 标签页。
-- **Python / Daemon 改动**：重启 Daemon（`python scripts/start_advisor.py --config "$HOME/.ag-advisor/config.json"`），随后刷新 Gemini PWA 标签页重新握手。
+- **Python / Daemon 改动**：重启 Daemon（`python scripts/start_advisor.py --config config.json`），随后刷新 Gemini PWA 标签页重新握手。
 - **回退到 `embedded_legacy`**：在 `config.json` 中将 `dialog_shell_mode` 设为 `"embedded_legacy"` 并重启 Daemon；或断开伴生扩展连接（关闭/重载扩展、关闭 Gemini 标签页），页内壳与工具栏随即消失，由 Antigravity 内嵌悬浮层接管。
+- **说明**：`scripts/probe_pwa_shell.py` 是未纳入版本跟踪的开发调试探针，不属于运行时或提交面，请勿删除，也无需随扩展分发。
 
 ## 注意
 

@@ -32,13 +32,19 @@ from daemon.attachments import (
     validate_attachment_meta,
 )
 from daemon.auto_handoff import handoff_summary
-from daemon.config import WorkspaceNotAllowedError
+from daemon.config import WorkspaceNotAllowedError, compute_workspace_id
 from daemon.contracts import PROTOCOL_VERSION
 from daemon.loop_orchestrator import (
     AGENT_LOOP_READ_ACTIONS,
     AGENT_LOOP_WRITE_ACTIONS,
     AGENT_LOOP_WRITE_ALIASES,
     LoopError,
+)
+from daemon.project_context import (
+    ProjectContextError,
+    collect_submitted_files,
+    load_file_index,
+    normalize_file_manifest,
 )
 from daemon.redactor import redact_secrets, redact_value
 from daemon.tunnel_manager import TunnelError, TunnelNotInstalledError
@@ -55,6 +61,7 @@ _COMMON_CONTEXT_KEYS = (
     "expected_version",
     "expected_snapshot_hash",
     "session_id",
+    "file_manifest",
 )
 _META_KEYS = frozenset(
     {
@@ -126,6 +133,9 @@ _LOOP_WRITE_ALLOWED_KEYS = frozenset(
         "reviewer_provider",
         "review_id",
         "decision",
+        "decision_id",
+        "option_id",
+        "client_action_id",
     }
 )
 _LOOP_READ_ALLOWED_KEYS = frozenset(
@@ -328,6 +338,10 @@ _AGENT_LOCAL_ONLY_OTHER_ACTIONS = frozenset(
         "decide_plan_review",
         "plan_review_decide",
         "plan_graph_override",
+        "workspaces_add",
+        "add_workspace",
+        "workspace_add_current",
+        "add_current_workspace",
     }
 )
 
@@ -443,6 +457,21 @@ class AgentControl:
         ctx.pop("category", None)
         ctx.pop("params", None)
 
+        # R31: authorizing auto-recommended execution is strictly local-UI-only.
+        if action_raw in (
+            "authorize_decision_auto_recommended",
+            "authorize_decision_auto_recommend",
+            "decision_auto_recommended",
+            "auto_recommend_decision",
+        ):
+            raise AgentControlError(
+                403,
+                "DECISION_AUTO_LOCAL_ONLY",
+                "authorizing auto-recommended execution for a decision point is local-UI-only; "
+                "remote agents/MCP cannot call it",
+                allowed_actions=list(AGENT_LOOP_WRITE_ACTIONS),
+            )
+
         # Route loop read / write operations (or auto-detect by action name).
         if category == "loop_read":
             if action_raw not in AGENT_LOOP_READ_ACTIONS:
@@ -525,6 +554,7 @@ class AgentControl:
                 unexpected_keys=unknown,
                 allowed_actions=list(AGENT_LOOP_WRITE_ACTIONS),
             )
+        self._enforce_fact_gate(action, ctx)
         orch = self.daemon.loop_orchestrator
         kwargs = {key: ctx.get(key) for key in _LOOP_WRITE_ALLOWED_KEYS if key in ctx}
         kwargs["agent_surface"] = True
@@ -650,10 +680,11 @@ class AgentControl:
         *,
         sid: str | None = None,
         detail: Mapping[str, Any] | None = None,
+        workspace_id: str | None = None,
     ) -> None:
         try:
             self.daemon.log(
-                self.daemon._audit_workspace_id(),
+                workspace_id or self.daemon._audit_workspace_id(),
                 "auth_event",
                 f"agent control: {action}"[:160],
                 redact_value(
@@ -667,6 +698,41 @@ class AgentControl:
             )
         except Exception:
             pass
+
+    def _enforce_fact_gate(self, action: str, ctx: Mapping[str, Any]) -> None:
+        gate_service = getattr(self.daemon, "fact_gate", None)
+        if gate_service is None or not hasattr(gate_service, "get_blocking_gate"):
+            return
+        session = self._resolve_session(ctx, required=False)
+        raw_ws = ctx.get("workspace_path") or (session or {}).get("workspace_path")
+        if not isinstance(raw_ws, str) or not raw_ws.strip():
+            return
+        try:
+            workspace_id = compute_workspace_id(raw_ws.strip())
+        except Exception:
+            return
+        sid = (
+            (session or {}).get("advisor_session_id")
+            or ctx.get("advisor_session_id")
+            or None
+        )
+        gate = gate_service.get_blocking_gate(workspace_id, sid)
+        if not gate:
+            return
+        raise AgentControlError(
+            409,
+            "FACT_CORRECTION_BLOCKED",
+            "implementation/approval is blocked until Gemini confirms the structured fact-correction report "
+            "and submits a revised conflict-free plan",
+            action=action,
+            gate_id=gate.get("gate_id"),
+            status=gate.get("status"),
+            workspace_id=workspace_id,
+            advisor_session_id=sid,
+            items=list(gate.get("items") or []),
+            report_text=gate.get("report_text") or "",
+            prompt_text=gate.get("prompt_text") or "",
+        )
 
     def _queue_payload(self) -> dict[str, Any]:
         daemon = self.daemon
@@ -1362,6 +1428,41 @@ class AgentControl:
                 "UPLOAD_DEGRADED",
                 "large-file proxy upload is unavailable; open the browser window to attach directly",
             )
+        relative_path = resolved.relative_to(root_resolved).as_posix()
+        uploaded_at = str(ctx.get("uploaded_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        try:
+            raw_manifest = ctx.get("file_manifest")
+            if raw_manifest is not None:
+                explicit_manifest = normalize_file_manifest(
+                    raw_manifest, workspace_root=root_resolved
+                )
+            else:
+                explicit_manifest = []
+            submitted_manifest = collect_submitted_files(
+                root_resolved,
+                file_manifest=explicit_manifest,
+                attachments=[
+                    {
+                        "path": relative_path,
+                        "name": clean_name,
+                        "role": ctx.get("role"),
+                        "key_exports": ctx.get("key_exports"),
+                        "uploaded_at": uploaded_at,
+                    }
+                ],
+                uploaded_at=uploaded_at,
+                file_index=load_file_index(root_resolved),
+            )
+        except ProjectContextError as exc:
+            raise AgentControlError(400, exc.code, exc.message) from exc
+        current_entry = next(
+            (
+                item
+                for item in submitted_manifest
+                if str(item.get("path") or "").casefold() == relative_path.casefold()
+            ),
+            submitted_manifest[0] if submitted_manifest else {},
+        )
         final: dict[str, Any] | None = None
         for index, chunk in enumerate(chunks):
             ack = self._overlay_command(
@@ -1377,22 +1478,42 @@ class AgentControl:
                     "chunk_total": len(chunks),
                     "data_b64": chunk,
                     "mode": "inline",
+                    "relative_path": relative_path,
+                    "file_manifest": submitted_manifest,
                 },
             )
-            if not isinstance(ack, dict) or not ack.get("ok"):
-                return ack if isinstance(ack, dict) else {"ok": False, "error": "UPLOAD_FAILED"}
+            if not isinstance(ack, dict):
+                final = {"ok": False, "error": "UPLOAD_FAILED"}
+                break
             final = ack
+            if not ack.get("ok"):
+                break
         out = final or {"ok": False, "error": "UPLOAD_FAILED"}
+        if isinstance(out, dict):
+            out = dict(out)
+            out.setdefault("relative_path", relative_path)
+            out.setdefault("role", current_entry.get("role") or "unannotated")
+            out.setdefault("file_manifest", submitted_manifest)
+        try:
+            workspace_id = compute_workspace_id(str(root_resolved))
+        except Exception:
+            workspace_id = None
         self._audit(
             "upload_attachment",
             sid=sid,
+            workspace_id=workspace_id,
             detail={
                 "path": str(resolved),
+                "relative_path": relative_path,
                 "name": clean_name,
+                "role": current_entry.get("role") or "unannotated",
+                "key_exports": current_entry.get("key_exports"),
+                "uploaded_at": uploaded_at,
+                "file_manifest": submitted_manifest,
                 "mime": clean_mime,
                 "size_bytes": declared_size,
                 "chunks": len(chunks),
-                "redacted": out.get("redacted"),
+                "redacted": out.get("redacted") if isinstance(out, dict) else None,
             },
         )
         return out

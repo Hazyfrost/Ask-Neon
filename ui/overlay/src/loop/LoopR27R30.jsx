@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { formatPendingElapsed } from "./action_feedback.mjs";
 
 // R27 / R28 / R29 / R30 overlay UI sections.
 // Kept in a dedicated module so the existing R24 primary-action card stays
@@ -39,17 +40,31 @@ export function LoopR28FeedbackBar({
   feedback = null,
   history = [],
   pendingCount = 0,
+  pendingActions = [],
   onRetry,
   onDismiss,
   onRefresh,
 }) {
   const rows = Array.isArray(history) ? history.slice(0, 20) : [];
   const fb = feedback && typeof feedback === "object" ? feedback : null;
-  if (!fb && rows.length === 0 && !pendingCount) return null;
   const status = fb ? String(fb.status || (fb.ok ? "success" : "failed")) : "idle";
   const isPending = status === "pending" || pendingCount > 0;
+  const [elapsedNow, setElapsedNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isPending) return undefined;
+    setElapsedNow(Date.now());
+    const timer = setInterval(() => setElapsedNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [isPending, pendingCount, fb?.client_action_id, fb?.status]);
+  if (!fb && rows.length === 0 && !pendingCount) return null;
   const tone = isPending ? "pending" : status === "success" ? "success" : status === "timeout" ? "timeout" : "failed";
   const canRetry = Boolean(fb && fb.retryable && !isPending && onRetry);
+  const elapsedSource = Array.isArray(pendingActions) && pendingActions.length
+    ? pendingActions
+    : status === "pending" && fb?.updated_at
+      ? [{ created_at: fb.updated_at }]
+      : [];
+  const elapsedText = isPending ? formatPendingElapsed(elapsedSource, elapsedNow) : "";
   return (
     <section
       className={`r28-feedback-bar r28-feedback-${tone}`}
@@ -69,6 +84,11 @@ export function LoopR28FeedbackBar({
           <span className="r28-feedback-chip" data-r28-feedback-phase="true">阶段 {fb.phase_id}</span>
         ) : null}
         {pendingCount > 0 ? <span className="r28-feedback-chip">进行中 {pendingCount}</span> : null}
+        {elapsedText ? (
+          <span className="r28-feedback-chip r28-feedback-elapsed" data-r28-feedback-elapsed="true">
+            {elapsedText}
+          </span>
+        ) : null}
         {fb?.updated_at ? <span className="r28-feedback-time">{formatShortTime(fb.updated_at)}</span> : null}
       </div>
       {fb ? (
@@ -404,6 +424,11 @@ export function LoopR29PlanGraphPanel({
     Number(view?.suppressed_nodes ?? view?.hidden_count ?? view?.collapsed_count ?? summary?.suppressed_nodes ?? summary?.hidden_count ?? 0) || 0;
   const totalNodes = Number(view?.total_nodes ?? summary?.total_nodes ?? nodes.length) || nodes.length;
   const structHash = String(planGraph?.struct_hash || planGraph?.structural_hash || "");
+  const decisionOverview =
+    view?.decision_points && typeof view.decision_points === "object" ? view.decision_points : {};
+  const decisionItems = Array.isArray(decisionOverview.items) ? decisionOverview.items : [];
+  const decisionPending = Number(view?.pending_decision_count ?? decisionOverview.pending_count ?? 0) || 0;
+  const decisionDecided = Number(decisionOverview.decided_count ?? 0) || 0;
 
   const send = (action, extra) => {
     if (typeof onCommand !== "function") return;
@@ -528,6 +553,27 @@ export function LoopR29PlanGraphPanel({
       {disabled ? (
         <div className="r24-warning-box" data-r29-fail-open="true">
           计划图已关闭或暂不可用（fail-open，不影响主流程）{reason ? `：${reason}` : ""}
+        </div>
+      ) : null}
+      {decisionPending > 0 || decisionDecided > 0 ? (
+        <div
+          className="r31-plan-graph-decisions"
+          data-r31-plan-graph-decisions="true"
+          data-decision-pending-count={decisionPending}
+          style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", padding: "2px 6px" }}
+        >
+          <span className="r24-chip r24-chip-warn">待决策 {decisionPending}</span>
+          <span className="r24-chip r24-chip-ok">已决策 {decisionDecided}</span>
+          {decisionItems.slice(0, 4).map((d) => (
+            <span
+              key={String(d?.decision_id || "")}
+              className={`r24-chip ${d?.pending ? "r24-chip-warn" : "r24-chip-ok"}`}
+              data-plan-decision-id={String(d?.decision_id || "")}
+              data-plan-decision-status={String(d?.status || "")}
+            >
+              {String(d?.title || d?.decision_id || "")} · {d?.pending ? "待确认" : "已决策"}
+            </span>
+          ))}
         </div>
       ) : null}
       <div className="r29-toolbar">

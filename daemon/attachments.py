@@ -206,6 +206,7 @@ def append_upload_chunk(
     chunk_index: Any,
     chunk_total: Any,
     data_b64: Any,
+    file_manifest: Any = None,
     now: float | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Validate and buffer one base64 chunk.
@@ -245,6 +246,8 @@ def append_upload_chunk(
             "created_at": ts,
             "updated_at": ts,
         }
+        if file_manifest is not None:
+            entry["file_manifest"] = file_manifest
         buffers[key] = entry
     else:
         if (
@@ -255,6 +258,8 @@ def append_upload_chunk(
         ):
             buffers.pop(key, None)
             raise AttachmentError("UPLOAD_META_MISMATCH", "附件分片元数据不一致")
+        if file_manifest is not None and "file_manifest" not in entry:
+            entry["file_manifest"] = file_manifest
         entry["updated_at"] = ts
     chunks: dict[int, str] = entry["chunks"]
     chunks[index] = data_b64
@@ -277,7 +282,7 @@ def append_upload_chunk(
     if len(raw) != declared_size:
         raise AttachmentError("INVALID_UPLOAD_SIZE", "附件实际大小与声明不一致")
     redacted_raw, redacted_flag = _redact_text_payload(raw, clean_mime, clean_name)
-    return True, {
+    assembled: dict[str, Any] = {
         "upload_id": clean_upload_id,
         "name": clean_name,
         "mime": clean_mime,
@@ -288,3 +293,6 @@ def append_upload_chunk(
         "chunk_total": 1,
         "redacted": redacted_flag,
     }
+    if entry.get("file_manifest") is not None:
+        assembled["file_manifest"] = entry["file_manifest"]
+    return True, assembled

@@ -1856,3 +1856,205 @@ def stable_error_signature(code: str, message: str = "") -> str:
     cleaned = re.sub(r"\b\d+\b", "N", cleaned)
     raw = f"{code}:{cleaned[:240]}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _is_test_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lower()
+    name = Path(norm).name
+    if norm.startswith("tests/") or "/tests/" in norm:
+        return True
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+    if ".test." in name or ".spec." in name or name.endswith("_test.mjs") or name.endswith("_test.js"):
+        return True
+    return False
+
+
+def run_deterministic_pre_gate(
+    ws_root: str | os.PathLike[str],
+    changed_files: Sequence[str] | None = None,
+    *,
+    timeout_s: int = 120,
+    cancel_event: Any = None,
+    runner: Callable[[list[str], str, int], Any] | None = None,
+    tool_lookup: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
+    """Run local zero-token deterministic checks before invoking LLM review."""
+
+    root = Path(ws_root).expanduser().resolve()
+    lookup = tool_lookup or shutil.which
+    files: list[str] = []
+    seen: set[str] = set()
+    for raw in changed_files or []:
+        rel = _norm_rel(raw)
+        if rel and rel not in seen:
+            seen.add(rel)
+            files.append(rel)
+    existing_files = [rel for rel in files if (root / rel).is_file()]
+    py_files = [rel for rel in existing_files if Path(rel).suffix.lower() == ".py"]
+    js_files = [rel for rel in existing_files if Path(rel).suffix.lower() in (".js", ".jsx", ".mjs", ".cjs")]
+    ts_files = [rel for rel in existing_files if Path(rel).suffix.lower() in (".ts", ".tsx")]
+    js_ts_files = js_files + ts_files
+
+    checks: list[dict[str, Any]] = []
+
+    def add_skipped(name: str, tool: str, status: str, argv: list[str] | None = None, detail: str = "") -> None:
+        checks.append(
+            {
+                "name": name,
+                "tool": tool,
+                "argv": list(argv or []),
+                "status": status,
+                "exit_code": None,
+                "output": detail,
+                "duration_ms": 0,
+            }
+        )
+
+    def run_check(name: str, tool: str, argv: list[str]) -> None:
+        started = time.perf_counter()
+        try:
+            raw = _run_l3_command(
+                argv,
+                root,
+                int(timeout_s),
+                cancel_event=cancel_event,
+                runner=runner,
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "name": name,
+                    "tool": tool,
+                    "argv": list(argv),
+                    "status": "failed",
+                    "exit_code": -1,
+                    "output": _clip_redacted_log(str(exc), 1200),
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                }
+            )
+            return
+        exit_code = int(raw.get("exit_code", -1))
+        timed_out = bool(raw.get("timed_out"))
+        combined = "\n".join(
+            part for part in (str(raw.get("stdout") or ""), str(raw.get("stderr") or "")) if part.strip()
+        )
+        status = "passed" if (exit_code == 0 and not timed_out) else "failed"
+        checks.append(
+            {
+                "name": name,
+                "tool": tool,
+                "argv": list(argv),
+                "status": status,
+                "exit_code": exit_code,
+                "output": _clip_redacted_log(combined, 1200),
+                "duration_ms": int(raw.get("duration_ms") or (time.perf_counter() - started) * 1000),
+                "timed_out": timed_out,
+            }
+        )
+
+    # git diff --check
+    git_path = lookup("git")
+    if not (root / ".git").exists():
+        add_skipped("git_diff_check", "git", "skipped_not_git_repo", detail="workspace is not a git repository")
+    elif not git_path:
+        add_skipped("git_diff_check", "git", "skipped_tool_missing", ["git", "diff", "--check"])
+    else:
+        run_check("git_diff_check", "git", [git_path, "diff", "--check"])
+
+    # Python static checks.
+    if py_files:
+        ruff_path = lookup("ruff")
+        if ruff_path:
+            run_check("ruff", "ruff", [ruff_path, "check", *py_files])
+        else:
+            add_skipped("ruff", "ruff", "skipped_tool_missing", ["ruff", "check", *py_files])
+        mypy_path = lookup("mypy")
+        if mypy_path:
+            run_check("mypy", "mypy", [mypy_path, *py_files])
+        else:
+            add_skipped("mypy", "mypy", "skipped_tool_missing", ["mypy", *py_files])
+    else:
+        add_skipped("ruff", "ruff", "skipped_no_targets")
+        add_skipped("mypy", "mypy", "skipped_no_targets")
+
+    # JS/TS static checks.
+    if js_files:
+        eslint_path = lookup("eslint")
+        if eslint_path:
+            run_check("eslint", "eslint", [eslint_path, *js_files])
+        else:
+            add_skipped("eslint", "eslint", "skipped_tool_missing", ["eslint", *js_files])
+    else:
+        add_skipped("eslint", "eslint", "skipped_no_targets")
+
+    if ts_files:
+        tsc_path = lookup("tsc")
+        if not (root / "tsconfig.json").exists():
+            add_skipped("tsc", "tsc", "skipped_no_tsconfig", detail="tsconfig.json not found")
+        elif tsc_path:
+            run_check("tsc", "tsc", [tsc_path, "--noEmit"])
+        else:
+            add_skipped("tsc", "tsc", "skipped_tool_missing", ["tsc", "--noEmit"])
+    else:
+        add_skipped("tsc", "tsc", "skipped_no_targets")
+
+    # Related pytest targets: changed test files plus obvious tests/test_<stem>.py.
+    pytest_targets: list[str] = []
+    for rel in files:
+        suffix = Path(rel).suffix.lower()
+        if suffix == ".py":
+            if _is_test_path(rel) and (root / rel).is_file() and rel not in pytest_targets:
+                pytest_targets.append(rel)
+            else:
+                stem = Path(rel).stem
+                candidate = f"tests/test_{stem}.py"
+                if (root / candidate).is_file() and candidate not in pytest_targets:
+                    pytest_targets.append(candidate)
+    if pytest_targets:
+        run_check(
+            "related_pytest",
+            "pytest",
+            [sys.executable, "-m", "pytest", "-q", *pytest_targets],
+        )
+    else:
+        add_skipped("related_pytest", "pytest", "skipped_no_targets")
+
+    node_targets: list[str] = []
+    for rel in files:
+        if Path(rel).suffix.lower() in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+            if _is_test_path(rel) and (root / rel).is_file() and rel not in node_targets:
+                node_targets.append(rel)
+    node_path = lookup("node")
+    if node_targets and node_path:
+        run_check("related_node_test", "node", [node_path, "--test", *node_targets])
+    elif node_targets and not node_path:
+        add_skipped("related_node_test", "node", "skipped_tool_missing", ["node", "--test", *node_targets])
+    else:
+        add_skipped("related_node_test", "node", "skipped_no_targets")
+
+    failed_checks = [str(check["name"]) for check in checks if check.get("status") == "failed"]
+    ran_checks = [str(check["name"]) for check in checks if check.get("status") == "passed"]
+    ok = not failed_checks
+    return {
+        "ok": ok,
+        "status": "PASS" if ok else "PRE_GATE_FAILED",
+        "reason_code": None if ok else "PRE_GATE_FAILED",
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "ran_checks": ran_checks,
+        "skipped_checks": [
+            str(check["name"])
+            for check in checks
+            if str(check.get("status") or "").startswith("skipped_")
+        ],
+        "changed_files": files,
+        "summary": {
+            "total": len(checks),
+            "passed": len(ran_checks),
+            "failed": len(failed_checks),
+            "skipped": sum(
+                1 for check in checks if str(check.get("status") or "").startswith("skipped_")
+            ),
+        },
+    }

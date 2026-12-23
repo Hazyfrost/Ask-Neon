@@ -1,0 +1,11 @@
+{
+  "gemini-advisor-autostart": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python \"..\\..\\scripts\\advisor_autostart.py\" --hook",
+        "timeout": 5
+      }
+    ]
+  }
+}
