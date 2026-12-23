@@ -2050,5 +2050,3 @@ class LoopStore:
         return self.get_decision_point(
             str(loop_run_id), str(decision_id), roadmap_version=int(roadmap_version)
         ) or {}
-
-
