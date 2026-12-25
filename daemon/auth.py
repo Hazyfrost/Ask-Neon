@@ -29,6 +29,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from daemon.proc_utils import hidden_subprocess_kwargs
+
 PROTOCOL_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
 WS_AUTH_TIMEOUT_SECONDS = 2.0
@@ -135,9 +137,7 @@ def _default_icacls_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         "errors": "replace",
         "timeout": 15,
     }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, **kwargs)
+    return subprocess.run(cmd, **kwargs, **hidden_subprocess_kwargs())
 
 
 def secure_runtime_file(

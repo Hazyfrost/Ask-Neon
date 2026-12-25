@@ -355,6 +355,7 @@ class RemoteAuthManager:
         self._codes: dict[str, AuthCodeRecord] = {}
         self._access_tokens: dict[str, AccessTokenRecord] = {}
         self._refresh_tokens: dict[str, RefreshTokenRecord] = {}
+        self._register_timestamps: list[float] = []
         self._load_state_locked()
 
     # ------------------------------------------------------------------
@@ -694,6 +695,32 @@ class RemoteAuthManager:
             created_at=int(now),
         )
         with self._lock:
+            reg_window_s = float(getattr(self, "REGISTER_RATE_WINDOW_S", 60.0))
+            reg_max = int(getattr(self, "REGISTER_RATE_MAX", 30))
+            max_clients = int(getattr(self, "MAX_REGISTERED_CLIENTS", 128))
+            self._register_timestamps = [
+                ts for ts in self._register_timestamps if now - ts < reg_window_s
+            ]
+            if len(self._register_timestamps) >= reg_max:
+                raise OAuthError(
+                    "too_many_requests",
+                    "client registration rate limit exceeded",
+                    status_code=429,
+                )
+            self._register_timestamps.append(now)
+            if len(self._clients) >= max_clients:
+                active_client_ids = {
+                    rec.client_id for rec in self._access_tokens.values()
+                } | {
+                    rec.client_id for rec in self._refresh_tokens.values()
+                }
+                evict_candidates = sorted(
+                    self._clients.values(),
+                    key=lambda c: (c.client_id in active_client_ids, c.created_at),
+                )
+                overflow = len(self._clients) - max_clients + 1
+                for old_client in evict_candidates[:overflow]:
+                    self._clients.pop(old_client.client_id, None)
             self._clients[client_id] = client
             self._persist_locked()
         self._audit(

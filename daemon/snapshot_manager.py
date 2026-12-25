@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from daemon.config import AdvisorConfig, WorkspaceNotAllowedError, compute_workspace_id, is_path_within
+from daemon.proc_utils import git_hidden_env, hidden_subprocess_kwargs
 
 
 class SnapshotError(RuntimeError):
@@ -35,6 +36,27 @@ class PathEscapeError(SnapshotError):
 
 class SymlinkEscapeError(PathEscapeError):
     """Raised when a symlink points outside the allowed workspace."""
+
+
+class BinaryFileError(SnapshotError):
+    """Raised when read_workspace_file is asked to read a binary file."""
+
+
+class FileTooLargeError(SnapshotError):
+    """Raised when a workspace file exceeds the remote-read size cap."""
+
+
+class ReadOutputTooLargeError(SnapshotError):
+    """Raised when the selected line range exceeds the output byte cap."""
+
+
+class LineTooLongError(SnapshotError):
+    """Raised when a selected line exceeds the per-line character cap."""
+
+
+MAX_WORKSPACE_FILE_BYTES = 2 * 1024 * 1024
+MAX_WORKSPACE_READ_OUTPUT_BYTES = 256 * 1024
+MAX_WORKSPACE_LINE_CHARS = 8000
 
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
@@ -283,6 +305,7 @@ class SnapshotManager:
         self.config = config
         self._cache_lock = threading.RLock()
         self._last_snapshots: dict[str, WorkspaceSnapshot] = {}
+        self._verified_git_roots: set[str] = set()
 
     # ------------------------------------------------------------------
     # Workspace and git helpers
@@ -296,16 +319,27 @@ class SnapshotManager:
         return compute_workspace_id(root)
 
     def _run_git(self, root: Path, args: list[str], *, timeout: int = 15) -> bytes:
-        env = os.environ.copy()
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        cmd = ["git", "-C", str(root), *args]
+        env = git_hidden_env()
+        cmd = [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-C",
+            str(root),
+            *args,
+        ]
         try:
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
                 env=env,
+                **hidden_subprocess_kwargs(),
             )
         except FileNotFoundError as exc:
             raise GitCommandError("git executable not found on PATH") from exc
@@ -321,12 +355,19 @@ class SnapshotManager:
         return proc.stdout
 
     def _require_git_root(self, root: Path) -> Path:
-        raw = self._run_git(root, ["rev-parse", "--show-toplevel"])
+        resolved_root = Path(os.path.realpath(root))
+        cache_key = os.path.normcase(str(resolved_root))
+        # Avoid spawning `git rev-parse` on every snapshot/recheck for a root that
+        # was already verified; re-verify if its `.git` marker disappears.
+        if cache_key in self._verified_git_roots and (resolved_root / ".git").exists():
+            return resolved_root
+        raw = self._run_git(resolved_root, ["rev-parse", "--show-toplevel"])
         toplevel = Path(os.path.realpath(raw.decode("utf-8", errors="replace").strip()))
-        if os.path.normcase(str(toplevel)) != os.path.normcase(str(Path(os.path.realpath(root)))):
+        if os.path.normcase(str(toplevel)) != cache_key:
             raise SnapshotError(
                 f"workspace must be the Git repository root: {root} (repo root is {toplevel})"
             )
+        self._verified_git_roots.add(cache_key)
         return toplevel
 
     def _read_index_entries(self, root: Path) -> dict[str, tuple[str, str]]:
@@ -401,15 +442,23 @@ class SnapshotManager:
         git_marker = submodule_dir / ".git"
         if not git_marker.exists():
             return None
-        env = os.environ.copy()
-        env["GIT_OPTIONAL_LOCKS"] = "0"
+        env = git_hidden_env()
         try:
             proc = subprocess.run(
-                ["git", "-C", str(submodule_dir), "rev-parse", "HEAD"],
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-C",
+                    str(submodule_dir),
+                    "rev-parse",
+                    "HEAD",
+                ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=10,
                 env=env,
+                **hidden_subprocess_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -425,8 +474,8 @@ class SnapshotManager:
         root = self.validate_workspace(workspace_path)
         repo_root = self._require_git_root(root)
         workspace_id = compute_workspace_id(repo_root)
-        index_entries = self._read_index_entries(repo_root)
         raw_entries = self._read_porcelain_entries(repo_root)
+        index_entries = self._read_index_entries(repo_root) if raw_entries else {}
 
         snapshot_entries: list[SnapshotEntry] = []
         for rel_path, status, original_path in raw_entries:
@@ -591,6 +640,16 @@ class SnapshotManager:
         resolved = resolve_inside_workspace(root, relative_path)
         if not resolved.is_file():
             raise SnapshotError(f"not a regular workspace file: {relative_path}")
+        if _is_binary_file(resolved):
+            raise BinaryFileError(f"binary file is not readable: {relative_path}")
+        try:
+            file_size = resolved.stat().st_size
+        except OSError as exc:
+            raise SnapshotError(f"failed to stat {relative_path}: {exc}") from exc
+        if file_size > MAX_WORKSPACE_FILE_BYTES:
+            raise FileTooLargeError(
+                f"file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {relative_path}"
+            )
         if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
             raise ValueError("start_line must be an integer >= 1")
         limit = self.config.max_read_lines if max_lines is None else max_lines
@@ -613,4 +672,14 @@ class SnapshotManager:
             raise SnapshotError(f"failed to read {relative_path}: {exc}") from exc
         lines = text.splitlines()
         selected = lines[start_line - 1 : actual_end]
-        return "\n".join(selected)
+        for line in selected:
+            if len(line) > MAX_WORKSPACE_LINE_CHARS:
+                raise LineTooLongError(
+                    f"selected line exceeds {MAX_WORKSPACE_LINE_CHARS} characters: {relative_path}"
+                )
+        output = "\n".join(selected)
+        if len(output.encode("utf-8")) > MAX_WORKSPACE_READ_OUTPUT_BYTES:
+            raise ReadOutputTooLargeError(
+                f"selected output exceeds {MAX_WORKSPACE_READ_OUTPUT_BYTES} bytes: {relative_path}"
+            )
+        return output

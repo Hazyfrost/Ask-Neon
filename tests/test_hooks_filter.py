@@ -205,6 +205,9 @@ class Harness:
             "local_port": self.local_port,
             "remote_port": self.remote_port,
             "paused_writes": paused,
+            # Legacy hook-filter tests in this module pin the historical key_only
+            # default; R6 safe_auto default is covered in test_auto_handoff_pipeline.py.
+            "auto_submit_mode": "key_only",
         }
         self.config_path.write_text(json.dumps(config_doc, indent=2), encoding="utf-8")
         config = AdvisorConfig.model_validate(config_doc)
@@ -990,6 +993,18 @@ def test_hook_forwarder_subprocess_delivery_timeout_and_error_logging(tmp_path: 
             tool_name="run_command",
             error="E   forwarder failure",
         )
+        # Warm the test HTTP server once before the subprocess timing-sensitive
+        # delivery so first-request framework/JIT work doesn't consume the
+        # forwarder's tight 250ms network budget under a loaded full-suite run.
+        warm_payload = hook_payload(
+            "PostToolUse",
+            conv="conv-warmup",
+            workspace=h.repo,
+            tool_name="run_command",
+            error="warmup",
+        )
+        warm = post_hook(h, warm_payload, token=True)
+        assert warm.status_code < 500
         proc = subprocess.run(
             [sys.executable, str(script)],
             input=json.dumps(payload),
@@ -1086,7 +1101,7 @@ def test_hook_forwarder_subprocess_delivery_timeout_and_error_logging(tmp_path: 
         assert "runtime file not found" in missing_text
         assert h.local_token not in missing_text
 
-        # Hanging listener exercises the tight ~1.5s network budget.
+        # Hanging listener exercises the tight ~0.25s network budget.
         slow_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         slow_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         slow_sock.bind(("127.0.0.1", 0))
@@ -1122,9 +1137,10 @@ def test_hook_forwarder_subprocess_delivery_timeout_and_error_logging(tmp_path: 
             elapsed = time.monotonic() - started
             assert slow_proc.returncode == 0
             assert slow_proc.stdout.strip() == "{}"
-            assert 0.7 <= elapsed < 4.5
+            assert 0.05 <= elapsed < 1.5
             slow_text = slow_log.read_text(encoding="utf-8")
             assert "hook_forwarder" in slow_text
+            assert "timed out" in slow_text.lower()
             assert slow_token not in slow_text
         finally:
             slow_sock.close()
@@ -2703,9 +2719,13 @@ def test_orb_widget_offscreen_states_hover_menu_and_clicks(qapp: QApplication):
         assert orb.auto_submit_mode == "auto"
         orb.set_auto_submit_mode("bogus")
         assert orb.auto_submit_mode == "key_only"
+        orb.set_workspace_info(
+            {"status": "can_add", "path": "C:/demo/workspace", "can_add": True}
+        )
 
         emitted: dict[str, list[Any]] = {
             "tunnel": [],
+            "workspace_add": [],
             "console": [],
             "bind": [],
             "pending_prompt": [],
@@ -2717,6 +2737,7 @@ def test_orb_widget_offscreen_states_hover_menu_and_clicks(qapp: QApplication):
             "drag": [],
         }
         orb.tunnel_toggle_requested.connect(lambda: emitted["tunnel"].append(1))
+        orb.workspace_add_current_requested.connect(lambda: emitted["workspace_add"].append(1))
         orb.open_console_requested.connect(lambda: emitted["console"].append(1))
         orb.bind_clipboard_requested.connect(lambda: emitted["bind"].append(1))
         orb.copy_pending_prompt_requested.connect(lambda: emitted["pending_prompt"].append(1))
@@ -2729,9 +2750,11 @@ def test_orb_widget_offscreen_states_hover_menu_and_clicks(qapp: QApplication):
 
         menu = orb.build_context_menu()
         top = [action for action in menu.actions() if not action.isSeparator()]
-        assert len(top) == 7
+        assert len(top) == 9
         assert [action.data() for action in top] == [
             "tunnel_toggle",
+            "workspace_info",
+            "workspace_add_current",
             "open_console",
             "bind_clipboard",
             "copy_prompts",
@@ -2739,29 +2762,33 @@ def test_orb_widget_offscreen_states_hover_menu_and_clicks(qapp: QApplication):
             "hide_to_tray",
             "quit",
         ]
+        assert top[1].isEnabled() is False
+        assert top[2].isEnabled() is True
         orb.set_auto_submit_mode("auto")
         menu_auto = orb.build_context_menu()
         top_auto = [action for action in menu_auto.actions() if not action.isSeparator()]
-        assert MODE_LABELS["auto"] in top_auto[4].text()
+        assert MODE_LABELS["auto"] in top_auto[6].text()
 
         top[0].trigger()
-        top[1].trigger()
         top[2].trigger()
-        copy_menu = top[3].menu()
+        top[3].trigger()
+        top[4].trigger()
+        copy_menu = top[5].menu()
         assert copy_menu is not None
         copy_actions = copy_menu.actions()
         assert [a.data() for a in copy_actions] == ["copy_pending_prompt", "copy_fork_prompt"]
         copy_actions[0].trigger()
         copy_actions[1].trigger()
-        mode_menu = top[4].menu()
+        mode_menu = top[6].menu()
         assert mode_menu is not None
         mode_actions = mode_menu.actions()
         assert [a.data() for a in mode_actions] == ["mode_auto", "mode_key_only", "mode_paused"]
         for action in mode_actions:
             action.trigger()
-        top[5].trigger()
-        top[6].trigger()
+        top[7].trigger()
+        top[8].trigger()
         assert emitted["tunnel"] == [1]
+        assert emitted["workspace_add"] == [1]
         assert emitted["console"] == [1]
         assert emitted["bind"] == [1]
         assert emitted["pending_prompt"] == [1] and emitted["fork_prompt"] == [1]
@@ -2946,3 +2973,53 @@ def test_orb_app_offscreen_end_to_end_with_real_daemon_and_local_api(
         assert app.ws_client.is_running is False
         # Second shutdown is a safe no-op.
         app.shutdown()
+
+
+def test_edit_during_inflight_handoff_forks_generation_and_supersedes_old(tmp_path: Path):
+    with running_harness(tmp_path, serve=False) as h:
+        now = [1000.0]
+        h.daemon.hook_filter._clock = lambda: now[0]
+        session = new_session_local(h, "ag-inflight")
+        sid = session["advisor_session_id"]
+        h.daemon.hook_filter.set_auto_submit_mode(sid, "safe_auto")
+
+        def edit_payload(path: str, step: int) -> dict[str, Any]:
+            return hook_payload(
+                "PostToolUse",
+                conv="ag-inflight",
+                workspace=h.repo,
+                tool_name="edit_file",
+                tool_args={"path": path},
+                step=step,
+            )
+
+        r1 = h.daemon.hook_filter.handle_event(edit_payload("app.py", 1))
+        assert r1["accepted"] is True and r1["action"] == "task_created"
+        t1 = r1["task_id"]
+        old_handoff = h.daemon.db.get_latest_handoff_by_task(t1)
+        assert old_handoff is not None
+        hid = old_handoff["handoff_id"]
+        h.daemon.auto_handoff._cancel_timer(hid)
+        h.daemon.db.update_handoff(
+            hid,
+            state="DISPATCHED",
+            dispatched_at="2026-12-18T00:00:00.000Z",
+        )
+
+        (h.repo / "app.py").write_text(
+            "def greet():\n    return 'inflight change'\n", encoding="utf-8"
+        )
+        now[0] += 0.5
+        r2 = h.daemon.hook_filter.handle_event(edit_payload("README.md", 2))
+        assert r2["accepted"] is True
+        assert r2["action"] == "task_created"
+        t2 = r2["task_id"]
+        assert t2 != t1
+        assert r2["generation"] == 2
+
+        old_task = h.daemon.db.get_task(t1)
+        assert old_task is not None and old_task["review_state"] == "STALE"
+        old_handoff = h.daemon.db.get_handoff(hid)
+        assert old_handoff is not None
+        assert old_handoff["state"] == "SUPERSEDED"
+        assert old_handoff["reason"] == "superseded_by_newer_generation"

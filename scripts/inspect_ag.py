@@ -122,6 +122,11 @@ def find_antigravity_candidates() -> dict[str, Any]:
     local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
     roaming_app = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
 
+    try:
+        from daemon import ag_host_adapter as host
+    except ImportError:
+        host = None
+
     install_candidates = [
         local_app / "Programs" / "Antigravity",
         Path("C:/Program Files/Antigravity"),
@@ -140,18 +145,96 @@ def find_antigravity_candidates() -> dict[str, Any]:
     found_installs = []
     for base in install_candidates:
         if base.exists():
-            pkg_json = base / "resources" / "app" / "package.json"
-            version = None
-            if pkg_json.exists():
+            asar_path = base / "resources" / "app.asar"
+            app_dir = base / "resources" / "app"
+            pkg_json = app_dir / "package.json"
+
+            # Layout resolution via the read-only adapter, with inline fallback.
+            targets = None
+            if host is not None:
                 try:
-                    version = json.loads(pkg_json.read_text(encoding="utf-8")).get("version")
+                    targets = host.locate_install_targets(base)
+                except Exception:
+                    targets = None
+            if targets is None:
+                asar_exists = asar_path.is_file()
+                targets = {
+                    "mode": "asar" if asar_exists else ("directory" if app_dir.is_dir() else "unknown"),
+                    "asar_path": asar_path if asar_exists else None,
+                    "app_dir": app_dir if app_dir.is_dir() else None,
+                }
+            resolved_asar = targets.get("asar_path") or asar_path
+            mode = targets.get("mode") or "unknown"
+            asar_exists = asar_path.is_file()
+
+            # App version from package metadata (authoritative for packed installs).
+            version = None
+            if host is not None:
+                try:
+                    version = host.read_antigravity_version(base, resolved_asar)
+                except Exception:
+                    version = None
+            if version is None:
+                try:
+                    from scripts.patch_ag_workbench import _read_antigravity_version
+
+                    version = _read_antigravity_version(base, resolved_asar)
+                except Exception:
+                    version = None
+            if version is None and pkg_json.exists():
+                try:
+                    version = json.loads(
+                        pkg_json.read_text(encoding="utf-8", errors="replace")
+                    ).get("version")
                 except Exception:
                     version = "PARSE_ERROR"
+
+            # Runtime version comes from <base>/version, never from package.json.
+            runtime_version = None
+            if host is not None:
+                try:
+                    runtime_version = host.read_runtime_version(base)
+                except Exception:
+                    runtime_version = None
+            if runtime_version is None:
+                try:
+                    version_file = base / "version"
+                    if version_file.is_file():
+                        for line in version_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines():
+                            if line.strip():
+                                runtime_version = line.strip()
+                                break
+                except Exception:
+                    runtime_version = None
+
+            fuses = {"found": False, "asar_integrity_enabled": None, "only_load_from_asar": None}
+            if host is not None:
+                try:
+                    raw_fuses = host.inspect_electron_fuses(base)
+                    fuses = {
+                        "found": bool(raw_fuses.get("found")),
+                        "asar_integrity_enabled": raw_fuses.get(
+                            "asar_integrity_enabled",
+                            raw_fuses.get("embedded_asar_integrity_enabled"),
+                        ),
+                        "only_load_from_asar": raw_fuses.get(
+                            "only_load_from_asar",
+                            raw_fuses.get("only_load_from_asar_enabled"),
+                        ),
+                    }
+                except Exception:
+                    pass
             found_installs.append(
                 {
                     "path": str(base),
                     "version": version,
+                    "mode": mode,
+                    "asar_exists": asar_exists,
+                    "runtime_version": runtime_version,
                     "user_writable": os.access(base, os.W_OK),
+                    "electron_fuses": fuses,
                 }
             )
 
@@ -159,12 +242,21 @@ def find_antigravity_candidates() -> dict[str, Any]:
 
     # 查找常见 MCP / Hooks / 会话配置文件（只抽键名，不抽值）
     config_files_report = []
-    config_patterns = [
-        home / ".gemini" / "config" / "mcp_config.json",
-        home / ".gemini" / "antigravity" / "mcp_config.json",
-        home / ".gemini" / "settings.json",
-        roaming_app / "Antigravity" / "User" / "settings.json",
-    ]
+    config_patterns = None
+    if host is not None:
+        try:
+            config_patterns = host.config_paths(home)
+        except Exception:
+            config_patterns = None
+    if not config_patterns:
+        config_patterns = [
+            home / ".gemini" / "config" / "mcp_config.json",
+            home / ".gemini" / "config" / "hooks.json",
+            home / ".gemini" / "config" / "config.json",
+            home / ".gemini" / "antigravity" / "mcp_config.json",
+            home / ".gemini" / "settings.json",
+            roaming_app / "Antigravity" / "User" / "settings.json",
+        ]
     for cfg in config_patterns:
         if cfg.exists():
             config_files_report.append({"path": str(cfg), **safe_json_keys(cfg)})

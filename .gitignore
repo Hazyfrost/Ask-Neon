@@ -7,9 +7,17 @@ __pycache__/
 venv/
 
 # Local runtime / generated artifacts
+node_modules/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
 ag_env_report.json
 .env
 .env.*
+
+# Local agent runtime state (R34 backups, R36 plans/tasks/progress)
+.agent/
+
+# Machine-specific configuration (use config.example.json as the template)
+config.json
+.claude/settings.local.json

@@ -1,0 +1,6 @@
+{
+  "name": "gemini-advisor",
+  "displayName": "Gemini Advisor",
+  "version": "1.0.0",
+  "description": "L1 Gemini Advisor plugin bundle and MCP App panel for Antigravity (no app.asar patching required)."
+}

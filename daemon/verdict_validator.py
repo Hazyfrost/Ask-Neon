@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from daemon.contracts import PROTOCOL_VERSION, ReviewState, SubmitVerdictResult, VerdictType
 from daemon.db import Database, utc_now_iso
+from daemon.redactor import redact_secrets
 from daemon.snapshot_manager import (
     InvalidPathError,
     SnapshotError,
@@ -36,6 +39,49 @@ _REQUIRED_PAYLOAD_KEYS = frozenset(
 )
 _ISSUE_REQUIRED_KEYS = frozenset({"severity", "file", "message"})
 _ISSUE_ALLOWED_KEYS = frozenset({"severity", "file", "line", "message", "suggestion"})
+_OPTIONAL_PAYLOAD_KEYS = frozenset({"loop_action"})
+_LOOP_ACTION_REQUIRED_KEYS = frozenset({"gate_type", "target_id", "accept_recommendation"})
+_LOOP_ACTION_ALLOWED_KEYS = frozenset(
+    {
+        "gate_type",
+        "target_id",
+        "accept_recommendation",
+        "next_mode_hint",
+        "diagnosis_summary",
+        "root_cause_hypothesis",
+        "recommended_recovery",
+        "proposed_order_constraints",
+        "suggest_reset_streak",
+    }
+)
+_LOOP_ACTION_ESCALATION_ONLY_KEYS = frozenset(
+    {
+        "diagnosis_summary",
+        "root_cause_hypothesis",
+        "recommended_recovery",
+        "proposed_order_constraints",
+        "suggest_reset_streak",
+    }
+)
+_ALLOWED_LOOP_ACTION_GATES = frozenset({"plan", "diff", "escalation"})
+_ALLOWED_LOOP_ACTION_RECOMMENDATIONS = frozenset(
+    {"approve", "revise", "escalate", "rollback"}
+)
+_ALLOWED_RECOVERY_ACTIONS = frozenset(
+    {
+        "retry_with_new_order",
+        "split_to_mode_a",
+        "rollback_and_replan",
+        "widen_allowed_files_request",
+        "refresh_baseline_request",
+        "hand_off_to_user",
+    }
+)
+_SHELL_CMD_RE = re.compile(r"(?:^|\s)(?:powershell|pwsh|cmd(?:\.exe)?|bash|sh|curl|wget|rm\s+-rf|del\s+/|rmdir\s+/s)\b|[`;|&<>]|\$\(", re.IGNORECASE)
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S{6,})",
+    re.IGNORECASE,
+)
 _ALLOWED_SEVERITIES = frozenset({"high", "medium", "low"})
 
 
@@ -56,9 +102,10 @@ class ValidatedVerdict:
     advice_for_ag: str
     issues: list[dict[str, Any]] = field(default_factory=list)
     user_confirmed: bool = True
+    loop_action: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "task_id": self.task_id,
             "snapshot_hash": self.snapshot_hash,
             "verdict": self.verdict,
@@ -67,6 +114,9 @@ class ValidatedVerdict:
             "issues": [dict(item) for item in self.issues],
             "user_confirmed": self.user_confirmed,
         }
+        if self.loop_action is not None:
+            out["loop_action"] = dict(self.loop_action)
+        return out
 
 
 def _require_string(value: Any, field_name: str, *, max_len: int) -> str:
@@ -175,6 +225,181 @@ def _validate_issue(raw_issue: Any, index: int) -> dict[str, Any]:
     }
 
 
+def _validate_loop_action(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise VerdictValidationError(
+            "loop_action must be an object", code="INVALID_LOOP_ACTION"
+        )
+    keys = set(raw.keys())
+    missing = sorted(_LOOP_ACTION_REQUIRED_KEYS - keys)
+    if missing:
+        raise VerdictValidationError(
+            f"loop_action missing required field(s): {', '.join(missing)}",
+            code="INVALID_LOOP_ACTION",
+        )
+    extra = sorted(keys - _LOOP_ACTION_ALLOWED_KEYS)
+    if extra:
+        raise VerdictValidationError(
+            f"loop_action has unknown field(s): {', '.join(extra)}",
+            code="INVALID_LOOP_ACTION",
+        )
+    gate_type = raw["gate_type"]
+    if not isinstance(gate_type, str) or gate_type not in _ALLOWED_LOOP_ACTION_GATES:
+        raise VerdictValidationError(
+            "loop_action.gate_type must be one of plan/diff/escalation",
+            code="INVALID_LOOP_ACTION",
+        )
+    target_id_raw = raw["target_id"]
+    if not isinstance(target_id_raw, str) or not target_id_raw.strip():
+        raise VerdictValidationError(
+            "loop_action.target_id must be a non-empty string",
+            code="INVALID_LOOP_ACTION",
+        )
+    target_id = target_id_raw.strip()
+    if len(target_id) > 256:
+        raise VerdictValidationError(
+            "loop_action.target_id exceeds 256 characters",
+            code="INVALID_LOOP_ACTION",
+        )
+    recommendation = raw["accept_recommendation"]
+    if (
+        not isinstance(recommendation, str)
+        or recommendation not in _ALLOWED_LOOP_ACTION_RECOMMENDATIONS
+    ):
+        raise VerdictValidationError(
+            "loop_action.accept_recommendation must be one of approve/revise/escalate/rollback",
+            code="INVALID_LOOP_ACTION",
+        )
+    next_mode = raw.get("next_mode_hint")
+    if next_mode is not None:
+        if not isinstance(next_mode, str) or next_mode not in ("A", "B"):
+            raise VerdictValidationError(
+                "loop_action.next_mode_hint must be 'A', 'B', or null",
+                code="INVALID_LOOP_ACTION",
+            )
+    out: dict[str, Any] = {
+        "gate_type": gate_type,
+        "target_id": target_id,
+        "accept_recommendation": recommendation,
+        "next_mode_hint": next_mode,
+    }
+    escalation_extra_present = sorted(keys & _LOOP_ACTION_ESCALATION_ONLY_KEYS)
+    if escalation_extra_present and gate_type != "escalation":
+        raise VerdictValidationError(
+            f"escalation-only loop_action fields require gate_type='escalation': {', '.join(escalation_extra_present)}",
+            code="INVALID_LOOP_ACTION",
+        )
+    if gate_type != "escalation":
+        return out
+
+    def _check_safe_text(value: str, field_name: str) -> None:
+        if "\x00" in value:
+            raise VerdictValidationError(
+                f"loop_action.{field_name} contains a NUL byte", code="INVALID_LOOP_ACTION"
+            )
+        if _SECRET_VALUE_RE.search(value) or redact_secrets(value) != value:
+            raise VerdictValidationError(
+                f"loop_action.{field_name} contains unredacted secret material",
+                code="INVALID_LOOP_ACTION",
+            )
+        if _SHELL_CMD_RE.search(value):
+            raise VerdictValidationError(
+                f"loop_action.{field_name} contains raw shell command syntax",
+                code="INVALID_LOOP_ACTION",
+            )
+
+    if "diagnosis_summary" in raw and raw.get("diagnosis_summary") is not None:
+        diag = raw.get("diagnosis_summary")
+        if not isinstance(diag, str) or len(diag) > 500:
+            raise VerdictValidationError(
+                "loop_action.diagnosis_summary must be a string <= 500 chars",
+                code="INVALID_LOOP_ACTION",
+            )
+        _check_safe_text(diag, "diagnosis_summary")
+        out["diagnosis_summary"] = diag
+    if "root_cause_hypothesis" in raw and raw.get("root_cause_hypothesis") is not None:
+        hyp = raw.get("root_cause_hypothesis")
+        if not isinstance(hyp, str) or len(hyp) > 300:
+            raise VerdictValidationError(
+                "loop_action.root_cause_hypothesis must be a string <= 300 chars",
+                code="INVALID_LOOP_ACTION",
+            )
+        _check_safe_text(hyp, "root_cause_hypothesis")
+        out["root_cause_hypothesis"] = hyp
+    if "recommended_recovery" in raw and raw.get("recommended_recovery") is not None:
+        rec = raw.get("recommended_recovery")
+        if not isinstance(rec, str) or rec not in _ALLOWED_RECOVERY_ACTIONS:
+            raise VerdictValidationError(
+                "loop_action.recommended_recovery is not an allowed recovery action",
+                code="INVALID_LOOP_ACTION",
+            )
+        out["recommended_recovery"] = rec
+    if "suggest_reset_streak" in raw and raw.get("suggest_reset_streak") is not None:
+        srs = raw.get("suggest_reset_streak")
+        if not isinstance(srs, bool):
+            raise VerdictValidationError(
+                "loop_action.suggest_reset_streak must be a boolean",
+                code="INVALID_LOOP_ACTION",
+            )
+        out["suggest_reset_streak"] = srs
+    if "proposed_order_constraints" in raw and raw.get("proposed_order_constraints") is not None:
+        constraints = raw.get("proposed_order_constraints")
+        forbidden_keys = {"argv", "command", "cmd", "shell", "exe", "executable", "shell_cmd"}
+
+        def _validate_constraints(value: Any, depth: int) -> Any:
+            if depth > 4:
+                raise VerdictValidationError(
+                    "loop_action.proposed_order_constraints is nested too deeply",
+                    code="INVALID_LOOP_ACTION",
+                )
+            if value is None or isinstance(value, (bool, int, float)):
+                return value
+            if isinstance(value, str):
+                if len(value) > 500:
+                    raise VerdictValidationError(
+                        "loop_action.proposed_order_constraints string exceeds 500 chars",
+                        code="INVALID_LOOP_ACTION",
+                    )
+                _check_safe_text(value, "proposed_order_constraints")
+                return value
+            if isinstance(value, list):
+                if len(value) > 50:
+                    raise VerdictValidationError(
+                        "loop_action.proposed_order_constraints list exceeds 50 entries",
+                        code="INVALID_LOOP_ACTION",
+                    )
+                return [_validate_constraints(item, depth + 1) for item in value]
+            if isinstance(value, Mapping):
+                cleaned: dict[str, Any] = {}
+                for key, item in value.items():
+                    if not isinstance(key, str) or len(key) > 80:
+                        raise VerdictValidationError(
+                            "loop_action.proposed_order_constraints has an invalid key",
+                            code="INVALID_LOOP_ACTION",
+                        )
+                    if key.strip().lower() in forbidden_keys:
+                        raise VerdictValidationError(
+                            f"loop_action.proposed_order_constraints forbids shell/command key: {key}",
+                            code="INVALID_LOOP_ACTION",
+                        )
+                    _check_safe_text(key, "proposed_order_constraints")
+                    cleaned[key] = _validate_constraints(item, depth + 1)
+                return cleaned
+            raise VerdictValidationError(
+                "loop_action.proposed_order_constraints contains an unsupported value type",
+                code="INVALID_LOOP_ACTION",
+            )
+
+        cleaned_constraints = _validate_constraints(constraints, 0)
+        if len(json.dumps(cleaned_constraints, ensure_ascii=False, separators=(",", ":"))) > 4000:
+            raise VerdictValidationError(
+                "loop_action.proposed_order_constraints exceeds 4000 chars",
+                code="INVALID_LOOP_ACTION",
+            )
+        out["proposed_order_constraints"] = cleaned_constraints
+    return out
+
+
 def validate_verdict_payload(payload: Any) -> ValidatedVerdict:
     """Strictly validate a remote verdict payload without type coercion."""
 
@@ -186,7 +411,7 @@ def validate_verdict_payload(payload: Any) -> ValidatedVerdict:
         raise VerdictValidationError(
             f"missing required field(s): {', '.join(missing)}", code="MISSING_FIELD"
         )
-    extra = sorted(keys - _REQUIRED_PAYLOAD_KEYS)
+    extra = sorted(keys - _REQUIRED_PAYLOAD_KEYS - _OPTIONAL_PAYLOAD_KEYS)
     if extra:
         raise VerdictValidationError(
             f"unknown field(s): {', '.join(extra)}", code="UNKNOWN_FIELD"
@@ -248,6 +473,9 @@ def validate_verdict_payload(payload: Any) -> ValidatedVerdict:
         raise VerdictValidationError(
             "user_confirmed must be boolean true", code="USER_NOT_CONFIRMED"
         )
+    loop_action = None
+    if "loop_action" in payload and payload["loop_action"] is not None:
+        loop_action = _validate_loop_action(payload["loop_action"])
 
     return ValidatedVerdict(
         task_id=task_id,
@@ -257,6 +485,7 @@ def validate_verdict_payload(payload: Any) -> ValidatedVerdict:
         advice_for_ag=advice,
         issues=issues,
         user_confirmed=True,
+        loop_action=loop_action,
     )
 
 
@@ -322,23 +551,30 @@ class VerdictValidator:
         except VerdictValidationError as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
             if task is not None:
-                self._mark_error(task, f"VERDICT_REJECTED:{exc.code}: {exc}")
+                # Schema validation failures are recoverable: keep the task in
+                # its current review state so Gemini can correct the payload
+                # and retry instead of being locked out by terminal ERROR.
+                current_state = str(task.get("review_state") or "")
                 self._log(
                     task,
                     log_type="remote_call",
                     title=f"Verdict rejected: {exc.code}",
-                    detail={"error_code": exc.code, "error": str(exc)[:500]},
+                    detail={
+                        "error_code": exc.code,
+                        "error": str(exc)[:500],
+                        "review_state_preserved": current_state,
+                    },
                     duration_ms=elapsed,
                 )
                 return SubmitVerdictResult(
                     accepted=False,
                     is_stale=False,
-                    verdict=VerdictType.ERROR.value,
+                    verdict=None,
                     error=str(exc),
                     error_code=exc.code,
                     drifted_files=[],
                     task_id=str(task["task_id"]),
-                    review_state=ReviewState.ERROR.value,
+                    review_state=current_state or None,
                     snapshot_hash=str(task["snapshot_hash"]),
                 )
             return SubmitVerdictResult(
@@ -571,6 +807,8 @@ class VerdictValidator:
             "user_confirmed": True,
             "validated_at": utc_now_iso(),
         }
+        if validated.loop_action is not None:
+            verdict_doc["loop_action"] = validated.loop_action
         self.db.update_task(
             task_id,
             review_state=ReviewState.READY,
@@ -614,6 +852,7 @@ class VerdictValidator:
             task_id=task_id,
             review_state=ReviewState.READY.value,
             snapshot_hash=task_snapshot_hash,
+            loop_action=validated.loop_action,
         )
 
     def submit_verdict(self, payload: Any) -> "SubmitVerdictResult":

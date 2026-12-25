@@ -1,0 +1,2079 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemini Advisor</title>
+<style>
+:root{color-scheme:light dark;--color-background-primary:#ffffff;--color-background-secondary:#f4f6f9;--color-text-primary:#14171c;--color-text-secondary:#5a6270;--color-border-primary:#dde2ea;--color-accent:#2563eb;--color-danger:#dc2626;--color-warn:#d97706;--color-ok:#16a34a;--font-sans:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;--font-mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+:root[data-theme="dark"]{--color-background-primary:#17191d;--color-background-secondary:#202329;--color-text-primary:#f2f4f8;--color-text-secondary:#a3aab8;--color-border-primary:#333843;--color-accent:#7aa2ff}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--color-background-primary:#17191d;--color-background-secondary:#202329;--color-text-primary:#f2f4f8;--color-text-secondary:#a3aab8;--color-border-primary:#333843;--color-accent:#7aa2ff}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;padding:14px;font-family:var(--font-sans);background:var(--color-background-primary);color:var(--color-text-primary);font-size:14px;line-height:1.45}
+.banner{margin-bottom:10px;padding:8px 12px;border:1px solid var(--color-danger);border-radius:8px;background:rgba(220,38,38,.12);font-size:13px;font-weight:600}
+.header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.title-wrap{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+h1{margin:0;font-size:17px;font-weight:650}
+h2{margin:0 0 8px;font-size:13px}
+h3{margin:0 0 6px;font-size:13px}
+h4{margin:8px 0 4px;font-size:12px;color:var(--color-text-secondary)}
+.badge{padding:2px 8px;border:1px solid var(--color-border-primary);border-radius:999px;background:var(--color-background-secondary);color:var(--color-text-secondary);font-size:11px;font-weight:600;white-space:nowrap}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+.btn{font:inherit;font-size:13px;padding:6px 12px;border:1px solid var(--color-border-primary);border-radius:8px;background:var(--color-background-secondary);color:var(--color-text-primary);cursor:pointer}
+.btn:hover{border-color:var(--color-text-secondary)}.btn:disabled{opacity:.55;cursor:default}
+.btn.primary{background:var(--color-text-primary);color:var(--color-background-primary);border-color:var(--color-text-primary)}
+.btn.danger{border-color:var(--color-danger);color:var(--color-danger)}
+.btn.small{font-size:12px;padding:3px 8px;border-radius:6px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.tab-btn{font:inherit;font-size:13px;padding:6px 12px;border:1px solid var(--color-border-primary);border-radius:8px 8px 0 0;background:var(--color-background-secondary);color:var(--color-text-primary);cursor:pointer}
+.tab-btn.active{border-color:var(--color-accent);background:var(--color-background-primary);font-weight:650}
+.tab-btn:hover{border-color:var(--color-accent)}
+.main-tabs{margin-top:12px;border-bottom:1px solid var(--color-border-primary);padding-bottom:0}
+.main-tabs .tab-btn{border-bottom-left-radius:0;border-bottom-right-radius:0;border-bottom-color:transparent}
+.main-tabs .tab-btn.active{border-bottom-color:var(--color-background-primary);box-shadow:inset 0 -2px 0 var(--color-accent)}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--color-border-primary);border-radius:999px;background:var(--color-background-secondary);font-size:12px}
+.dot{flex:none;width:8px;height:8px;border-radius:50%;background:#8b93a1}
+.pill.ok .dot{background:var(--color-ok)}.pill.bad .dot{background:var(--color-danger)}.pill.warn .dot{background:var(--color-warn)}
+.pill-label{font-weight:600}.pill-value{color:var(--color-text-secondary)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-top:12px}
+.card{min-width:0;padding:12px 14px;border:1px solid var(--color-border-primary);border-radius:10px;background:var(--color-background-secondary)}
+.card h2:last-child{margin-bottom:0}
+.card+.card{margin-top:0}
+.panel-stack{display:flex;flex-direction:column;gap:12px;margin-top:12px}
+.panel-block{min-width:0;padding:10px 12px;border:1px solid var(--color-border-primary);border-radius:10px;background:var(--color-background-secondary)}
+.panel-block h3{margin:0 0 6px;font-size:13px}
+.subhead{margin:10px 0 6px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--color-text-secondary)}
+.card h2+.subhead{margin-top:0}
+.kv{display:flex;flex-direction:column;gap:4px}
+.kv-row{display:flex;justify-content:space-between;gap:8px;padding-bottom:4px;border-bottom:1px dashed var(--color-border-primary)}
+.kv-row:last-child{padding-bottom:0;border-bottom:none}
+.kv-key{flex:none;color:var(--color-text-secondary)}.kv-val{text-align:right;overflow-wrap:anywhere;white-space:pre-wrap}
+.list{display:flex;flex-direction:column;gap:6px}
+.item{padding:7px 9px;border:1px solid var(--color-border-primary);border-radius:8px;background:var(--color-background-primary);min-width:0}
+.item-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+.item-title{font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.item-meta{font-size:12px;color:var(--color-text-secondary);overflow-wrap:anywhere;white-space:pre-wrap}
+.item-body{margin-top:4px;font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.chip{align-self:flex-start;max-width:100%;padding:3px 8px;border:1px solid var(--color-border-primary);border-radius:6px;background:var(--color-background-primary);font-size:12px;overflow-wrap:anywhere}
+.empty{font-size:12px;color:var(--color-text-secondary);padding:6px 0;overflow-wrap:anywhere}
+.status-line{min-height:16px;font-size:12px;color:var(--color-text-secondary);margin-top:6px;overflow-wrap:anywhere}
+.status-line.error{color:var(--color-danger);font-weight:600}
+.status-line.ok{color:var(--color-ok)}
+.field-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}
+select,input[type="text"]{font:inherit;font-size:13px;padding:6px 8px;border:1px solid var(--color-border-primary);border-radius:8px;background:var(--color-background-primary);color:var(--color-text-primary);max-width:100%;min-width:0}
+input[type="text"]{flex:1 1 220px}
+label.field-label{font-size:12px;color:var(--color-text-secondary)}
+.note{font-size:12px;color:var(--color-text-secondary);margin:6px 0;line-height:1.5}
+.fallback-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.badge-ok{color:var(--color-ok);font-weight:600}.badge-bad{color:var(--color-danger);font-weight:600}.badge-warn{color:var(--color-warn);font-weight:600}
+.roadmap-layout{display:grid;grid-template-columns:minmax(180px,240px) minmax(0,1fr);gap:12px;margin-top:8px}
+@media (max-width:640px){.roadmap-layout{grid-template-columns:1fr}}
+.doc-list{display:flex;flex-direction:column;gap:6px;max-height:360px;overflow:auto}
+.doc-btn{font:inherit;text-align:left;padding:7px 9px;border:1px solid var(--color-border-primary);border-radius:8px;background:var(--color-background-primary);color:var(--color-text-primary);cursor:pointer;min-width:0}
+.doc-btn.active{border-color:var(--color-accent);box-shadow:inset 0 0 0 1px var(--color-accent)}
+.doc-btn .doc-name{font-size:12px;font-weight:650;overflow-wrap:anywhere}
+.doc-btn .doc-meta{font-size:11px;color:var(--color-text-secondary);overflow-wrap:anywhere}
+.markdown-body{min-width:0;padding:10px 12px;border:1px solid var(--color-border-primary);border-radius:8px;background:var(--color-background-primary);overflow-wrap:anywhere}
+.markdown-body h1{font-size:18px;margin:10px 0 6px}.markdown-body h2{font-size:16px;margin:12px 0 6px}.markdown-body h3{font-size:14px;margin:10px 0 4px}
+.markdown-body h4,.markdown-body h5,.markdown-body h6{font-size:13px;margin:8px 0 4px}
+.markdown-body p{margin:6px 0;white-space:pre-wrap}
+.markdown-body ul,.markdown-body ol{margin:6px 0;padding-left:20px}
+.markdown-body blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid var(--color-border-primary);color:var(--color-text-secondary);white-space:pre-wrap}
+.markdown-body code{font-family:var(--font-mono);font-size:12px;padding:1px 4px;border-radius:4px;background:var(--color-background-secondary)}
+.markdown-body pre{margin:8px 0;padding:8px 10px;border:1px solid var(--color-border-primary);border-radius:6px;background:var(--color-background-secondary);overflow:auto}
+.markdown-body pre code{padding:0;background:transparent;white-space:pre}
+.markdown-body table{border-collapse:collapse;width:100%;margin:8px 0;font-size:12px}
+.markdown-body th,.markdown-body td{border:1px solid var(--color-border-primary);padding:4px 6px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.markdown-body a{color:var(--color-accent);text-decoration:underline;cursor:pointer}
+.markdown-body hr{border:none;border-top:1px solid var(--color-border-primary);margin:10px 0}
+.modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.45)}
+.modal-card{width:100%;max-width:460px;padding:14px 16px;border:1px solid var(--color-border-primary);border-radius:12px;background:var(--color-background-primary);box-shadow:0 12px 32px rgba(0,0,0,.28)}
+.modal-card .actions{justify-content:flex-end;margin-top:12px}
+</style>
+</head>
+<body>
+<div id="offline-banner" class="banner" role="alert" hidden>守护进程离线，当前数据可能不是最新。写操作已禁用，可点击“打开管理台”兜底或稍后刷新。</div>
+<header class="header">
+  <div class="title-wrap"><h1>Gemini Advisor</h1><span class="badge">L1 MCP App</span><span class="badge">客户端管理台 · 分会话视图</span></div>
+  <div class="actions">
+    <button id="btn-refresh" class="btn primary" type="button">刷新</button>
+    <button id="btn-console" class="btn" type="button">打开管理台</button>
+  </div>
+</header>
+<section class="pills" aria-label="Status">
+  <div class="pill idle" id="pill-daemon"><span class="dot"></span><span class="pill-label">Daemon</span><span class="pill-value">—</span></div>
+  <div class="pill idle" id="pill-bridge"><span class="dot"></span><span class="pill-label">Bridge</span><span class="pill-value">—</span></div>
+  <div class="pill idle" id="pill-tunnel"><span class="dot"></span><span class="pill-label">Tunnel</span><span class="pill-value">—</span></div>
+  <div class="pill idle" id="pill-patch"><span class="dot"></span><span class="pill-label">Overlay Patch</span><span class="pill-value">—</span></div>
+</section>
+<nav class="tabs main-tabs" id="main-tabs" aria-label="面板分区">
+  <button id="nav-sessions" class="tab-btn active" type="button" data-view="sessions">会话视图</button>
+  <button id="nav-admin" class="tab-btn" type="button" data-view="admin">管理台</button>
+</nav>
+
+<main id="view-sessions">
+  <section class="card" style="margin-top:12px">
+    <h2>会话选择</h2>
+    <div class="field-row">
+      <label class="field-label" for="session-select">会话</label>
+      <select id="session-select" aria-label="选择会话"></select>
+    </div>
+    <div id="session-meta" class="item-meta">尚未选择会话</div>
+    <div class="tabs" id="session-tab-bar" role="tablist" aria-label="会话数据视图">
+      <button id="tab-detail" class="tab-btn active" type="button" data-tab="detail" role="tab">详细数据</button>
+      <button id="tab-plan" class="tab-btn" type="button" data-tab="plan" role="tab">方案</button>
+      <button id="tab-roadmap" class="tab-btn" type="button" data-tab="roadmap" role="tab">路线图</button>
+    </div>
+    <div id="session-status" class="status-line" aria-live="polite"></div>
+  </section>
+
+  <section class="card" id="r44-panel" style="margin-top:12px">
+    <h2>Gemini 主 Agent 控制（R44）与编号记忆（R43）</h2>
+    <div id="r44-status-line" class="status-line" aria-live="polite"></div>
+    <div class="field-row">
+      <button id="btn-r44-refresh" class="btn small" type="button">刷新控制与命令</button>
+      <button id="btn-r44-pause" class="btn small" type="button">暂停自动执行</button>
+      <button id="btn-r44-resume" class="btn small" type="button">恢复自动执行</button>
+      <button id="btn-r44-takeover" class="btn small" type="button">人工接管</button>
+      <button id="btn-r44-handback" class="btn small" type="button">交还 Gemini</button>
+      <button id="btn-r44-stop" class="btn small danger" type="button">急停 / Kill Switch</button>
+    </div>
+    <div class="subhead">命令与 T2 本地确认（T0–T3）</div>
+    <div class="list" id="r44-command-list"></div>
+    <div class="field-row">
+      <button id="btn-r44-memory-refresh" class="btn small" type="button">刷新编号记忆</button>
+    </div>
+    <div class="subhead">编号记忆索引与列表（.agent/memory）</div>
+    <div class="list" id="r44-memory-list"></div>
+    <div id="r44-memory-meta" class="item-meta"></div>
+    <pre id="r44-memory-body" class="markdown-body" style="white-space:pre-wrap" hidden></pre>
+  </section>
+
+  <section id="session-panel-detail" class="panel-stack tab-panel" role="tabpanel" aria-labelledby="tab-detail">
+    <div class="grid">
+      <section class="panel-block">
+        <h3>会话概要与绑定关系</h3>
+        <div class="subhead">当前活动会话</div>
+        <div class="kv" id="session-body"></div>
+        <div class="subhead">选中会话摘要</div>
+        <div class="kv" id="session-summary-body"></div>
+        <div class="subhead">绑定工作区</div>
+        <div class="kv" id="session-workspace-body"></div>
+        <div class="subhead">队列与生成状态</div>
+        <div class="kv" id="session-queue-body"></div>
+      </section>
+      <section class="panel-block">
+        <h3>待审动作</h3>
+        <div class="list" id="session-pending-body"></div>
+        <div class="subhead">深度合作状态</div>
+        <div class="kv" id="session-collab-body"></div>
+        <div class="subhead">Deep Loop</div>
+        <div class="kv" id="loop-body"></div>
+      </section>
+    </div>
+    <section class="panel-block">
+      <h3>审阅与任务历史</h3>
+      <div class="subhead">待审队列</div>
+      <div class="list" id="session-pending-reviews-body"></div>
+      <div class="subhead">任务历史</div>
+      <div class="list" id="session-tasks-body"></div>
+      <div class="subhead">Handoff 历史</div>
+      <div class="list" id="session-handoffs-body"></div>
+    </section>
+    <section class="panel-block">
+      <h3>会话审计日志（按会话过滤）</h3>
+      <div class="list" id="session-audit-body"></div>
+    </section>
+  </section>
+
+  <section id="session-panel-plan" class="panel-stack tab-panel" role="tabpanel" aria-labelledby="tab-plan" hidden>
+    <div class="grid">
+      <section class="panel-block">
+        <h3>阶段方案</h3>
+        <div class="list" id="plan-phases-body"></div>
+        <div class="subhead">路线图投影</div>
+        <div class="kv" id="plan-roadmap-body"></div>
+      </section>
+      <section class="panel-block">
+        <h3>重大决策点（R31）</h3>
+        <div class="list" id="plan-decisions-body"></div>
+        <div class="subhead">方案审查结果（R30）</div>
+        <div class="kv" id="plan-reviews-summary-body"></div>
+        <div class="list" id="plan-reviews-body"></div>
+      </section>
+    </div>
+    <section class="panel-block">
+      <h3>2D 计划图节点、依赖与当前进度（R29）</h3>
+      <div class="kv" id="plan-graph-body"></div>
+    </section>
+    <div class="grid">
+      <section class="panel-block">
+        <h3>最近订单</h3>
+        <div class="list" id="plan-orders-body"></div>
+      </section>
+      <section class="panel-block">
+        <h3>最近报告与事件</h3>
+        <div class="list" id="plan-reports-body"></div>
+      </section>
+    </div>
+  </section>
+
+  <section id="session-panel-roadmap" class="panel-stack tab-panel" role="tabpanel" aria-labelledby="tab-roadmap" hidden>
+    <section class="panel-block">
+      <h3>路线图与阶段方案文档（docs/planning/*.md，只读）</h3>
+      <div class="field-row">
+        <label class="field-label" for="roadmap-dir-select">目录切换</label>
+        <select id="roadmap-dir-select" aria-label="路线图文档目录"></select>
+        <button id="btn-roadmap-reload" class="btn small" type="button">刷新文档</button>
+      </div>
+      <div id="roadmap-status" class="status-line" aria-live="polite"></div>
+      <div class="roadmap-layout">
+        <div class="list" id="roadmap-doc-list" aria-label="路线图文档列表"></div>
+        <div>
+          <div id="roadmap-meta" class="item-meta"></div>
+          <div id="roadmap-empty" class="empty">请选择或加载路线图文档</div>
+          <article id="roadmap-content" class="markdown-body" hidden></article>
+        </div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<main id="view-admin" hidden>
+  <section class="card" style="margin-top:12px">
+    <h2>顶部状态</h2>
+    <div class="kv" id="admin-summary-body"></div>
+  </section>
+  <div class="grid">
+    <section class="card" id="admin-writes-card">
+      <h2>受控管理操作（需二次确认）</h2>
+      <div class="note">面板写操作仅限工作区白名单增删、全局暂停写入 Kill Switch 与 Bridge 刷新；每次执行都需要先预览，再在面板内明确点击二次确认。</div>
+      <div class="subhead">工作区白名单增删</div>
+      <div class="field-row">
+        <input id="workspace-add-input" type="text" placeholder="输入允许的工作区绝对路径" aria-label="工作区路径">
+        <button id="btn-workspace-add" class="btn small" type="button">添加白名单</button>
+      </div>
+      <div class="list" id="admin-whitelist-body"></div>
+      <div class="list" id="whitelist-body"></div>
+      <div class="subhead">全局暂停写入 Kill Switch</div>
+      <div class="kv" id="kill-switch-body"></div>
+      <div class="field-row">
+        <button id="btn-kill-switch" class="btn small danger" type="button">切换 Kill Switch</button>
+      </div>
+      <div class="subhead">Bridge 状态与刷新</div>
+      <div class="kv" id="admin-bridge-body"></div>
+      <div class="field-row">
+        <button id="btn-bridge-refresh" class="btn small" type="button">刷新 Bridge</button>
+      </div>
+      <div id="admin-action-feedback" class="status-line" aria-live="polite"></div>
+    </section>
+
+    <section class="card" id="admin-readonly-card">
+      <h2>公网隧道、PIN 与兜底入口（只读）</h2>
+      <div class="subhead">公网隧道</div>
+      <div class="kv" id="admin-tunnel-body"></div>
+      <div class="subhead">PIN / 令牌元信息（不展示明文）</div>
+      <div class="kv" id="admin-auth-body"></div>
+      <div class="note">根据已确认边界，隧道启停、PIN 重置与令牌吊销、会话 Gemini 绑定与封存重置、审计日志清理、守护进程重启、mode_b_runners 与 GC 真删除保留在 CLI 或网页管理台执行，面板仅提供只读状态与兜底跳转。</div>
+      <div class="fallback-actions">
+        <button id="btn-console-tunnel" class="btn small" type="button">打开网页管理台：隧道启停</button>
+        <button id="btn-console-pin" class="btn small" type="button">打开网页管理台：PIN 重置 / 令牌吊销</button>
+        <button id="btn-console-sessions" class="btn small" type="button">打开网页管理台：会话绑定</button>
+        <button id="btn-console-seal" class="btn small" type="button">打开网页管理台：封存并重置云端绑定</button>
+        <button id="btn-console-cleanup" class="btn small" type="button">打开网页管理台：审计日志清理</button>
+      </div>
+    </section>
+
+    <section class="card" id="admin-inbox-card">
+      <h2>待审收件箱与绑定</h2>
+      <div class="field-row">
+        <button id="btn-admin-inbox" class="btn small" type="button">刷新收件箱</button>
+      </div>
+      <div id="pending-body" class="list"></div>
+      <div class="list" id="admin-inbox-body"></div>
+    </section>
+
+    <section class="card" id="admin-sessions-card">
+      <h2>会话映射与 Gemini 链接绑定（只读）</h2>
+      <div class="list" id="admin-sessions-body"></div>
+      <div class="note">绑定 Gemini 链接、封存并重置云端绑定/确认封存并重置云端链接请通过“打开网页管理台：会话绑定 / 封存重置”完成。</div>
+    </section>
+
+    <section class="card" id="admin-audit-card">
+      <h2>工具审计与性能日志</h2>
+      <div class="field-row">
+        <button id="btn-admin-audit" class="btn small" type="button">刷新工具审计日志</button>
+        <button id="btn-admin-perf" class="btn small" type="button">刷新性能摘要</button>
+      </div>
+      <div class="subhead">工具审计日志</div>
+      <div class="list" id="admin-audit-body"></div>
+      <div class="subhead">性能摘要</div>
+      <div class="kv" id="admin-perf-body"></div>
+    </section>
+  </div>
+</main>
+
+<div id="confirm-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+  <div class="modal-card">
+    <h2 id="confirm-title">确认管理操作</h2>
+    <div id="confirm-summary" class="item-meta"></div>
+    <div class="actions">
+      <button id="btn-confirm-cancel" class="btn" type="button">取消</button>
+      <button id="btn-confirm-ok" class="btn primary" type="button">确认执行</button>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const CONSOLE_URL = "http://127.0.0.1:28799";
+  const HTTP_SLASH = "http:" + "//";
+  const HTTPS_SLASH = "https:" + "//";
+  const $ = (id) => document.getElementById(id);
+  const root = document.documentElement;
+  const pending = new Map();
+  let nextId = 1;
+  let toolInput = {};
+
+  const PANEL_READ_ACTIONS = [
+    "snapshot", "status", "health", "sessions", "pending_actions", "queue_state", "patch_status",
+    "workspaces", "inbox", "get_state", "get_recon", "get_policy", "autonomy_status", "get_events",
+    "get_metrics", "audit_logs", "perf_summary", "tunnel_status", "handoffs", "handoffs_status"
+  ];
+  const PANEL_PANEL_ACTIONS = [
+    "console_summary", "panel_summary", "admin_summary", "session_detail", "get_session_detail",
+    "planning_doc", "read_planning_doc", "planning_docs", "list_planning_docs",
+    "prepare_action", "prepare_panel_action"
+  ];
+  const PANEL_WRITE_ALIASES = {
+    workspace_add: "workspace_add",
+    workspaces_add: "workspace_add",
+    add_workspace: "workspace_add",
+    workspace_remove: "workspace_remove",
+    workspaces_remove: "workspace_remove",
+    remove_workspace: "workspace_remove",
+    set_paused_writes: "set_paused_writes",
+    paused_writes: "set_paused_writes",
+    kill_switch: "set_paused_writes",
+    toggle_paused_writes: "set_paused_writes",
+    toggle_kill_switch: "set_paused_writes",
+    bridge_refresh: "bridge_refresh",
+    refresh_bridge: "bridge_refresh"
+  };
+  const FORBIDDEN_PANEL_KEYS = ["user_confirmed", "auto_approved", "conversation_authorized", "valve", "consent", "force"];
+  const READ_SET = new Set(PANEL_READ_ACTIONS);
+  const PANEL_SET = new Set(PANEL_PANEL_ACTIONS);
+  const WRITE_SET = new Set(Object.keys(PANEL_WRITE_ALIASES));
+  const FORBIDDEN_SET = new Set(FORBIDDEN_PANEL_KEYS);
+
+  function containsForbiddenPanelKey(value) {
+    if (Array.isArray(value)) return value.some((item) => containsForbiddenPanelKey(item));
+    if (!value || typeof value !== "object") return false;
+    for (const [key, item] of Object.entries(value)) {
+      if (FORBIDDEN_SET.has(String(key).toLowerCase())) return true;
+      if (containsForbiddenPanelKey(item)) return true;
+    }
+    return false;
+  }
+  function canonicalWriteAction(action) {
+    const key = String(action || "").trim().toLowerCase();
+    return PANEL_WRITE_ALIASES[key] || null;
+  }
+  function validatePanelActionRequest(action, params) {
+    const actionName = String(action || "snapshot").trim();
+    const kind = READ_SET.has(actionName) ? "read" : (PANEL_SET.has(actionName) ? "panel" : (WRITE_SET.has(actionName) ? "write" : null));
+    if (!kind) return { ok: false, error: "APP_ACTION_NOT_ALLOWED", message: "action '" + actionName + "' is not allowed from the MCP App panel" };
+    if (params !== undefined && params !== null && (typeof params !== "object" || Array.isArray(params))) {
+      return { ok: false, error: "INVALID_REQUEST", message: "params must be a JSON object" };
+    }
+    const cleanParams = params && typeof params === "object" ? Object.assign({}, params) : {};
+    if (containsForbiddenPanelKey(cleanParams)) {
+      return { ok: false, error: "APP_ACTION_FORBIDDEN_KEY", message: "valve or consent keys are not accepted from the MCP App panel" };
+    }
+    if (kind === "write") {
+      const nonce = cleanParams.confirmation_nonce;
+      if (cleanParams.panel_confirmed !== true || typeof nonce !== "string" || !nonce.trim()) {
+        return { ok: false, error: "PANEL_CONFIRMATION_REQUIRED", message: "panel write actions require explicit UI confirmation (panel_confirmed=true) and a single-use confirmation_nonce from prepare_action" };
+      }
+    }
+    return { ok: true, action: actionName, kind, canonicalAction: kind === "write" ? canonicalWriteAction(actionName) : null, params: cleanParams };
+  }
+
+  // Monotonic request gate: stale async responses must not pollute a newly selected session/doc.
+  function createRequestGate() {
+    let seq = 0;
+    return {
+      next(sessionId, scope) {
+        seq += 1;
+        return { seq, sessionId: String(sessionId || ""), scope: String(scope || "") };
+      },
+      isCurrent(token, currentSessionId, currentScope) {
+        if (!token || typeof token !== "object") return false;
+        if (token.seq !== seq) return false;
+        return token.sessionId === String(currentSessionId || "") && token.scope === String(currentScope || "");
+      },
+      invalidate() { seq += 1; },
+      sequence() { return seq; }
+    };
+  }
+
+  function send(msg) {
+    if (window.parent && window.parent !== window) window.parent.postMessage(msg, "*");
+  }
+  function rpc(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error("timeout: " + method)); }, 15000);
+      pending.set(id, { resolve, reject, timer });
+      send({ jsonrpc: "2.0", id, method, params: params || {} });
+    });
+  }
+  function notify(method, params) {
+    const msg = { jsonrpc: "2.0", method };
+    if (params !== undefined) msg.params = params;
+    send(msg);
+  }
+  function callServerTool(name, args) { return rpc("tools/call", { name, arguments: args || {} }); }
+  function openLink(url) { return rpc("ui/open-link", { url }); }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (typeof ctx.theme === "string" && ctx.theme) {
+      root.setAttribute("data-theme", ctx.theme);
+      root.style.colorScheme = ctx.theme === "dark" ? "dark" : "light";
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      for (const key of Object.keys(vars)) {
+        const val = vars[key];
+        if (val === undefined || val === null) continue;
+        root.style.setProperty(key.startsWith("--") ? key : "--" + key, String(val));
+      }
+    }
+  }
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function clear(n) { if (n) while (n.firstChild) n.removeChild(n.firstChild); }
+  function pick(obj, keys) {
+    if (!obj || typeof obj !== "object") return undefined;
+    for (const k of keys) if (obj[k] !== undefined && obj[k] !== null) return obj[k];
+    return undefined;
+  }
+  function prettyKey(k) { return String(k).replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
+  function formatValue(v) {
+    if (v === undefined || v === null || v === "") return "—";
+    if (typeof v === "boolean") return v ? "是" : "否";
+    if (typeof v !== "object") {
+      const s = String(v);
+      return s.length > 240 ? s.slice(0, 237) + "…" : s;
+    }
+    try { const s = JSON.stringify(v); return s.length > 200 ? s.slice(0, 197) + "…" : s; } catch (_) { return String(v); }
+  }
+  function renderKV(container, value, emptyText) {
+    clear(container);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+      if (entries.length) {
+        for (const [k, v] of entries) {
+          const row = el("div", "kv-row");
+          row.appendChild(el("span", "kv-key", prettyKey(k)));
+          row.appendChild(el("span", "kv-val", formatValue(v)));
+          container.appendChild(row);
+        }
+        return;
+      }
+    } else if (value !== undefined && value !== null && value !== "") {
+      container.appendChild(el("div", "item-title", formatValue(value)));
+      return;
+    }
+    container.appendChild(el("div", "empty", emptyText || "暂无数据"));
+  }
+  function renderRows(container, rows, emptyText) {
+    clear(container);
+    if (!Array.isArray(rows) || !rows.length) { container.appendChild(el("div", "empty", emptyText || "暂无数据")); return; }
+    for (const item of rows) {
+      const row = el("div", "kv-row");
+      row.appendChild(el("span", "kv-key", item.label || prettyKey(item.key || "")));
+      row.appendChild(el("span", "kv-val", formatValue(item.value)));
+      container.appendChild(row);
+    }
+  }
+  function renderWhitelist(container, value) {
+    clear(container);
+    let items = value;
+    if (value && !Array.isArray(value) && typeof value === "object") {
+      items = value.workspaces || value.paths || value.items || (value.path || value.workspace || value.root ? [value] : Object.keys(value));
+    }
+    if (!Array.isArray(items) || !items.length) { container.appendChild(el("div", "empty", "白名单为空")); return; }
+    for (const item of items) {
+      const text = item && typeof item === "object" ? (item.path || item.workspace || item.workspace_path || item.root || formatValue(item)) : String(item);
+      container.appendChild(el("div", "chip", text));
+    }
+  }
+  function pendingItems(value) {
+    if (Array.isArray(value)) return value;
+    if (value && Array.isArray(value.actions)) return value.actions;
+    if (value && Array.isArray(value.items)) return value.items;
+    return [];
+  }
+  function renderPending(container, value, emptyText) {
+    clear(container);
+    const items = pendingItems(value);
+    if (!items.length) { container.appendChild(el("div", "empty", emptyText || "暂无待处理操作")); return; }
+    for (const item of items) {
+      const box = el("div", "item");
+      if (item && typeof item === "object") {
+        const title = item.title || item.action || item.name || item.id || item.order_id || item.task_id || "Action";
+        const head = el("div", "item-head");
+        head.appendChild(el("div", "item-title", title));
+        box.appendChild(head);
+        const meta = ["status", "state", "summary", "description", "reason", "id", "task_id", "advisor_session_id", "created_at", "expires_at"]
+          .map((k) => item[k]).filter((v) => v !== undefined && v !== null && v !== "" && String(v) !== String(title));
+        if (meta.length) box.appendChild(el("div", "item-meta", meta.join(" · ")));
+      } else box.appendChild(el("div", "item-title", formatValue(item)));
+      container.appendChild(box);
+    }
+  }
+  function renderItemList(container, items, emptyText, opts) {
+    clear(container);
+    let list = items;
+    if (list && !Array.isArray(list) && typeof list === "object") {
+      list = list.items || list.reviews || list.decisions || list.logs || list.sessions || list.phases || list.nodes || null;
+    }
+    if (!Array.isArray(list) || !list.length) { container.appendChild(el("div", "empty", emptyText || "暂无数据")); return; }
+    const titleKeys = (opts && opts.titleKeys) || ["title", "name", "phase_id", "decision_id", "review_id", "handoff_id", "task_id", "order_id", "id", "action", "message", "log_type", "type"];
+    const metaKeys = (opts && opts.metaKeys) || ["status", "state", "review_state", "verdict", "stage", "collab_mode", "created_at", "updated_at", "advisor_session_id", "workspace_id", "task_id", "phase_id", "decision_id", "review_id", "selected_option_id", "progress", "priority", "log_type"];
+    const bodyKeys = (opts && opts.bodyKeys) || ["summary", "description", "intent_summary", "question_summary", "objective", "goal", "rationale", "reason", "detail", "error_msg", "error", "one_line", "message"];
+    for (const it of list) {
+      const box = el("div", "item");
+      if (it && typeof it === "object" && !Array.isArray(it)) {
+        let title = "";
+        for (const k of titleKeys) {
+          if (it[k] !== undefined && it[k] !== null && String(it[k]).trim()) { title = String(it[k]); break; }
+        }
+        if (!title) title = (opts && opts.fallbackTitle) || "记录";
+        const head = el("div", "item-head");
+        head.appendChild(el("div", "item-title", title));
+        box.appendChild(head);
+        const metaParts = [];
+        for (const k of metaKeys) {
+          if (it[k] === undefined || it[k] === null || it[k] === "") continue;
+          if (String(it[k]) === title && titleKeys.includes(k)) continue;
+          metaParts.push(prettyKey(k) + ": " + formatValue(it[k]));
+        }
+        if (metaParts.length) box.appendChild(el("div", "item-meta", metaParts.join(" · ")));
+        for (const k of bodyKeys) {
+          const v = it[k];
+          if (v === undefined || v === null || v === "") continue;
+          const text = typeof v === "string" ? v : formatValue(v);
+          if (text === title) continue;
+          box.appendChild(el("div", "item-body", prettyKey(k) + ": " + text));
+        }
+        const deps = it.depends_on || it.dependencies || it.deps;
+        if (Array.isArray(deps) && deps.length) box.appendChild(el("div", "item-body", "Dependencies: " + deps.join(", ")));
+        if (Array.isArray(it.options) && it.options.length) {
+          const optText = it.options.map((o) => o && typeof o === "object" ? (o.option_id || o.id || o.label || formatValue(o)) : String(o));
+          const chosen = it.selected_option_id ? " (已选: " + it.selected_option_id + ")" : "";
+          box.appendChild(el("div", "item-body", "Options: " + optText.join(" | ") + chosen));
+        }
+      } else {
+        box.appendChild(el("div", "item-title", formatValue(it)));
+      }
+      container.appendChild(box);
+    }
+  }
+
+  // ---- XSS-safe Markdown parsing/rendering (plain data tokens + DOM textContent only) ----
+  function sanitizeMarkdownUrl(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return null;
+    if (/[\u0000-\u001f\u007f\s]/.test(value)) return null;
+    let decoded = value;
+    try { decoded = decodeURIComponent(value); } catch (_) { decoded = value; }
+    if (/[\u0000-\u001f\u007f\s]/.test(decoded)) return null;
+    const lowered = decoded.trim().toLowerCase();
+    if (!lowered.startsWith(HTTP_SLASH) && !lowered.startsWith(HTTPS_SLASH)) return null;
+    return value;
+  }
+  function mergeInlineText(tokens) {
+    const out = [];
+    for (const token of tokens) {
+      if (!token) continue;
+      if (token.type === "text") {
+        const prev = out[out.length - 1];
+        if (prev && prev.type === "text") { prev.value += token.value; continue; }
+        if (!token.value) continue;
+      }
+      out.push(token);
+    }
+    return out;
+  }
+  function parseInlineTokens(input, depth) {
+    const text = String(input ?? "");
+    const level = depth || 0;
+    if (!text) return [];
+    if (level > 6) return [{ type: "text", value: text }];
+    const tokens = [];
+    let i = 0;
+    let buf = "";
+    const flush = () => { if (buf) { tokens.push({ type: "text", value: buf }); buf = ""; } };
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "`") {
+        let run = 1;
+        while (i + run < text.length && text[i + run] === "`") run += 1;
+        const ticks = "`".repeat(run);
+        const close = text.indexOf(ticks, i + run);
+        if (close >= 0) {
+          flush();
+          tokens.push({ type: "code", value: text.slice(i + run, close) });
+          i = close + run;
+          continue;
+        }
+        buf += ch; i += 1; continue;
+      }
+      if (ch === "[") {
+        const rest = text.slice(i);
+        const match = /^\[([^\]\n]+)\]\(([^)\n]+)\)/.exec(rest);
+        if (match) {
+          const href = sanitizeMarkdownUrl(match[2]);
+          if (href) {
+            flush();
+            tokens.push({ type: "link", href, children: parseInlineTokens(match[1], level + 1) });
+            i += match[0].length;
+            continue;
+          }
+          buf += match[0];
+          i += match[0].length;
+          continue;
+        }
+      }
+      if (text.startsWith("**", i)) {
+        const close = text.indexOf("**", i + 2);
+        if (close > i + 1) {
+          flush();
+          tokens.push({ type: "bold", children: parseInlineTokens(text.slice(i + 2, close), level + 1) });
+          i = close + 2; continue;
+        }
+      }
+      if (text.startsWith("~~", i)) {
+        const close = text.indexOf("~~", i + 2);
+        if (close > i + 1) {
+          flush();
+          tokens.push({ type: "strike", children: parseInlineTokens(text.slice(i + 2, close), level + 1) });
+          i = close + 2; continue;
+        }
+      }
+      if (ch === "*" && text[i + 1] !== "*") {
+        const close = text.indexOf("*", i + 1);
+        if (close > i + 1) {
+          flush();
+          tokens.push({ type: "italic", children: parseInlineTokens(text.slice(i + 1, close), level + 1) });
+          i = close + 1; continue;
+        }
+      }
+      if (ch === "_") {
+        const prev = i > 0 ? text[i - 1] : "";
+        const boundaryOk = !prev || !/[A-Za-z0-9]/.test(prev);
+        if (boundaryOk) {
+          let close = -1;
+          for (let j = i + 1; j < text.length; j += 1) {
+            if (text[j] === "_") {
+              const next = j + 1 < text.length ? text[j + 1] : "";
+              if (!next || !/[A-Za-z0-9]/.test(next)) { close = j; break; }
+            }
+          }
+          if (close > i + 1) {
+            flush();
+            tokens.push({ type: "italic", children: parseInlineTokens(text.slice(i + 1, close), level + 1) });
+            i = close + 1; continue;
+          }
+        }
+      }
+      buf += ch; i += 1;
+    }
+    flush();
+    return mergeInlineText(tokens);
+  }
+  function isFenceLine(line) { return /^\s{0,3}(```+|~~~+)(.*)$/.exec(line); }
+  function isBlockStart(line) {
+    return Boolean(isFenceLine(line)) || /^\s{0,3}(#{1,6})\s+/.test(line) || /^\s{0,3}>/.test(line) || /^\s{0,3}([-*+]|\d+[.)])\s+/.test(line) || /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line);
+  }
+  function parseMarkdownBlocks(input) {
+    const raw = String(input ?? "").replace(/\r\n?/g, "\n");
+    if (!raw) return [];
+    const lines = raw.split("\n");
+    const blocks = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      const fence = isFenceLine(line);
+      if (fence) {
+        const markerChar = fence[1][0];
+        const fenceLen = fence[1].length;
+        const lang = (fence[2] || "").trim().split(/\s+/)[0] || "";
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length) {
+          const closeMatch = /^\s{0,3}(```+|~~~+)\s*$/.exec(lines[i]);
+          if (closeMatch && closeMatch[1][0] === markerChar && closeMatch[1].length >= fenceLen) { i += 1; break; }
+          codeLines.push(lines[i]); i += 1;
+        }
+        blocks.push({ type: "code", language: lang, text: codeLines.join("\n") });
+        continue;
+      }
+      const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (heading) { blocks.push({ type: "heading", level: heading[1].length, inline: parseInlineTokens(heading[2]) }); i += 1; continue; }
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) { blocks.push({ type: "hr" }); i += 1; continue; }
+      if (/^\s{0,3}>/.test(line)) {
+        const quoteLines = [];
+        while (i < lines.length && /^\s{0,3}>/.test(lines[i])) {
+          quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, "")); i += 1;
+        }
+        blocks.push({ type: "blockquote", inline: parseInlineTokens(quoteLines.join("\n")) });
+        continue;
+      }
+      const listMatch = /^\s{0,3}([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+      if (listMatch) {
+        const ordered = /^\d/.test(listMatch[1]);
+        const items = [];
+        while (i < lines.length) {
+          const m = /^\s{0,3}([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+          if (!m || /^\d/.test(m[1]) !== ordered) break;
+          items.push(parseInlineTokens(m[2])); i += 1;
+        }
+        blocks.push({ type: "list", ordered, items });
+        continue;
+      }
+      if (i + 1 < lines.length && line.includes("|") && lines[i + 1].includes("-") && /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+        const splitRow = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+        const header = splitRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) { rows.push(splitRow(lines[i])); i += 1; }
+        blocks.push({ type: "table", header: header.map((cell) => parseInlineTokens(cell)), rows: rows.map((row) => row.map((cell) => parseInlineTokens(cell))) });
+        continue;
+      }
+      const paraLines = [line];
+      i += 1;
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) { paraLines.push(lines[i]); i += 1; }
+      blocks.push({ type: "paragraph", inline: parseInlineTokens(paraLines.join("\n")) });
+    }
+    return blocks;
+  }
+  function appendInline(parent, tokens) {
+    for (const token of Array.isArray(tokens) ? tokens : []) {
+      if (!token) continue;
+      if (token.type === "text") { parent.appendChild(document.createTextNode(String(token.value || ""))); continue; }
+      if (token.type === "code") { parent.appendChild(el("code", "", token.value || "")); continue; }
+      if (token.type === "bold") { const n = el("strong"); appendInline(n, token.children); parent.appendChild(n); continue; }
+      if (token.type === "italic") { const n = el("em"); appendInline(n, token.children); parent.appendChild(n); continue; }
+      if (token.type === "strike") { const n = el("del"); appendInline(n, token.children); parent.appendChild(n); continue; }
+      if (token.type === "link") {
+        const safe = sanitizeMarkdownUrl(token.href);
+        if (!safe) { appendInline(parent, token.children); continue; }
+        const a = el("a");
+        a.setAttribute("href", safe);
+        a.setAttribute("rel", "noopener noreferrer");
+        a.addEventListener("click", (ev) => { ev.preventDefault(); openLink(safe).catch(() => {}); });
+        appendInline(a, token.children);
+        parent.appendChild(a);
+        continue;
+      }
+      if (Array.isArray(token.children)) appendInline(parent, token.children);
+    }
+  }
+  function renderMarkdown(container, source) {
+    clear(container);
+    const blocks = parseMarkdownBlocks(source);
+    for (const block of blocks) {
+      if (block.type === "heading") {
+        const level = Math.max(1, Math.min(6, Number(block.level) || 1));
+        const h = el("h" + level);
+        appendInline(h, block.inline);
+        container.appendChild(h);
+      } else if (block.type === "code") {
+        const pre = el("pre");
+        const code = el("code", "", block.text || "");
+        pre.appendChild(code);
+        container.appendChild(pre);
+      } else if (block.type === "hr") {
+        container.appendChild(el("hr"));
+      } else if (block.type === "blockquote") {
+        const q = el("blockquote");
+        appendInline(q, block.inline);
+        container.appendChild(q);
+      } else if (block.type === "list") {
+        const list = el(block.ordered ? "ol" : "ul");
+        for (const item of block.items || []) {
+          const li = el("li");
+          appendInline(li, item);
+          list.appendChild(li);
+        }
+        container.appendChild(list);
+      } else if (block.type === "table") {
+        const table = el("table");
+        const thead = el("thead");
+        const headRow = el("tr");
+        for (const cell of block.header || []) {
+          const th = el("th");
+          appendInline(th, cell);
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        const tbody = el("tbody");
+        for (const row of block.rows || []) {
+          const tr = el("tr");
+          for (const cell of row || []) {
+            const td = el("td");
+            appendInline(td, cell);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        container.appendChild(table);
+      } else {
+        const p = el("p");
+        appendInline(p, block.inline);
+        container.appendChild(p);
+      }
+    }
+    container.hidden = !blocks.length;
+  }
+
+  // ---- Panel state + offline/snapshot/session views ----
+  const state = {
+    snapshot: {},
+    adminSummary: null,
+    sessionsOptions: [],
+    activeSessionId: "",
+    selectedSessionId: "",
+    sessionDetail: null,
+    sessionDocs: { ok: true, files: [], count: 0, status: "unknown", dir: "docs/planning" },
+    selectedDocDir: "__all__",
+    selectedDocPath: "",
+    selectedDocData: null,
+    mainView: "sessions",
+    sessionTab: "detail",
+    adminBusy: false,
+    adminLoaded: false,
+    offline: false,
+    pendingConfirm: null,
+    detailGate: createRequestGate(),
+    docsGate: createRequestGate(),
+    docGate: createRequestGate(),
+    adminGate: createRequestGate()
+  };
+
+  function extractStructured(params) {
+    if (!params || typeof params !== "object") return null;
+    if (params.structuredContent && typeof params.structuredContent === "object") return params.structuredContent;
+    if (Array.isArray(params.content)) {
+      for (const item of params.content) {
+        if (item && typeof item.text === "string") { try { return JSON.parse(item.text); } catch (_) {} }
+      }
+    }
+    return null;
+  }
+
+  function setOffline(flag) {
+    state.offline = !!flag;
+    $("offline-banner").hidden = !flag;
+    updateWriteButtons();
+  }
+  function updateWriteButtons() {
+    const disabled = state.offline || state.adminBusy;
+    for (const id of ["btn-workspace-add", "btn-kill-switch", "btn-bridge-refresh"]) {
+      const btn = $(id);
+      if (btn) btn.disabled = disabled;
+    }
+    for (const btn of document.querySelectorAll("[data-whitelist-remove]")) {
+      btn.disabled = disabled;
+    }
+  }
+  function showSessionStatus(text, cls) {
+    const node = $("session-status");
+    node.textContent = text || "";
+    node.className = "status-line" + (cls ? " " + cls : "");
+  }
+  function showRoadmapStatus(text, cls) {
+    const node = $("roadmap-status");
+    node.textContent = text || "";
+    node.className = "status-line" + (cls ? " " + cls : "");
+  }
+  function showAdminFeedback(text, cls) {
+    const node = $("admin-action-feedback");
+    node.textContent = text || "";
+    node.className = "status-line" + (cls ? " " + cls : "");
+  }
+
+  async function callPanelAction(action, params) {
+    const check = validatePanelActionRequest(action, params);
+    if (!check.ok) {
+      const err = new Error(check.message);
+      err.code = check.error;
+      throw err;
+    }
+    const res = await callServerTool("advisor_app_action", { action: check.action, params: check.params || {} });
+    const data = extractStructured(res);
+    if (!data) {
+      if (res && res.isError) { const err = new Error("panel action failed"); err.code = "PANEL_ACTION_FAILED"; throw err; }
+      return { ok: false, error: "EMPTY_RESPONSE", message: "empty panel response" };
+    }
+    if (data && data.error === "ADVISOR_DAEMON_OFFLINE") setOffline(true);
+    return data;
+  }
+
+  function deriveOfflineState(snapshot) {
+    const s = snapshot && typeof snapshot === "object" ? snapshot : {};
+    const offline = s.daemon_online === false || s.daemon_online === "false" || s.error === "ADVISOR_DAEMON_OFFLINE";
+    return {
+      offline,
+      canWrite: !offline && s.ok !== false,
+      consoleFallback: true,
+      consoleUrl: typeof s.console_url === "string" ? s.console_url : ""
+    };
+  }
+  function collectSessionOptions(sessionsPayload, statusPayload) {
+    const rawList = Array.isArray(sessionsPayload) ? sessionsPayload : (sessionsPayload && Array.isArray(sessionsPayload.sessions) ? sessionsPayload.sessions : []);
+    const options = [];
+    const seen = new Set();
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const id = String(item.advisor_session_id || item.advisorSessionId || item.session_id || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      options.push({
+        id,
+        agSessionId: item.ag_session_id || "",
+        workspacePath: item.workspace_path || item.workspacePath || "",
+        title: item.title || "",
+        geminiChatUrl: item.gemini_chat_url || "",
+        pendingCount: item.pending_count,
+        collabMode: item.collab_mode || "",
+        activeLoopId: item.active_loop_id || "",
+        raw: item
+      });
+    }
+    const status = statusPayload && typeof statusPayload === "object" ? statusPayload : {};
+    const activeId = String(status.active_session_id || "").trim();
+    if (activeId && !seen.has(activeId)) {
+      const info = status.workspace_info && typeof status.workspace_info === "object" ? status.workspace_info : {};
+      options.unshift({ id: activeId, agSessionId: "", workspacePath: info.workspace_path || "", title: "", geminiChatUrl: "", pendingCount: status.pending_count, collabMode: "", activeLoopId: "", raw: {} });
+      seen.add(activeId);
+    }
+    return { options, activeId, defaultSelectedId: activeId || (options.length ? options[0].id : "") };
+  }
+
+  function statusValue(v) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      for (const k of ["online", "connected", "active", "ok", "applied", "status", "state"]) if (v[k] !== undefined) return v[k];
+    }
+    return v;
+  }
+  function normStatus(v) {
+    if (v === true) return { state: "ok", text: "在线" };
+    if (v === false) return { state: "bad", text: "离线" };
+    if (v === undefined || v === null || v === "") return { state: "idle", text: "—" };
+    const text = String(v).trim(), low = text.toLowerCase();
+    if (["ok", "on", "online", "up", "connected", "active", "running", "enabled", "applied", "patched", "true", "yes", "ready", "healthy"].includes(low)) return { state: "ok", text };
+    if (["off", "offline", "down", "disconnected", "inactive", "stopped", "disabled", "error", "failed", "false", "no", "missing"].includes(low)) return { state: "bad", text };
+    if (["pending", "warn", "warning", "degraded", "starting", "idle", "unknown"].includes(low)) return { state: "warn", text };
+    return { state: "idle", text };
+  }
+  const PILLS = [
+    ["pill-daemon", ["daemon_online", "daemon"]],
+    ["pill-bridge", ["bridge_online", "bridge_status", "bridge"]],
+    ["pill-tunnel", ["tunnel_online", "tunnel_status", "tunnel"]],
+    ["pill-patch", ["overlay_patch_applied", "overlay_patch_status", "overlay_patch", "patch_status"]]
+  ];
+  function setPill(id, raw) {
+    const v = statusValue(raw), norm = normStatus(v);
+    if (typeof v === "boolean") norm.text = id === "pill-patch" ? (v ? "已应用" : "未应用") : (v ? "在线" : "离线");
+    const node = $(id);
+    if (!node) return;
+    node.classList.remove("ok", "bad", "warn", "idle");
+    node.classList.add(norm.state);
+    node.querySelector(".pill-value").textContent = norm.text;
+  }
+
+  function renderSessionSelect() {
+    const sel = $("session-select");
+    clear(sel);
+    if (!state.sessionsOptions.length) {
+      const opt = el("option", "", "暂无会话");
+      opt.value = "";
+      opt.disabled = true;
+      sel.appendChild(opt);
+      sel.value = "";
+      return;
+    }
+    for (const info of state.sessionsOptions) {
+      const opt = document.createElement("option");
+      opt.value = info.id;
+      opt.textContent = info.id + " · " + (info.workspacePath || "未绑定工作区");
+      sel.appendChild(opt);
+    }
+    sel.value = state.sessionsOptions.some((o) => o.id === state.selectedSessionId) ? state.selectedSessionId : "";
+  }
+  function renderSessionMeta() {
+    const node = $("session-meta");
+    if (!state.selectedSessionId) {
+      node.textContent = "尚未选择会话";
+      return;
+    }
+    const info = state.sessionsOptions.find((o) => o.id === state.selectedSessionId);
+    const parts = [
+      "会话: " + state.selectedSessionId,
+      "工作区: " + ((info && info.workspacePath) || "未绑定工作区"),
+      state.selectedSessionId === state.activeSessionId ? "当前活跃会话" : "非活跃会话（只读查看，不会切换当前会话）"
+    ];
+    if (info && info.agSessionId) parts.push("AG: " + info.agSessionId);
+    node.textContent = parts.join(" · ");
+  }
+
+  const SESSION_EMPTY_CONTAINERS = [
+    "session-summary-body", "session-workspace-body", "session-queue-body", "session-pending-body",
+    "session-pending-reviews-body", "session-tasks-body", "session-handoffs-body", "session-audit-body",
+    "session-collab-body", "plan-phases-body", "plan-roadmap-body", "plan-decisions-body",
+    "plan-reviews-summary-body", "plan-reviews-body", "plan-graph-body", "plan-orders-body", "plan-reports-body"
+  ];
+  function fillEmptyContainers(message) {
+    for (const id of SESSION_EMPTY_CONTAINERS) {
+      const node = $(id);
+      if (!node) continue;
+      clear(node);
+      node.appendChild(el("div", "empty", message));
+    }
+  }
+  function resetSessionViews(message) {
+    state.detailGate.invalidate();
+    state.docsGate.invalidate();
+    state.docGate.invalidate();
+    state.sessionDetail = null;
+    state.sessionDocs = { ok: true, files: [], count: 0, status: "unknown", dir: "docs/planning" };
+    state.selectedDocDir = "__all__";
+    state.selectedDocPath = "";
+    state.selectedDocData = null;
+    fillEmptyContainers(message || "请选择会话");
+    renderKV($("loop-body"), null, message || "暂无 Deep Loop 数据");
+    clear($("roadmap-doc-list"));
+    clear($("roadmap-dir-select"));
+    const allOpt = el("option", "", "全部目录");
+    allOpt.value = "__all__";
+    $("roadmap-dir-select").appendChild(allOpt);
+    clear($("roadmap-content"));
+    $("roadmap-content").hidden = true;
+    $("roadmap-meta").textContent = "";
+    $("roadmap-empty").hidden = false;
+    $("roadmap-empty").textContent = message || "请选择会话";
+    showSessionStatus("");
+    showRoadmapStatus("");
+  }
+
+  function renderSnapshot(raw) {
+    if (!raw || typeof raw !== "object") return;
+    const s = raw.snapshot && typeof raw.snapshot === "object" ? Object.assign({}, raw.snapshot, raw) : raw;
+    state.snapshot = s;
+    const offlineState = deriveOfflineState(s);
+    setOffline(offlineState.offline);
+    for (const [id, keys] of PILLS) setPill(id, pick(s, keys));
+    renderKV($("session-body"), pick(s, ["active_session", "activeSession", "session"]), "暂无活动会话");
+    renderWhitelist($("whitelist-body"), pick(s, ["workspace_whitelist", "workspaceWhitelist", "whitelist", "workspaces"]));
+    renderPending($("pending-body"), pick(s, ["pending_actions", "pendingActions", "pending"]));
+    const st = s.status && typeof s.status === "object" && !Array.isArray(s.status) ? s.status : {};
+    renderAdminFromSnapshot(s, st);
+    if (!state.adminSummary) renderAdminSummaryView(combinedSummaryFromSnapshot(s, st));
+    const activeFromSnapshot = pick(s, ["active_session_id"]) || (s.active_session && s.active_session.active_session_id) || st.active_session_id || "";
+    const collected = collectSessionOptions(pick(s, ["sessions"]), Object.assign({}, st, { active_session_id: activeFromSnapshot }));
+    if (!offlineState.offline || collected.options.length) {
+      state.sessionsOptions = collected.options;
+      state.activeSessionId = collected.activeId;
+      const known = collected.options.some((o) => o.id === state.selectedSessionId);
+      if (!state.selectedSessionId || !known) {
+        const nextId = collected.activeId || collected.defaultSelectedId || "";
+        const changed = nextId !== state.selectedSessionId;
+        state.selectedSessionId = nextId;
+        if (changed) {
+          resetSessionViews(nextId ? "正在加载会话数据…" : "请选择会话");
+          if (nextId) loadSessionDetail(nextId);
+        }
+      }
+      renderSessionMeta();
+    }
+    renderSessionSelect();
+    renderAdminWhitelist(s);
+    updateWriteButtons();
+  }
+  function combinedSummaryFromSnapshot(s, st) {
+    const merged = Object.assign({}, st, s);
+    merged.daemon = st.daemon || s.daemon || {};
+    merged.tunnel = st.tunnel || s.tunnel || {};
+    merged.auth_meta = s.auth_meta || st.auth_meta || {};
+    merged.bridge = s.bridge || st.bridge || {};
+    return merged;
+  }
+
+  function selectSession(sid) {
+    const id = String(sid || "").trim();
+    if (!id || id === state.selectedSessionId) { renderSessionSelect(); return; }
+    state.selectedSessionId = id;
+    resetSessionViews("正在加载会话数据…");
+    renderSessionSelect();
+    renderSessionMeta();
+    loadSessionDetail(id);
+    r44Refresh(false).catch(() => {});
+  }
+
+  async function loadSessionDetail(sid) {
+    const id = String(sid || state.selectedSessionId || "").trim();
+    if (!id) { resetSessionViews("请选择会话"); return; }
+    const token = state.detailGate.next(id, "detail");
+    showSessionStatus("正在加载会话数据…", "");
+    try {
+      const data = await callPanelAction("session_detail", { advisor_session_id: id });
+      if (!state.detailGate.isCurrent(token, state.selectedSessionId, "detail")) return;
+      if (!data || data.ok === false) {
+        state.sessionDetail = null;
+        const msg = (data && (data.message || data.error)) || "加载会话数据失败";
+        renderSessionDetailError(msg);
+        return;
+      }
+      state.sessionDetail = data;
+      renderSessionDetail(data);
+    } catch (err) {
+      if (!state.detailGate.isCurrent(token, state.selectedSessionId, "detail")) return;
+      state.sessionDetail = null;
+      renderSessionDetailError((err && err.message) || "加载会话数据失败");
+    }
+  }
+
+  function renderSessionDetailError(message) {
+    fillEmptyContainers("暂无数据（" + message + "）");
+    showSessionStatus("加载失败：" + message, "error");
+    state.sessionDocs = { ok: false, files: [], count: 0, status: "error", error: message, dir: "docs/planning" };
+    state.selectedDocPath = "";
+    state.selectedDocData = null;
+    renderRoadmapPanel();
+    $("roadmap-empty").hidden = false;
+    $("roadmap-empty").textContent = "加载失败：" + message;
+    $("roadmap-content").hidden = true;
+  }
+
+  function normalizeDocsPayload(raw) {
+    const r = raw && typeof raw === "object" ? raw : {};
+    const files = Array.isArray(r.files) ? r.files.filter((f) => f && typeof f === "object" && typeof f.rel_path === "string") : [];
+    return {
+      ok: r.ok !== false,
+      files,
+      count: typeof r.count === "number" ? r.count : files.length,
+      status: String(r.status || (files.length ? "ok" : "unknown")),
+      dir: r.dir || "docs/planning",
+      workspace_id: r.workspace_id || "",
+      error: r.message || r.error || ""
+    };
+  }
+  function docBasename(relPath) {
+    const rel = String(relPath || "");
+    const idx = rel.lastIndexOf("/");
+    return idx >= 0 ? rel.slice(idx + 1) : rel;
+  }
+  function listDocDirectories(files) {
+    const dirs = new Set();
+    for (const file of Array.isArray(files) ? files : []) {
+      const rel = file && typeof file.rel_path === "string" ? file.rel_path : "";
+      if (!rel) continue;
+      const idx = rel.lastIndexOf("/");
+      if (idx > 0) dirs.add(rel.slice(0, idx));
+    }
+    return Array.from(dirs).sort();
+  }
+  function filterDocsByDirectory(files, directory) {
+    const list = Array.isArray(files) ? files : [];
+    const dir = String(directory || "").trim();
+    if (!dir || dir === "__all__") return list.slice();
+    return list.filter((file) => {
+      const rel = file && typeof file.rel_path === "string" ? file.rel_path : "";
+      return rel === dir || rel.startsWith(dir + "/");
+    });
+  }
+
+  function renderSessionDetail(data) {
+    showSessionStatus("", "");
+    const meta = data.session_meta || data.session || {};
+    const binding = data.binding || {};
+    const ws = data.workspace_info || {};
+    const queue = data.queue_state || {};
+    const summaryRows = [
+      ["advisor_session_id", data.advisor_session_id],
+      ["is_active_session", meta.is_active_session],
+      ["title", meta.title],
+      ["collab_mode", binding.collab_mode],
+      ["gemini_chat_url", binding.gemini_chat_url],
+      ["workspace_path", binding.workspace_path],
+      ["active_loop_id", binding.active_loop_id],
+      ["generated_at", data.generated_at]
+    ];
+    clear($("session-summary-body"));
+    for (const [k, v] of summaryRows) {
+      if (v === undefined) continue;
+      const row = el("div", "kv-row");
+      row.appendChild(el("span", "kv-key", prettyKey(k)));
+      row.appendChild(el("span", "kv-val", formatValue(v)));
+      $("session-summary-body").appendChild(row);
+    }
+    if (!$("session-summary-body").firstChild) $("session-summary-body").appendChild(el("div", "empty", "暂无会话摘要"));
+    const wsInfo = Object.assign({}, binding, {
+      workspace_allowed: ws.allowed,
+      workspace_status: ws.status,
+      workspace_exists: ws.exists
+    }, ws);
+    renderKV($("session-workspace-body"), wsInfo, "暂无绑定工作区信息");
+    renderKV($("session-queue-body"), queue, "暂无队列状态");
+    renderPending($("session-pending-body"), { actions: Array.isArray(data.pending_actions) ? data.pending_actions : [] }, "当前会话暂无待审动作");
+    renderItemList($("session-pending-reviews-body"), data.pending_reviews || [], "暂无待审队列任务");
+    renderItemList($("session-tasks-body"), data.task_history || [], "暂无任务历史");
+    renderItemList($("session-handoffs-body"), data.handoff_history || [], "暂无 Handoff 历史");
+    renderItemList($("session-audit-body"), data.audit_logs || [], "当前会话暂无工具/过程审计日志");
+    renderKV($("session-collab-body"), data.deep_collab || {}, "暂无深度合作状态");
+    renderKV($("loop-body"), data.deep_collab || {}, "暂无 Deep Loop 数据");
+    renderPlanDetail(data);
+    state.sessionDocs = normalizeDocsPayload(data.planning_docs);
+    state.selectedDocDir = "__all__";
+    state.selectedDocPath = "";
+    state.selectedDocData = null;
+    renderRoadmapPanel();
+  }
+
+  function renderPlanDetail(data) {
+    const loopState = data.loop_state && typeof data.loop_state === "object" ? data.loop_state : {};
+    const phases = Array.isArray(data.roadmap_nodes) ? data.roadmap_nodes : (Array.isArray(loopState.phases) ? loopState.phases : []);
+    renderItemList($("plan-phases-body"), phases, "当前会话暂无阶段方案", {
+      titleKeys: ["title", "name", "phase_id", "id", "order_id"],
+      metaKeys: ["status", "state", "progress", "mode", "stage", "priority", "phase_id", "created_at", "updated_at"],
+      bodyKeys: ["objective", "goal", "description", "summary", "intent", "note"],
+      fallbackTitle: "Phase"
+    });
+    const projection = data.roadmap_projection && typeof data.roadmap_projection === "object" ? data.roadmap_projection : null;
+    const roadmapView = projection || loopState.roadmap || (phases.length ? { phase_count: phases.length, phases: phases } : null);
+    renderKV($("plan-roadmap-body"), roadmapView, "暂无路线图投影");
+    const decisionsPayload = data.decisions && typeof data.decisions === "object" ? data.decisions : { decisions: [] };
+    const decisionList = Array.isArray(decisionsPayload.decisions) ? decisionsPayload.decisions : (Array.isArray(decisionsPayload.items) ? decisionsPayload.items : []);
+    renderItemList($("plan-decisions-body"), decisionList, "当前会话暂无重大决策点", {
+      titleKeys: ["title", "question", "name", "decision_id", "id"],
+      metaKeys: ["status", "state", "decision_id", "selected_option_id", "recommended_option_id", "created_at", "updated_at", "priority"],
+      bodyKeys: ["prompt", "summary", "description", "rationale", "reason", "note"],
+      fallbackTitle: "Decision"
+    });
+    const reviews = data.plan_reviews && typeof data.plan_reviews === "object" ? data.plan_reviews : {};
+    renderKV($("plan-reviews-summary-body"), reviews.status || (reviews.reviews && reviews.reviews.length ? { review_count: reviews.reviews.length } : null), "暂无方案审查结果");
+    renderItemList($("plan-reviews-body"), reviews.reviews || [], "暂无方案审查记录", {
+      titleKeys: ["review_id", "reviewer_kind", "reviewer_role", "reviewer_id", "id"],
+      metaKeys: ["status", "verdict", "stage", "reviewer_provider", "created_at", "updated_at"],
+      bodyKeys: ["summary", "findings", "blockers", "risks", "suggestions", "rationale", "error"],
+      fallbackTitle: "Plan Review"
+    });
+    renderPlanGraph(data.plan_graph || {}, loopState, data.deep_collab || {});
+    renderItemList($("plan-orders-body"), data.latest_orders || [], "暂无最近订单");
+    const reportsAndEvents = [];
+    for (const rep of Array.isArray(data.latest_reports) ? data.latest_reports : []) reportsAndEvents.push(rep);
+    for (const ev of Array.isArray(data.recent_events) ? data.recent_events : []) reportsAndEvents.push(ev);
+    renderItemList($("plan-reports-body"), reportsAndEvents, "暂无最近报告或事件");
+  }
+
+  function renderPlanGraph(graph, loopState, deepCollab) {
+    const container = $("plan-graph-body");
+    clear(container);
+    const g = graph && typeof graph === "object" ? graph : {};
+    if (!g.ok || g.disabled || !g.view) {
+      const kv = el("div", "kv");
+      for (const [k, v] of Object.entries({ status: g.disabled ? "计划图已禁用" : "计划图不可用", error: g.error || "", degraded: g.degraded, loop_run_id: g.loop_run_id })) {
+        const row = el("div", "kv-row");
+        row.appendChild(el("span", "kv-key", prettyKey(k)));
+        row.appendChild(el("span", "kv-val", formatValue(v)));
+        kv.appendChild(row);
+      }
+      container.appendChild(kv);
+      container.appendChild(el("div", "empty", "当前会话暂无可用 2D 计划图节点数据"));
+      return;
+    }
+    const view = g.view && typeof g.view === "object" ? g.view : {};
+    const nodes = Array.isArray(view.nodes) ? view.nodes : [];
+    const edges = Array.isArray(view.edges) ? view.edges : [];
+    const progress = (deepCollab && deepCollab.progress) || (loopState && loopState.progress) || view.progress || null;
+    const summaryRows = [
+      { key: "total_nodes", label: "节点总数", value: view.total_nodes !== undefined ? view.total_nodes : nodes.length },
+      { key: "visible_nodes", label: "可见节点", value: view.visible_nodes !== undefined ? view.visible_nodes : nodes.length },
+      { key: "edge_count", label: "依赖边数", value: edges.length },
+      { key: "render_mode", label: "渲染模式", value: g.render_mode || "2d" },
+      { key: "progress", label: "当前进度", value: progress },
+      { key: "degraded", label: "降级", value: g.degraded },
+      { key: "struct_hash", label: "Struct Hash", value: g.struct_hash }
+    ];
+    const kv = el("div", "kv");
+    renderRows(kv, summaryRows);
+    container.appendChild(kv);
+    if (g.summary && typeof g.summary === "object") {
+      const subKv = el("div", "kv");
+      container.appendChild(el("div", "subhead", "节点状态摘要"));
+      renderKV(subKv, g.summary);
+      container.appendChild(subKv);
+    }
+    const nodeList = el("div", "list");
+    renderItemList(nodeList, nodes, "计划图暂无节点", {
+      titleKeys: ["label", "title", "node_id", "id", "key"],
+      metaKeys: ["type", "kind", "status", "state", "phase_id", "phase", "group", "group_id", "progress", "current", "active"],
+      bodyKeys: ["description", "summary", "owner", "notes"],
+      fallbackTitle: "Plan Node"
+    });
+    container.appendChild(el("div", "subhead", "计划图节点、依赖与进度"));
+    container.appendChild(nodeList);
+    const edgeList = el("div", "list");
+    if (!edges.length) {
+      edgeList.appendChild(el("div", "empty", "暂无节点依赖边"));
+    } else {
+      for (const edge of edges) {
+        const from = edge && typeof edge === "object" ? (edge.from || edge.from_id || edge.source || edge.source_id || "?") : "?";
+        const to = edge && typeof edge === "object" ? (edge.to || edge.to_id || edge.target || edge.target_id || "?") : "?";
+        const kind = edge && typeof edge === "object" && (edge.kind || edge.type || edge.label) ? " (" + (edge.kind || edge.type || edge.label) + ")" : "";
+        edgeList.appendChild(el("div", "chip", String(from) + " -> " + String(to) + kind));
+      }
+    }
+    container.appendChild(el("div", "subhead", "节点依赖关系"));
+    container.appendChild(edgeList);
+  }
+
+  function renderRoadmapPanel() {
+    const docs = state.sessionDocs || { files: [], status: "unknown", dir: "docs/planning" };
+    const files = Array.isArray(docs.files) ? docs.files : [];
+    const dirSelect = $("roadmap-dir-select");
+    const dirs = listDocDirectories(files);
+    if (state.selectedDocDir !== "__all__" && !dirs.includes(state.selectedDocDir)) state.selectedDocDir = "__all__";
+    clear(dirSelect);
+    const allOpt = el("option", "", "全部目录");
+    allOpt.value = "__all__";
+    dirSelect.appendChild(allOpt);
+    for (const dir of dirs) {
+      const opt = document.createElement("option");
+      opt.value = dir;
+      opt.textContent = dir;
+      dirSelect.appendChild(opt);
+    }
+    dirSelect.value = state.selectedDocDir;
+    const filtered = filterDocsByDirectory(files, state.selectedDocDir);
+    const docList = $("roadmap-doc-list");
+    clear(docList);
+    let listMessage = "";
+    let statusText = "";
+    let statusCls = "";
+    if (docs.status === "directory_missing") {
+      listMessage = "当前工作区还没有 docs/planning/ 目录";
+      statusText = listMessage;
+    } else if (docs.status === "workspace_unbound") {
+      listMessage = "当前会话尚未绑定工作区目录";
+      statusText = listMessage;
+    } else if (docs.status === "workspace_not_allowed") {
+      listMessage = "当前会话的工作区不在允许列表中";
+      statusText = listMessage;
+      statusCls = "error";
+    } else if (docs.status === "workspace_missing") {
+      listMessage = "当前会话绑定的工作区目录不存在";
+      statusText = listMessage;
+      statusCls = "error";
+    } else if (docs.status === "error") {
+      listMessage = "文档列表加载失败：" + (docs.error || "未知错误");
+      statusText = listMessage;
+      statusCls = "error";
+    } else if (!files.length) {
+      listMessage = "docs/planning/ 下暂无 Markdown 路线图或阶段方案文档";
+      statusText = "暂无路线图文档";
+    } else if (!filtered.length) {
+      listMessage = "当前目录下暂无 Markdown 文档";
+      statusText = "当前目录为空";
+    } else {
+      statusText = "共 " + files.length + " 个文档，当前显示 " + filtered.length + " 个";
+    }
+    showRoadmapStatus(statusText, statusCls);
+    for (const file of filtered) {
+      const btn = el("button", "doc-btn" + (file.rel_path === state.selectedDocPath ? " active" : ""));
+      btn.type = "button";
+      btn.setAttribute("data-doc-path", file.rel_path);
+      btn.appendChild(el("div", "doc-name", docBasename(file.rel_path)));
+      btn.appendChild(el("div", "doc-meta", file.rel_path + " · " + (file.size_bytes ?? "—") + " B · " + (file.updated_at || "—")));
+      btn.addEventListener("click", () => { loadPlanningDoc(file.rel_path); });
+      docList.appendChild(btn);
+    }
+    if (!docList.firstChild) docList.appendChild(el("div", "empty", listMessage || "暂无文档"));
+    if (!state.selectedDocPath) {
+      clear($("roadmap-content"));
+      $("roadmap-content").hidden = true;
+      $("roadmap-meta").textContent = "";
+      $("roadmap-empty").hidden = false;
+      $("roadmap-empty").textContent = listMessage || (filtered.length ? "请选择左侧文档查看安全渲染的 Markdown 内容" : "暂无路线图文档");
+    }
+  }
+
+  async function loadPlanningDocs(sid) {
+    const id = String(sid || state.selectedSessionId || "").trim();
+    if (!id) { renderRoadmapPanel(); return; }
+    const token = state.docsGate.next(id, "docs");
+    showRoadmapStatus("正在加载文档列表…", "");
+    try {
+      const data = await callPanelAction("planning_docs", { advisor_session_id: id });
+      if (!state.docsGate.isCurrent(token, state.selectedSessionId, "docs")) return;
+      if (!data || data.ok === false) {
+        state.sessionDocs = { ok: false, files: [], count: 0, status: "error", error: (data && (data.message || data.error)) || "加载失败", dir: "docs/planning" };
+      } else {
+        state.sessionDocs = normalizeDocsPayload(data);
+      }
+      state.selectedDocPath = "";
+      state.selectedDocData = null;
+      renderRoadmapPanel();
+    } catch (err) {
+      if (!state.docsGate.isCurrent(token, state.selectedSessionId, "docs")) return;
+      state.sessionDocs = { ok: false, files: [], count: 0, status: "error", error: (err && err.message) || "加载失败", dir: "docs/planning" };
+      state.selectedDocPath = "";
+      state.selectedDocData = null;
+      renderRoadmapPanel();
+    }
+  }
+
+  async function loadPlanningDoc(relPath) {
+    const id = state.selectedSessionId;
+    const path = String(relPath || "").trim();
+    if (!id || !path) return;
+    state.selectedDocPath = path;
+    state.selectedDocData = null;
+    renderRoadmapPanel();
+    const token = state.docGate.next(id, path);
+    showRoadmapStatus("正在读取文档…", "");
+    $("roadmap-empty").hidden = false;
+    $("roadmap-empty").textContent = "正在读取文档…";
+    $("roadmap-content").hidden = true;
+    clear($("roadmap-content"));
+    $("roadmap-meta").textContent = "";
+    try {
+      const data = await callPanelAction("planning_doc", { advisor_session_id: id, rel_path: path });
+      if (!state.docGate.isCurrent(token, state.selectedSessionId, path)) return;
+      if (!data || data.ok === false) {
+        const msg = (data && (data.message || data.error)) || "读取失败";
+        showRoadmapStatus("读取失败：" + msg, "error");
+        $("roadmap-content").hidden = true;
+        clear($("roadmap-content"));
+        $("roadmap-empty").hidden = false;
+        $("roadmap-empty").textContent = "无法显示文档：" + msg;
+        return;
+      }
+      state.selectedDocData = data;
+      showRoadmapStatus("", "");
+      $("roadmap-meta").textContent = (data.rel_path || path) + " · " + (data.size_bytes ?? "—") + " B · sha256 " + String(data.sha256 || "").slice(0, 12) + "… · 更新 " + (data.updated_at || "—");
+      $("roadmap-empty").hidden = true;
+      renderMarkdown($("roadmap-content"), data.content || "");
+    } catch (err) {
+      if (!state.docGate.isCurrent(token, state.selectedSessionId, path)) return;
+      const msg = (err && err.message) || "读取失败";
+      showRoadmapStatus("读取失败：" + msg, "error");
+      $("roadmap-content").hidden = true;
+      clear($("roadmap-content"));
+      $("roadmap-empty").hidden = false;
+      $("roadmap-empty").textContent = "无法显示文档：" + msg;
+    }
+  }
+
+  // ---- Admin console view (read + panel-confirmed write allowlist) ----
+  const CONFIRM_LABELS = {
+    workspace_add: "添加工作区白名单",
+    workspace_remove: "移除工作区白名单",
+    set_paused_writes: "切换全局暂停写入（Kill Switch）",
+    bridge_refresh: "刷新 Bridge 状态"
+  };
+
+  function deriveAdminSummaryFields(summary) {
+    const s = summary && typeof summary === "object" ? summary : {};
+    const daemon = s.daemon && typeof s.daemon === "object" ? s.daemon : {};
+    const tunnel = s.tunnel && typeof s.tunnel === "object" ? s.tunnel : {};
+    const auth = s.auth_meta && typeof s.auth_meta === "object" ? s.auth_meta : {};
+    const bridge = s.bridge && typeof s.bridge === "object" ? s.bridge : {};
+    const localPort = daemon.local_port !== undefined ? daemon.local_port : s.local_port;
+    const remotePort = daemon.remote_port !== undefined ? daemon.remote_port : s.remote_port;
+    const tunnelRunning = tunnel.running === true || s.tunnel_online === true;
+    const tunnelUrl = s.remote_mcp_url || tunnel.public_url || "";
+    const pinConfigured = auth.pin_configured !== undefined ? auth.pin_configured : auth.configured;
+    const authBits = [];
+    if (pinConfigured !== undefined) authBits.push("PIN " + (pinConfigured ? "已配置(" + (Number(auth.pin_length) || 0) + "位)" : "未配置"));
+    if (auth.active_tokens !== undefined) authBits.push("活动令牌 " + auth.active_tokens);
+    if (auth.registered_clients !== undefined) authBits.push("客户端 " + auth.registered_clients);
+    if (auth.ws_auth_timeout_seconds !== undefined) authBits.push("WS 超时 " + auth.ws_auth_timeout_seconds + "s");
+    return [
+      { key: "daemon", label: "守护进程", value: daemon.running === false ? "离线" : ("在线" + (daemon.pid ? " · PID " + daemon.pid : "")) },
+      { key: "ports", label: "双端口", value: (localPort !== undefined || remotePort !== undefined) ? ("本机 " + (localPort || "—") + " / 远程 " + (remotePort || "—")) : "—" },
+      { key: "tunnel_status", label: "隧道状态", value: tunnelRunning ? "运行中" : "未运行" },
+      { key: "tunnel_url", label: "隧道 URL", value: tunnelUrl || "—" },
+      { key: "auth_meta", label: "PIN/授权元信息", value: authBits.length ? authBits.join(" · ") : "—" },
+      { key: "pending_count", label: "待审数", value: s.pending_count !== undefined ? String(s.pending_count) : "—" },
+      { key: "sessions_count", label: "会话数", value: s.sessions_count !== undefined ? String(s.sessions_count) : "—" },
+      { key: "default_gem_url", label: "默认 Gemini", value: s.default_gem_url || "—" },
+      { key: "ephemeral_chat_mode", label: "临时模式", value: s.ephemeral_chat_mode === undefined ? "—" : (s.ephemeral_chat_mode ? "开启" : "关闭") },
+      { key: "tunnel_idle_timeout_minutes", label: "隧道闲置超时", value: s.tunnel_idle_timeout_minutes !== undefined ? s.tunnel_idle_timeout_minutes + " 分钟" : "—" },
+      { key: "bridge", label: "Bridge 刷新", value: bridge.connected ? ("已连接 · epoch " + (bridge.epoch !== undefined ? bridge.epoch : 0)) : "未连接" }
+    ];
+  }
+  function tunnelView(summary) {
+    const tunnel = summary.tunnel && typeof summary.tunnel === "object" ? summary.tunnel : {};
+    return {
+      running: tunnel.running !== undefined ? tunnel.running : summary.tunnel_online,
+      public_url: tunnel.public_url || null,
+      remote_mcp_url: summary.remote_mcp_url || null,
+      idle_timeout_minutes: summary.tunnel_idle_timeout_minutes,
+      profile: tunnel.profile,
+      last_error: tunnel.last_error || tunnel.error
+    };
+  }
+  function authView(summary) {
+    const auth = summary.auth_meta && typeof summary.auth_meta === "object" ? summary.auth_meta : {};
+    const pinMeta = summary.pin_meta && typeof summary.pin_meta === "object" ? summary.pin_meta : {};
+    return {
+      pin_configured: auth.pin_configured !== undefined ? auth.pin_configured : pinMeta.configured,
+      pin_length: auth.pin_length,
+      active_tokens: auth.active_tokens !== undefined ? auth.active_tokens : summary.active_tokens,
+      registered_clients: auth.registered_clients !== undefined ? auth.registered_clients : summary.registered_clients,
+      ws_auth_timeout_seconds: auth.ws_auth_timeout_seconds !== undefined ? auth.ws_auth_timeout_seconds : summary.ws_auth_timeout_seconds,
+      ephemeral_chat_mode: summary.ephemeral_chat_mode,
+      default_gem_url: summary.default_gem_url
+    };
+  }
+  function bridgeView(summary) {
+    const b = summary.bridge && typeof summary.bridge === "object" ? summary.bridge : {};
+    return {
+      connected: b.connected !== undefined ? b.connected : (summary.bridge_online !== undefined ? summary.bridge_online : summary.bridge_status),
+      epoch: b.epoch !== undefined ? b.epoch : summary.bridge_epoch,
+      health: b.health
+    };
+  }
+  function renderAdminSummaryView(summary) {
+    const safe = summary && typeof summary === "object" ? summary : {};
+    renderRows($("admin-summary-body"), deriveAdminSummaryFields(safe), "暂无管理台状态");
+    renderKV($("admin-tunnel-body"), tunnelView(safe), "暂无隧道状态");
+    renderKV($("admin-auth-body"), authView(safe), "暂无 PIN/授权元信息");
+    renderKV($("admin-bridge-body"), bridgeView(safe), "暂无 Bridge 状态");
+    const paused = safe.paused_writes;
+    renderKV($("kill-switch-body"), { paused_writes: paused, kill_switch: paused }, "Kill Switch 状态未知");
+    const killBtn = $("btn-kill-switch");
+    if (killBtn) killBtn.textContent = paused ? "恢复写入（解除 Kill Switch）" : "暂停写入（Kill Switch）";
+  }
+  function renderAdminWhitelist(value) {
+    const container = $("admin-whitelist-body");
+    clear(container);
+    let raw = value;
+    if (raw && !Array.isArray(raw) && typeof raw === "object") {
+      raw = raw.workspace_whitelist || raw.workspaces || (raw.status && raw.status.workspaces) || (raw.workspace_path ? [raw] : []);
+    }
+    const paths = [];
+    const seen = new Set();
+    for (const item of Array.isArray(raw) ? raw : []) {
+      const p = item && typeof item === "object" ? (item.path || item.workspace || item.workspace_path || item.root || "") : String(item || "");
+      const text = String(p || "").trim();
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      paths.push(text);
+    }
+    if (!paths.length) { container.appendChild(el("div", "empty", "白名单为空")); return; }
+    for (const path of paths) {
+      const box = el("div", "item");
+      const head = el("div", "item-head");
+      head.appendChild(el("div", "item-title", path));
+      const removeBtn = el("button", "btn small danger", "移除");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("data-whitelist-remove", path);
+      removeBtn.addEventListener("click", () => { requestPanelWrite("workspace_remove", { path: path }); });
+      head.appendChild(removeBtn);
+      box.appendChild(head);
+      container.appendChild(box);
+    }
+    updateWriteButtons();
+  }
+  function renderAdminInbox(inbox) {
+    const items = Array.isArray(inbox) ? inbox : (inbox && (inbox.items || inbox.actions) ? (inbox.items || inbox.actions) : []);
+    renderPending($("admin-inbox-body"), { actions: items }, "收件箱为空");
+  }
+  function renderAdminSessions(sessions) {
+    const container = $("admin-sessions-body");
+    clear(container);
+    const list = Array.isArray(sessions) ? sessions : (sessions && Array.isArray(sessions.sessions) ? sessions.sessions : []);
+    if (!list.length) { container.appendChild(el("div", "empty", "暂无会话映射")); return; }
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const box = el("div", "item");
+      const sid = item.advisor_session_id || item.session_id || "Session";
+      const head = el("div", "item-head");
+      head.appendChild(el("div", "item-title", sid));
+      box.appendChild(head);
+      const meta = [];
+      if (item.workspace_path) meta.push("工作区: " + item.workspace_path);
+      if (item.workspace_id) meta.push("Workspace ID: " + item.workspace_id);
+      if (item.ag_session_id) meta.push("AG: " + item.ag_session_id);
+      if (item.collab_mode) meta.push("模式: " + item.collab_mode);
+      if (item.active_loop_id) meta.push("Loop: " + item.active_loop_id);
+      if (item.pending_count !== undefined) meta.push("待审: " + item.pending_count);
+      if (item.updated_at) meta.push("更新: " + item.updated_at);
+      if (meta.length) box.appendChild(el("div", "item-meta", meta.join(" · ")));
+      if (item.gemini_chat_url) box.appendChild(el("div", "item-body", "Gemini 链接: " + item.gemini_chat_url));
+      container.appendChild(box);
+    }
+  }
+  function renderAdminFromSnapshot(s, st) {
+    const summary = combinedSummaryFromSnapshot(s, st);
+    renderAdminSummaryView(state.adminSummary || summary);
+    renderAdminWhitelist(s);
+  }
+
+  async function loadAdminAudit() {
+    const token = state.adminGate.next("admin", "audit");
+    try {
+      const audit = await callPanelAction("audit_logs", { limit: 80 });
+      if (!state.adminGate.isCurrent(token, "admin", "audit")) return;
+      if (audit && audit.ok !== false) {
+        const logs = Array.isArray(audit) ? audit : (audit.logs || audit.items || []);
+        renderItemList($("admin-audit-body"), logs, "暂无工具审计日志", {
+          titleKeys: ["message", "action", "event", "log_type", "id"],
+          metaKeys: ["log_type", "advisor_session_id", "workspace_id", "task_id", "created_at"],
+          bodyKeys: ["detail", "error", "summary"],
+          fallbackTitle: "Audit Log"
+        });
+      } else if (audit) {
+        clear($("admin-audit-body"));
+        $("admin-audit-body").appendChild(el("div", "empty", "审计日志加载失败：" + (audit.message || audit.error || "未知错误")));
+      }
+    } catch (err) {
+      if (!state.adminGate.isCurrent(token, "admin", "audit")) return;
+      clear($("admin-audit-body"));
+      $("admin-audit-body").appendChild(el("div", "empty", "审计日志加载失败"));
+    }
+  }
+  async function loadAdminPerf() {
+    const token = state.adminGate.next("admin", "perf");
+    try {
+      const perf = await callPanelAction("perf_summary", {});
+      if (!state.adminGate.isCurrent(token, "admin", "perf")) return;
+      if (perf && perf.ok !== false) {
+        renderKV($("admin-perf-body"), perf, "暂无性能摘要");
+      } else if (perf) {
+        renderKV($("admin-perf-body"), { error: perf.message || perf.error || "加载失败" }, "暂无性能摘要");
+      }
+    } catch (err) {
+      if (!state.adminGate.isCurrent(token, "admin", "perf")) return;
+      renderKV($("admin-perf-body"), { error: "性能摘要加载失败" }, "暂无性能摘要");
+    }
+  }
+  async function loadAdminData() {
+    const token = state.adminGate.next("admin", "summary");
+    try {
+      const summary = await callPanelAction("console_summary", {});
+      if (!state.adminGate.isCurrent(token, "admin", "summary")) return;
+      if (summary && summary.ok !== false) {
+        state.adminSummary = summary;
+        state.adminLoaded = true;
+        renderAdminSummaryView(summary);
+        renderAdminWhitelist(summary);
+        renderAdminInbox(summary.inbox || {});
+        renderAdminSessions(Array.isArray(summary.sessions) ? summary.sessions : []);
+        showAdminFeedback("", "");
+      } else if (summary && summary.error === "ADVISOR_DAEMON_OFFLINE") {
+        showAdminFeedback("守护进程离线，管理台为只读降级状态；可打开网页管理台兜底。", "error");
+      } else if (summary) {
+        showAdminFeedback("管理台状态加载失败：" + (summary.message || summary.error || "未知错误"), "error");
+      }
+    } catch (err) {
+      if (state.adminGate.isCurrent(token, "admin", "summary")) {
+        showAdminFeedback("管理台状态加载失败：" + ((err && err.message) || "网络错误"), "error");
+      }
+    }
+    await loadAdminAudit();
+    await loadAdminPerf();
+  }
+  async function refreshInboxOnly() {
+    try {
+      const inbox = await callPanelAction("inbox", {});
+      if (inbox && inbox.ok !== false) renderAdminInbox(inbox);
+      else if (inbox) showAdminFeedback("收件箱加载失败：" + (inbox.message || inbox.error || "未知错误"), "error");
+    } catch (err) {
+      showAdminFeedback("收件箱加载失败：" + ((err && err.message) || "网络错误"), "error");
+    }
+  }
+
+  function currentPausedWrites() {
+    if (state.adminSummary && typeof state.adminSummary.paused_writes === "boolean") return state.adminSummary.paused_writes;
+    const s = state.snapshot || {};
+    const st = s.status && typeof s.status === "object" ? s.status : {};
+    if (typeof st.paused_writes === "boolean") return st.paused_writes;
+    if (typeof s.paused_writes === "boolean") return s.paused_writes;
+    const active = s.active_session && typeof s.active_session === "object" ? s.active_session : {};
+    return active.paused_writes === true;
+  }
+
+  function openConfirmModal(pendingWrite) {
+    const action = pendingWrite.action;
+    clear($("confirm-summary"));
+    $("confirm-title").textContent = "确认管理操作：" + (CONFIRM_LABELS[action] || action);
+    $("confirm-summary").appendChild(el("div", "item-title", "操作: " + action));
+    $("confirm-summary").appendChild(el("div", "item-meta", "参数: " + formatValue(pendingWrite.preview || {})));
+    $("confirm-summary").appendChild(el("div", "note", "该操作只会在你点击“确认执行”后执行一次；确认码单次有效且两分钟内过期。"));
+    $("confirm-modal").hidden = false;
+    $("btn-confirm-ok").disabled = false;
+    try { $("btn-confirm-ok").focus(); } catch (_) {}
+  }
+  function closeConfirmModal(clearPending) {
+    $("confirm-modal").hidden = true;
+    if (clearPending) state.pendingConfirm = null;
+  }
+  function syncWriteButtons() {
+    updateWriteButtons();
+    const okBtn = $("btn-confirm-ok");
+    if (okBtn) okBtn.disabled = state.adminBusy || state.offline;
+  }
+  async function requestPanelWrite(action, params) {
+    const canonical = canonicalWriteAction(action);
+    if (!canonical) { showAdminFeedback("不支持的写操作", "error"); return; }
+    if (state.offline) { showAdminFeedback("守护进程离线，写操作已禁用；请稍后刷新或打开网页管理台。", "error"); return; }
+    if (state.adminBusy) return;
+    state.adminBusy = true;
+    syncWriteButtons();
+    showAdminFeedback("正在生成确认摘要…", "");
+    try {
+      const prep = await callPanelAction("prepare_action", { action: canonical, params: params || {} });
+      if (!prep || prep.ok === false) {
+        showAdminFeedback("准备失败：" + ((prep && (prep.message || prep.error)) || "未知错误"), "error");
+        return;
+      }
+      state.pendingConfirm = {
+        action: prep.action || canonical,
+        params: params && typeof params === "object" ? params : {},
+        nonce: prep.confirmation_nonce,
+        preview: prep.params_preview || params || {}
+      };
+      openConfirmModal(state.pendingConfirm);
+    } catch (err) {
+      showAdminFeedback("准备失败：" + ((err && err.message) || "网络错误"), "error");
+    } finally {
+      state.adminBusy = false;
+      syncWriteButtons();
+    }
+  }
+  async function confirmPanelWrite() {
+    const pendingWrite = state.pendingConfirm;
+    if (!pendingWrite || !pendingWrite.nonce) { closeConfirmModal(true); return; }
+    if (state.adminBusy) return;
+    closeConfirmModal(false);
+    state.pendingConfirm = null;
+    state.adminBusy = true;
+    syncWriteButtons();
+    showAdminFeedback("正在执行受控管理操作…", "");
+    try {
+      const params = Object.assign({}, pendingWrite.params, { panel_confirmed: true, confirmation_nonce: pendingWrite.nonce });
+      const data = await callPanelAction(pendingWrite.action, params);
+      if (!data || data.ok === false) {
+        showAdminFeedback("执行失败：" + ((data && (data.message || data.error)) || "未知错误"), "error");
+        return;
+      }
+      if (pendingWrite.action === "workspace_add") $("workspace-add-input").value = "";
+      showAdminFeedback("已完成：" + (CONFIRM_LABELS[pendingWrite.action] || pendingWrite.action), "ok");
+      await loadSnapshot();
+      if (!state.offline) {
+        if (state.mainView === "admin") await loadAdminData();
+        if (state.selectedSessionId) await loadSessionDetail(state.selectedSessionId);
+      }
+    } catch (err) {
+      showAdminFeedback("执行失败：" + ((err && err.message) || "网络错误"), "error");
+    } finally {
+      state.adminBusy = false;
+      syncWriteButtons();
+    }
+  }
+
+  async function loadSnapshot() {
+    const res = await callServerTool("advisor_app_action", { action: "snapshot" });
+    const data = extractStructured(res);
+    if (data) renderSnapshot(data);
+    else if (res && res.isError) throw new Error("snapshot failed");
+    return data;
+  }
+  let refreshing = false;
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    const btn = $("btn-refresh");
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+    try {
+      const data = await loadSnapshot();
+      if (!data) throw new Error("snapshot failed");
+      if (data.daemon_online !== false) {
+        if (state.mainView === "admin") await loadAdminData();
+        else if (state.selectedSessionId) await loadSessionDetail(state.selectedSessionId);
+      }
+      r44Refresh(state.mainView === "sessions" && Boolean(state.selectedSessionId)).catch(() => {});
+    } catch (_) {
+      btn.textContent = "刷新失败";
+      await new Promise((r) => setTimeout(r, 1200));
+    } finally {
+      refreshing = false;
+      btn.disabled = false;
+      btn.textContent = "刷新";
+    }
+  }
+
+  function setMainView(view) {
+    state.mainView = view === "admin" ? "admin" : "sessions";
+    $("view-sessions").hidden = state.mainView !== "sessions";
+    $("view-admin").hidden = state.mainView !== "admin";
+    $("nav-sessions").classList.toggle("active", state.mainView === "sessions");
+    $("nav-admin").classList.toggle("active", state.mainView === "admin");
+    if (state.mainView === "admin") loadAdminData();
+  }
+  function setSessionTab(tab) {
+    state.sessionTab = ["detail", "plan", "roadmap"].includes(tab) ? tab : "detail";
+    for (const t of ["detail", "plan", "roadmap"]) {
+      $("tab-" + t).classList.toggle("active", state.sessionTab === t);
+      $("session-panel-" + t).hidden = state.sessionTab !== t;
+    }
+    if (state.sessionTab === "roadmap" && state.selectedSessionId && !state.sessionDetail) {
+      loadSessionDetail(state.selectedSessionId);
+    }
+  }
+  function openConsole() { openLink(CONSOLE_URL).catch(() => {}); }
+
+  async function callLeadCommand(action, params) {
+    const res = await callServerTool("advisor_lead_command", Object.assign({ action: action }, params || {}));
+    return extractStructured(res);
+  }
+  function r44El(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function r44SetStatus(text, cls) {
+    const node = $("r44-status-line");
+    node.textContent = text || "";
+    node.className = "status-line" + (cls ? " " + cls : "");
+  }
+  function r44RenderControl(control) {
+    const c = control && typeof control === "object" ? control : {};
+    const paused = Boolean(c.paused);
+    const owner = String(c.control_owner || "gemini");
+    const kill = Boolean(c.paused_writes);
+    $("btn-r44-pause").disabled = paused || kill;
+    $("btn-r44-resume").disabled = !paused || kill;
+    $("btn-r44-takeover").disabled = owner === "local_user";
+    $("btn-r44-handback").disabled = owner !== "local_user";
+  }
+  function r44Clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+  function r44RenderCommands(commands) {
+    const box = $("r44-command-list");
+    r44Clear(box);
+    const list = Array.isArray(commands) ? commands : [];
+    if (!list.length) {
+      box.appendChild(r44El("div", "empty", "暂无主 Agent 命令"));
+      return;
+    }
+    list.slice(0, 20).forEach((raw) => {
+      const c = raw && typeof raw === "object" ? raw : {};
+      const card = r44El("div", "item");
+      card.setAttribute("data-r44-command-id", String(c.command_id || ""));
+      card.setAttribute("data-r44-status", String(c.status || ""));
+      card.appendChild(r44El("div", "item-title",
+        String(c.command_kind || "") + " · " + String(c.status || "") + " · " + String(c.permission_tier || c.tier || "") + " · " + String(c.summary || "")));
+      card.appendChild(r44El("div", "item-meta", "id=" + String(c.command_id || "-") + (c.error_code ? " · " + String(c.error_code) : "")));
+      if (String(c.status || "") === "PENDING_USER_APPROVAL" && c.user_confirmed !== true) {
+        const actions = r44El("div", "field-row");
+        const okBtn = r44El("button", "btn small primary", "确认执行（本地确认）");
+        okBtn.type = "button";
+        okBtn.setAttribute("data-r44-confirm", String(c.command_id || ""));
+        okBtn.addEventListener("click", () => { r44RunAction("lead_confirm", { command_id: String(c.command_id || ""), user_confirmed: true }); });
+        const noBtn = r44El("button", "btn small", "拒绝");
+        noBtn.type = "button";
+        noBtn.setAttribute("data-r44-reject", String(c.command_id || ""));
+        noBtn.addEventListener("click", () => { r44RunAction("lead_reject", { command_id: String(c.command_id || ""), reason: "panel_reject" }); });
+        actions.appendChild(okBtn);
+        actions.appendChild(noBtn);
+        card.appendChild(actions);
+      }
+      box.appendChild(card);
+    });
+  }
+  function r44RenderMemory(payload) {
+    const box = $("r44-memory-list");
+    r44Clear(box);
+    const data = payload && typeof payload === "object" ? payload : {};
+    const docs = Array.isArray(data.docs) ? data.docs : [];
+    const index = data.index && typeof data.index === "object" ? data.index : null;
+    const meta = $("r44-memory-meta");
+    if (index && typeof index.content === "string") {
+      meta.textContent = "工作区 " + String(data.workspace_id || "") + " · 索引 " + Number(index.size_bytes || 0) + "/" + Number(index.max_bytes || 4096) + " 字节";
+    } else {
+      meta.textContent = "工作区 " + String(data.workspace_id || "") + " · 文档 " + String(docs.length) + " 篇";
+    }
+    if (!docs.length) {
+      box.appendChild(r44El("div", "empty", "暂无编号记忆文档"));
+      return;
+    }
+    docs.slice(0, 50).forEach((d) => {
+      const doc = d && typeof d === "object" ? d : {};
+      const row = r44El("div", "item");
+      row.setAttribute("data-r44-doc-id", String(doc.doc_id || ""));
+      row.appendChild(r44El("div", "item-title", String(doc.doc_id || "") + " · [" + String(doc.kind || "") + "] " + String(doc.title || "")));
+      row.appendChild(r44El("div", "item-meta", String(doc.summary || "")));
+      const btn = r44El("button", "btn small", "读取文档（≤8KB）");
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await callLeadCommand("lead_memory_read", { doc_id: String(doc.doc_id || "") });
+          const body = $("r44-memory-body");
+          if (res && res.ok !== false) {
+            body.textContent = String(res.content || "");
+            body.hidden = false;
+            $("r44-memory-meta").textContent = String(res.doc_id || "") + " · " + String(res.kind || "") + " · 行 " + String(res.start_line || 1) + "-" + String(res.end_line || 0) + "/" + String(res.total_lines || 0) + " · 截断=" + String(Boolean(res.truncated));
+          } else {
+            r44SetStatus("读取失败：" + String((res && (res.message || res.error)) || "未知错误"), "error");
+          }
+        } catch (err) {
+          r44SetStatus("读取异常：" + String((err && err.message) || err), "error");
+        }
+      });
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  }
+  async function r44Refresh(includeMemory) {
+    const sid = state.selectedSessionId || "";
+    try {
+      const statusRes = await callLeadCommand("lead_status", sid ? { advisor_session_id: sid } : {});
+      if (statusRes && statusRes.ok !== false) r44RenderControl(statusRes);
+      const listRes = await callLeadCommand("lead_commands", sid ? { advisor_session_id: sid } : {});
+      if (listRes && listRes.ok !== false) {
+        if (listRes.control) r44RenderControl(listRes.control);
+        r44RenderCommands(listRes.commands || []);
+      }
+      if (includeMemory) {
+        const idx = await callLeadCommand("lead_memory_index", sid ? { advisor_session_id: sid } : {});
+        const lst = await callLeadCommand("lead_memory_list", sid ? { advisor_session_id: sid } : {});
+        if ((lst && lst.ok !== false) || (idx && idx.ok !== false)) {
+          r44RenderMemory(Object.assign({}, lst || {}, { index: idx && idx.ok !== false ? idx : null }));
+        } else {
+          r44SetStatus("记忆索引读取失败：" + String((idx && (idx.message || idx.error)) || "未知错误"), "error");
+        }
+      }
+    } catch (err) {
+      r44SetStatus("刷新失败：" + String((err && err.message) || err), "error");
+    }
+  }
+  async function r44RunAction(action, params) {
+    try {
+      const res = await callLeadCommand(action, params);
+      if (!res || res.ok === false) {
+        r44SetStatus(action + " 失败：" + String((res && (res.message || res.error)) || "未知错误"), "error");
+        return res;
+      }
+      r44SetStatus(action + " 完成", "");
+      await r44Refresh(false);
+      return res;
+    } catch (err) {
+      r44SetStatus(action + " 异常：" + String((err && err.message) || err), "error");
+      return null;
+    }
+  }
+  function bindEvents() {
+    $("btn-refresh").addEventListener("click", refresh);
+    for (const id of ["btn-console", "btn-console-tunnel", "btn-console-pin", "btn-console-sessions", "btn-console-seal", "btn-console-cleanup"]) {
+      $(id).addEventListener("click", openConsole);
+    }
+    $("nav-sessions").addEventListener("click", () => setMainView("sessions"));
+    $("nav-admin").addEventListener("click", () => setMainView("admin"));
+    for (const tab of ["detail", "plan", "roadmap"]) {
+      $("tab-" + tab).addEventListener("click", () => setSessionTab(tab));
+    }
+    $("session-select").addEventListener("change", (ev) => selectSession(ev.target.value));
+    $("roadmap-dir-select").addEventListener("change", (ev) => {
+      state.selectedDocDir = ev.target.value || "__all__";
+      state.selectedDocPath = "";
+      state.selectedDocData = null;
+      renderRoadmapPanel();
+    });
+    $("btn-roadmap-reload").addEventListener("click", () => { loadPlanningDocs(state.selectedSessionId); });
+    $("btn-workspace-add").addEventListener("click", () => {
+      const path = String($("workspace-add-input").value || "").trim();
+      if (!path) { showAdminFeedback("请输入工作区绝对路径", "error"); return; }
+      requestPanelWrite("workspace_add", { path: path });
+    });
+    $("btn-kill-switch").addEventListener("click", () => {
+      requestPanelWrite("set_paused_writes", { paused: !currentPausedWrites() });
+    });
+    $("btn-bridge-refresh").addEventListener("click", () => { requestPanelWrite("bridge_refresh", {}); });
+    $("btn-confirm-cancel").addEventListener("click", () => closeConfirmModal(true));
+    $("btn-confirm-ok").addEventListener("click", confirmPanelWrite);
+    $("btn-admin-inbox").addEventListener("click", refreshInboxOnly);
+    $("btn-admin-audit").addEventListener("click", loadAdminAudit);
+    $("btn-admin-perf").addEventListener("click", loadAdminPerf);
+    $("btn-r44-refresh").addEventListener("click", () => { r44Refresh(true); });
+    $("btn-r44-memory-refresh").addEventListener("click", () => { r44Refresh(true); });
+    $("btn-r44-pause").addEventListener("click", () => { r44RunAction("lead_pause", {}); });
+    $("btn-r44-resume").addEventListener("click", () => { r44RunAction("lead_resume", {}); });
+    $("btn-r44-takeover").addEventListener("click", () => { r44RunAction("lead_takeover", {}); });
+    $("btn-r44-handback").addEventListener("click", () => { r44RunAction("lead_handback", { snapshot_hash: "" }); });
+    $("btn-r44-stop").addEventListener("click", () => { r44RunAction("lead_stop", {}); });
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+    if (msg.id !== undefined && msg.id !== null && !msg.method) {
+      const p = pending.get(msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || "RPC error")); else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params && msg.params.hostContext ? msg.params.hostContext : msg.params);
+    } else if (msg.method === "ui/notifications/tool-input") {
+      const p = msg.params || {};
+      toolInput = p.arguments || p.input || {};
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const data = extractStructured(msg.params);
+      if (data) renderSnapshot(data);
+    }
+  });
+
+  function initialize() {
+    rpc("ui/initialize", {
+      protocolVersion: "2026-01-26",
+      appInfo: { name: "Gemini Advisor", version: "1.1.0" },
+      appCapabilities: {}
+    }).then((result) => {
+      if (result && result.hostContext) applyHostContext(result.hostContext);
+      notify("ui/notifications/initialized");
+    }).catch(() => {});
+  }
+
+  bindEvents();
+  renderSnapshot({});
+  renderSessionMeta();
+  resetSessionViews("尚未选择会话");
+  initialize();
+})();
+</script>
+</body>
+</html>

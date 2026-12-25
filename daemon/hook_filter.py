@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 from daemon.config import WorkspaceNotAllowedError, compute_workspace_id
-from daemon.contracts import AutoSubmitMode, ReviewState
+from daemon.contracts import AutoSubmitMode, ReviewState, normalize_auto_submit_mode
 from daemon.db import DuplicateRecordError, OptimisticLockError, RecordNotFoundError
 from daemon.redactor import redact_secrets, redact_value
 
@@ -646,10 +646,18 @@ class HookFilter:
         """Update a session's hook auto-capture mode (used by WS/orb menu)."""
 
         if not isinstance(mode, str):
-            raise HookFilterError("INVALID_MODE", "mode must be auto, key_only or paused", 400)
+            raise HookFilterError(
+                "INVALID_MODE",
+                "mode must be off, safe_auto, full_auto, auto, key_only or paused",
+                400,
+            )
         mode_value = mode.strip().lower()
         if mode_value not in {item.value for item in AutoSubmitMode}:
-            raise HookFilterError("INVALID_MODE", "mode must be auto, key_only or paused", 400)
+            raise HookFilterError(
+                "INVALID_MODE",
+                "mode must be off, safe_auto, full_auto, auto, key_only or paused",
+                400,
+            )
         if not isinstance(session_ref, str) or not session_ref.strip():
             raise HookFilterError("INVALID_REQUEST", "session reference is required", 400)
         ref = session_ref.strip()
@@ -690,6 +698,12 @@ class HookFilter:
                 workspace_id=session["workspace_id"],
                 advisor_session_id=session["advisor_session_id"],
             )
+            manager = getattr(self.daemon, "auto_handoff", None)
+            if manager is not None and hasattr(manager, "on_mode_changed"):
+                try:
+                    manager.on_mode_changed(session["advisor_session_id"], mode_value)
+                except Exception:
+                    pass
             return updated
 
     # ------------------------------------------------------------------
@@ -746,12 +760,26 @@ class HookFilter:
                 raise HookFilterError("SESSION_CONFLICT", str(exc), 409) from exc
             session = self.daemon.db.get_session(session["advisor_session_id"]) or session
             advisor_session_id = session["advisor_session_id"]
-            mode = str(session.get("auto_submit_mode") or AutoSubmitMode.KEY_ONLY.value)
+            mode = normalize_auto_submit_mode(
+                session.get("auto_submit_mode"),
+                default=normalize_auto_submit_mode(
+                    getattr(getattr(self.daemon, "config", None), "auto_submit_mode", "safe_auto"),
+                    default=AutoSubmitMode.SAFE_AUTO.value,
+                ),
+            )
 
             if mode == AutoSubmitMode.PAUSED.value:
                 return self._ignore(
                     classification,
                     reason="auto_submit_mode_paused",
+                    started=started,
+                    workspace_id=workspace_id,
+                    advisor_session_id=advisor_session_id,
+                )
+            if mode == AutoSubmitMode.OFF.value:
+                return self._ignore(
+                    classification,
+                    reason="auto_submit_mode_off",
                     started=started,
                     workspace_id=workspace_id,
                     advisor_session_id=advisor_session_id,
@@ -819,9 +847,20 @@ class HookFilter:
             state = self._edit_windows.get(key)
             existing = self.daemon.db.get_task(state.task_id) if state is not None else None
             current_gen = int(session.get("current_generation") or 1)
+            handoff_in_flight = False
+            manager = getattr(self.daemon, "auto_handoff", None)
+            if manager is not None and existing is not None:
+                try:
+                    handoff_in_flight = (
+                        manager.get_in_flight_handoff_for_task(str(existing["task_id"]))
+                        is not None
+                    )
+                except Exception:
+                    handoff_in_flight = False
             can_merge = (
                 state is not None
                 and existing is not None
+                and not handoff_in_flight
                 and (now - state.last_ts) <= self.debounce_seconds
                 and existing.get("review_state") == ReviewState.PENDING_TRIGGER.value
                 and int(existing.get("generation") or 0) == current_gen
@@ -894,6 +933,12 @@ class HookFilter:
                     workspace_id=workspace_id,
                     advisor_session_id=advisor_session_id,
                 )
+                manager = getattr(self.daemon, "auto_handoff", None)
+                if manager is not None and hasattr(manager, "on_task_updated"):
+                    try:
+                        manager.on_task_updated(session, updated)
+                    except Exception:
+                        pass
                 return {
                     "ok": True,
                     "accepted": True,
@@ -1213,6 +1258,12 @@ class HookFilter:
             workspace_id=workspace_id,
             advisor_session_id=advisor_session_id,
         )
+        try:
+            callback = getattr(self.daemon, "on_task_queued", None)
+            if callable(callback):
+                callback(session, task, source="hook", auto_dispatch=True)
+        except Exception:
+            pass
         return {
             "ok": True,
             "accepted": True,

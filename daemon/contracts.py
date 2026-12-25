@@ -41,9 +41,52 @@ class OrbState(str, Enum):
 
 
 class AutoSubmitMode(str, Enum):
+    """Hook/auto-submit policy per session.
+
+    R6 canonical modes are ``off`` / ``safe_auto`` / ``full_auto`` (default
+    ``safe_auto``). Legacy values remain accepted for existing databases and
+    clients and map to their historical behaviour.
+    """
+
+    OFF = "off"
+    SAFE_AUTO = "safe_auto"
+    FULL_AUTO = "full_auto"
+    # Legacy modes kept for backward compatibility.
     AUTO = "auto"
     KEY_ONLY = "key_only"
     PAUSED = "paused"
+
+
+AUTO_SUBMIT_AUTO_MODES = frozenset({"safe_auto", "full_auto", "auto"})
+
+
+def normalize_auto_submit_mode(value: Any, *, default: str = "safe_auto") -> str:
+    """Return a valid auto-submit mode string, falling back to *default*."""
+
+    if isinstance(value, AutoSubmitMode):
+        return value.value
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {member.value for member in AutoSubmitMode}:
+            return cleaned
+    return default
+
+
+class HandoffState(str, Enum):
+    """SQLite-backed auto-handoff state machine (R6)."""
+
+    PENDING_DEBOUNCE = "PENDING_DEBOUNCE"
+    PACKAGING = "PACKAGING"
+    QUEUED = "QUEUED"
+    DISPATCHED = "DISPATCHED"
+    SUBMITTED = "SUBMITTED"
+    GEMINI_READING = "GEMINI_READING"
+    VERDICT_SUBMITTED = "VERDICT_SUBMITTED"
+    DELIVERED_TO_AG = "DELIVERED_TO_AG"
+    SUPERSEDED = "SUPERSEDED"
+    RETRY_WAIT = "RETRY_WAIT"
+    NEEDS_MANUAL = "NEEDS_MANUAL"
+    BLOCKED_BY_KILL_SWITCH = "BLOCKED_BY_KILL_SWITCH"
 
 
 class TriggerType(str, Enum):
@@ -122,6 +165,7 @@ class SubmitVerdictInput(BaseModel):
     advice_for_ag: str = Field(default="", max_length=2000)
     issues: list[VerdictIssue] = Field(default_factory=list, max_length=50)
     user_confirmed: bool
+    loop_action: dict[str, Any] | None = None
 
 
 class SubmitVerdictResult(BaseModel):
@@ -136,6 +180,7 @@ class SubmitVerdictResult(BaseModel):
     task_id: str | None = None
     review_state: str | None = None
     snapshot_hash: str | None = None
+    loop_action: dict[str, Any] | None = None
 
 
 ForkFieldValue = Union[str, list[str]]

@@ -258,7 +258,14 @@ def test_frozen_contracts_enums_and_models():
         "BLOCKED",
         "OFFLINE",
     ]
-    assert [e.value for e in AutoSubmitMode] == ["auto", "key_only", "paused"]
+    assert [e.value for e in AutoSubmitMode] == [
+        "off",
+        "safe_auto",
+        "full_auto",
+        "auto",
+        "key_only",
+        "paused",
+    ]
     assert [e.value for e in TriggerType] == ["mcp", "hook", "manual"]
     assert [e.value for e in LogType] == [
         "ag_input",
@@ -522,6 +529,16 @@ EXPECTED_COLUMNS = {
         "archived_at",
         "created_at",
         "updated_at",
+        # R16 migration 003: per-session identity tuple and preferences.
+        "session_nonce",
+        "gemini_chat_id",
+        "chat_binding_state",
+        "preferred_model",
+        "preferred_thinking",
+        "history_epoch",
+        # R15 migration 004: deep collaboration state.
+        "collab_mode",
+        "active_loop_id",
     },
     "tasks": {
         "task_id",
@@ -586,13 +603,463 @@ EXPECTED_COLUMNS = {
         "payload_json",
         "created_at",
     },
+    "handoff_tasks": {
+        "handoff_id",
+        "task_id",
+        "advisor_session_id",
+        "workspace_id",
+        "ag_session_id",
+        "trigger_type",
+        "stage",
+        "snapshot_hash",
+        "generation",
+        "idempotency_key",
+        "state",
+        "auto_round_count",
+        "dispatch_attempts",
+        "max_attempts",
+        "reason",
+        "last_error",
+        "dispatch_ack_json",
+        "package_cache_json",
+        "package_cached_at",
+        "created_at",
+        "updated_at",
+        "dispatched_at",
+        "submitted_at",
+        "completed_at",
+    },
+    # R16/R17/R18 migration 003 tables.
+    "session_messages": {
+        "message_id",
+        "advisor_session_id",
+        "turn_id",
+        "request_id",
+        "role",
+        "kind",
+        "content",
+        "thinking",
+        "attachments_json",
+        "model",
+        "thinking_level",
+        "status",
+        "event_seq",
+        "retry_of_turn_id",
+        "created_at",
+        "updated_at",
+    },
+    "turn_queue": {
+        "turn_id",
+        "advisor_session_id",
+        "ag_session_id",
+        "request_id",
+        "queue_seq",
+        "state",
+        "prompt",
+        "mode",
+        "task_id",
+        "handoff_id",
+        "retry_of_turn_id",
+        "requires_mcp",
+        "bridge_epoch",
+        "expires_at",
+        "queue_position",
+        "blocking_session_id",
+        "error_code",
+        "error_message",
+        "payload_json",
+        "result_json",
+        "created_at",
+        "updated_at",
+        "dispatched_at",
+        "completed_at",
+    },
+    "daemon_meta": {
+        "key",
+        "value",
+        "updated_at",
+    },
+    # R15 migration 004 deep collaboration loop tables.
+    "loop_runs": {
+        "loop_run_id",
+        "workspace_id",
+        "workspace_path",
+        "advisor_session_id",
+        "root_goal",
+        "status",
+        "workspace_strategy",
+        "worktree_path",
+        "base_snapshot_hash",
+        "executor_profile_json",
+        "baseline_test_json",
+        "max_retries",
+        "generation",
+        "kill_switch_override",
+        "mode_b_enabled",
+        "active_shadow_id",
+        "baseline_snapshot_hash",
+        "auto_policy_mode",
+        "auto_consecutive_count",
+        "total_duration_ms",
+        "created_at",
+        "updated_at",
+    },
+    "loop_roadmaps": {
+        "roadmap_id",
+        "loop_run_id",
+        "version",
+        "status",
+        "plan_json",
+        "snapshot_hash",
+        "plan_verdict_task_id",
+        "approved_by_user",
+        "created_at",
+        "updated_at",
+        "armed_allowed_files_json",
+        "armed_at",
+        "armed_base_scope_hash",
+        "armed_expires_at",
+        "armed_idempotency_key",
+        "armed_phase_id",
+        "armed_result_json",
+        "armed_risk_level",
+        "armed_roadmap_version",
+        "armed_scope_hash",
+        "release_armed",
+    },
+    "loop_phases": {
+        "phase_id",
+        "loop_run_id",
+        "roadmap_id",
+        "phase_seq",
+        "title",
+        "objective",
+        "allowed_files_json",
+        "acceptance_criteria_json",
+        "mode_hint",
+        "risk_level",
+        "state",
+        "attempt_count",
+        "generation",
+        "same_error_streak",
+        "last_error_sig",
+        "savepoint_ref",
+        "shadow_id",
+        "escalation_count",
+        "l3_status",
+        "review_task_id",
+        "blind_review_required",
+        "blind_review_task_id",
+        "blind_review_session_id",
+        "cost_summary_json",
+        "created_at",
+        "updated_at",
+        "active_review_slot_hash",
+        "batch_group_id",
+        "needs_session_rotate",
+        "pre_gate_status",
+        "review_round",
+        "sealed_summary",
+    },
+    "loop_orders": {
+        "order_id",
+        "loop_run_id",
+        "phase_id",
+        "order_version",
+        "mode",
+        "status",
+        "created_by",
+        "confirmed_by_user",
+        "expected_base_hash",
+        "order_sha256",
+        "order_json",
+        "validation_errors_json",
+        "recovery_of_order_id",
+        "streak_reset_by",
+        "runner_profile_id",
+        "max_tool_steps",
+        "max_duration_s",
+        "auto_approved",
+        "auto_policy_reason",
+        "duration_ms",
+        "created_at",
+        "updated_at",
+        "auth_grant_id",
+        "auth_source",
+    },
+    "loop_reports": {
+        "report_id",
+        "loop_run_id",
+        "phase_id",
+        "order_id",
+        "attempt_no",
+        "status",
+        "mode_used",
+        "pre_snapshot_hash",
+        "post_snapshot_hash",
+        "verify_exit_code",
+        "failure_reason",
+        "error_sig",
+        "same_error_streak",
+        "restored_from_savepoint",
+        "duration_ms",
+        "changed_files_json",
+        "diff_stat_json",
+        "l1_l2_l3_json",
+        "log_excerpt_redacted",
+        "diff_excerpt_redacted",
+        "suggested_next",
+        "created_at",
+        "updated_at",
+    },
+    "loop_acceptances": {
+        "acceptance_id",
+        "phase_id",
+        "report_id",
+        "decision",
+        "diff_verdict",
+        "diff_gate_task_id",
+        "snapshot_hash",
+        "user_confirmed",
+        "reason",
+        "decided_at",
+        "actor",
+        "auth_grant_id",
+        "auth_source",
+    },
+    "loop_snapshots": {
+        "snapshot_id",
+        "loop_run_id",
+        "advisor_session_id",
+        "trigger_reason",
+        "base_snapshot_hash",
+        "snapshot_json",
+        "created_at",
+    },
+    "loop_events": {
+        "event_id",
+        "loop_run_id",
+        "event_type",
+        "phase_id",
+        "order_id",
+        "actor",
+        "from_state",
+        "to_state",
+        "payload_json",
+        "created_at",
+    },
+    # R15 migration 005 M2 shadow/baseline/escalation/capability tables.
+    "loop_shadows": {
+        "shadow_id",
+        "loop_run_id",
+        "phase_id",
+        "shadow_path",
+        "base_snapshot_hash",
+        "main_tree_digest",
+        "manifest_path",
+        "status",
+        "file_count",
+        "total_bytes",
+        "excluded_summary_json",
+        "conflict_artifact_path",
+        "created_at",
+        "updated_at",
+    },
+    "loop_baseline_suites": {
+        "baseline_id",
+        "workspace_path",
+        "snapshot_hash",
+        "suite_id",
+        "interpreter_sig",
+        "config_hash",
+        "collected_count",
+        "executed_count",
+        "exit_code",
+        "failed_keys_json",
+        "passed_keys_json",
+        "duration_ms",
+        "created_at",
+    },
+    "loop_escalation_bundles": {
+        "bundle_id",
+        "loop_run_id",
+        "phase_id",
+        "gate_task_id",
+        "trigger_reason",
+        "error_sig",
+        "bundle_json",
+        "resolution_action",
+        "resolved_by_order_id",
+        "created_at",
+    },
+    "loop_capability_cache": {
+        "profile_hash",
+        "executor_tier",
+        "probe_json",
+        "created_at",
+    },
+    # R15 migration 006 M3 policy/metrics/GC tables.
+    "loop_phase_metrics": {
+        "metric_id",
+        "loop_run_id",
+        "phase_id",
+        "order_id",
+        "seed_ms",
+        "exec_ms",
+        "verify_ms",
+        "diff_gate_ms",
+        "retry_count",
+        "added_lines",
+        "deleted_lines",
+        "est_prompt_chars",
+        "created_at",
+    },
+    "loop_gc_runs": {
+        "gc_run_id",
+        "dry_run",
+        "candidates_json",
+        "deleted_count",
+        "reclaimed_bytes",
+        "skipped_protected_count",
+        "error_summary",
+        "created_at",
+    },
+    # R24/R27/R29/R30/R31/R21 migrations 007-010.
+    "loop_phase_grants": {
+        "grant_id", "loop_run_id", "roadmap_id", "phase_id", "phase_seq",
+        "status", "source", "actor", "summary", "allowed_actions_json",
+        "user_confirmed", "granted_at", "granted_by_session", "consumed_at",
+        "revoked_at", "revoked_reason", "audit_json",
+    },
+    "loop_autonomy_grants": {
+        "grant_id", "loop_run_id", "status", "authorized_plan_hash",
+        "authorized_scope_hash", "keep_checkpoints_json", "max_phases",
+        "max_retries_per_phase", "expires_at", "issued_by", "issued_via",
+        "revoked_reason", "progress_json", "blocker_json", "scope_summary_json",
+        "plan_summary_json", "superseded_by", "started_at", "completed_at",
+        "created_at", "updated_at",
+    },
+    "loop_plan_reviews": {
+        "review_id", "loop_run_id", "plan_hash", "backend_id", "model_name",
+        "status", "prompt_sha256", "report_json", "user_decision", "decision_note",
+        "reviewer_kind", "reviewer_id", "reviewer_role", "reviewer_provider",
+        "error_code", "error_message", "bundle_bytes", "duration_ms",
+        "decided_at", "actor", "created_at", "finished_at",
+    },
+    "loop_decision_points": {
+        "loop_run_id", "roadmap_version", "decision_id", "roadmap_id",
+        "trigger_phase_seq", "trigger_point", "title", "category",
+        "payload_json", "payload_sha256", "status", "chosen_option_id",
+        "decision_rationale", "decided_by", "auto_allow_recommended",
+        "auto_grant_actor", "auto_grant_at", "decided_at", "created_at",
+        "updated_at",
+    },
+    "loop_state_ledgers": {
+        "loop_run_id", "ledger_version", "ledger_json", "est_tokens",
+        "last_phase_id", "last_snapshot_hash", "updated_at",
+    },
+    "loop_context_archives": {
+        "archive_id", "loop_run_id", "phase_id", "review_round", "kind",
+        "content_path_or_blob", "sha256", "byte_size", "created_at",
+    },
+    "loop_review_pulls": {
+        "pull_id", "gate_task_id", "phase_id", "pull_round", "request_key",
+        "paths_json", "lines_returned", "status", "created_at",
+    },
+    "loop_repo_map_cache": {
+        "cache_key", "extractor", "skeleton_text", "updated_at",
+    },
+    # REQ-010 migration 011: Gemini lead directive bridge.
+    "advisor_directives": {
+        "directive_id", "chain_id", "hop_count", "max_hops", "status",
+        "workspace_id", "workspace_path", "advisor_session_id", "ag_session_id",
+        "kind", "permission_mode", "allow_shell", "objective",
+        "acceptance_criteria_json", "write_domain", "allowed_paths_json",
+        "target_driver", "budget_json", "snapshot_hash", "origin_surface",
+        "confirmed_by_user", "confirmed_at", "rejected_at", "reject_reason",
+        "claimed_at", "claimed_by", "terminal_at", "report_status",
+        "created_at", "updated_at", "expires_at",
+    },
+    "advisor_directive_reports": {
+        "report_id", "directive_id", "status", "code", "summary",
+        "modified_paths_json", "created_at",
+    },
+    "advisor_boss_facts": {
+        "facts_id", "workspace_id", "workspace_path", "advisor_session_id",
+        "facts_sha256", "facts_json", "created_at", "expires_at",
+    },
+    "advisor_lead_sessions": {
+        "advisor_session_id", "ag_session_id", "workspace_id", "workspace_path",
+        "parent_advisor_session_id", "session_ids_json",
+        "previous_architecture_json", "status", "hub_connected",
+        "entered_at", "exited_at", "updated_at",
+    },
+    # R43/R44 migration 012: session memory + Gemini lead command routing.
+    "memory_sessions": {
+        "session_code", "advisor_session_id", "workspace_id", "status", "topic",
+        "next_doc_seq", "manifest_rel_path", "summary_rel_path",
+        "created_at", "updated_at", "archived_at",
+    },
+    "memory_docs": {
+        "doc_id", "session_code", "workspace_id", "kind", "title", "status",
+        "summary", "rel_path", "sha256", "byte_size", "line_count",
+        "est_tokens", "refs_json", "superseded_by", "created_at",
+        "updated_at", "updated_by",
+    },
+    "lead_commands": {
+        "command_id", "idempotency_key", "advisor_session_id", "ag_session_id",
+        "session_nonce", "workspace_id", "gemini_chat_id", "command_kind",
+        "permission_tier", "status", "summary", "payload_json",
+        "user_confirmed", "auth_source", "result_json", "error_code",
+        "exec_memory_doc_id", "created_at", "updated_at", "started_at",
+        "completed_at",
+    },
+    "lead_command_events": {
+        "event_id", "command_id", "from_status", "to_status", "actor",
+        "detail_json", "created_at",
+    },
+    # R47 migration 013 + R46 migration 014: harness execution ledger.
+    "harness_execution_ledger": {
+        "ledger_id", "workspace_id", "analysis_id", "binding_id",
+        "lead_command_id", "task_kind", "billing_domain", "provider_id",
+        "worker_id", "model_slug", "chunk_count", "input_bytes_redacted",
+        "tokens_in", "tokens_out", "est_cost_usd", "duration_ms",
+        "citation_verify_pass_rate", "cache_hit", "report_doc_id",
+        "status", "created_at",
+        "actor_role", "harness_task_id", "tier", "exit_code",
+        "token_usage_json", "receipt_sha256", "fallback_from",
+    },
+    # R46 migration 014: turbo grants.
+    "turbo_grants": {
+        "grant_id", "workspace_id", "workspace_path", "scope", "max_ttl_min",
+        "granted_by", "reason", "revoked_at", "created_at", "expires_at",
+    },
+    # R45 migration 015: bindings, local approvals and file-op audit.
+    "session_workspace_bindings": {
+        "binding_id", "advisor_session_id", "ag_session_id", "workspace_id",
+        "workspace_path", "project_root", "binding_state", "active_writer",
+        "created_by", "created_at", "updated_at", "archived_at",
+    },
+    "desktop_approvals": {
+        "approval_id", "workspace_id", "workspace_path", "advisor_session_id",
+        "ag_session_id", "op_type", "op_tier", "status", "request_json",
+        "preview_json", "decision_note", "decided_by", "created_at",
+        "expires_at", "decided_at",
+    },
+    "workspace_file_ops": {
+        "op_id", "workspace_id", "workspace_path", "advisor_session_id",
+        "ag_session_id", "op_kind", "rel_paths_json", "before_sha256",
+        "after_sha256", "diff_stat", "savepoint_dir", "status",
+        "error_code", "created_at", "finished_at",
+    },
 }
 
 
 def test_database_schema_wal_and_reopen_idempotent(tmp_path: Path):
     db_path = tmp_path / "advisor.sqlite3"
     with Database(db_path) as db:
-        assert db.schema_version == 1
+        # R16 migration 003 bumped to v3; R15/R24/R31/R21 migrations bump to v10; REQ-010 migration 011 bumps to v11; R43/R44 migration 012 bumps to v12; R47 migration 013 bumps to v13; R45/R46 migrations 014/015 bump to v15.
+        assert db.schema_version == 15
         assert db.journal_mode.lower() == "wal"
         fk_enabled = db._conn.execute("PRAGMA foreign_keys").fetchone()[0]
         assert int(fk_enabled) == 1
@@ -629,6 +1096,73 @@ def test_database_schema_wal_and_reopen_idempotent(tmp_path: Path):
             "idx_fork_source",
             "idx_memory_ws",
             "idx_journal_boot_seq",
+            "idx_handoff_session",
+            "idx_handoff_task",
+            "idx_handoff_state",
+            "idx_handoff_idem",
+            # R16 migration 003 indexes.
+            "idx_sessions_nonce",
+            "idx_sessions_chat_id",
+            "idx_session_messages_sid_time",
+            "idx_session_messages_turn",
+            "idx_turn_queue_state_seq",
+            "idx_turn_queue_session",
+            "idx_turn_queue_session_request",
+            # R15 migration 004 loop indexes.
+            "idx_loop_runs_session",
+            "idx_loop_runs_ws_status",
+            "idx_loop_roadmaps_run",
+            "idx_loop_phases_run_state",
+            "idx_loop_orders_phase",
+            "idx_loop_orders_status",
+            "idx_loop_reports_run",
+            "idx_loop_reports_phase_attempt",
+            "idx_loop_acceptances_phase",
+            "idx_loop_snapshots_run_created",
+            "idx_loop_events_run_event",
+            # R15 migration 005 M2 loop indexes.
+            "idx_loop_shadows_run_status",
+            "idx_loop_escalation_phase",
+            # R15 migration 006 M3 loop indexes.
+            "idx_loop_events_filter",
+            "idx_loop_phase_metrics_run",
+            "idx_loop_phase_metrics_phase",
+            "idx_loop_gc_runs_created",
+            # R27/R29/R31/R21 migrations 008-010 indexes.
+            "idx_loop_autonomy_grants_run",
+            "idx_loop_plan_reviews_run",
+            "idx_dp_roadmap",
+            "idx_dp_run_status",
+            "idx_lca_phase_kind",
+            "idx_lca_run_created",
+            "idx_lrp_task_round",
+            # REQ-010 migration 011 Gemini lead indexes.
+            "idx_advisor_directives_workspace_status",
+            "idx_advisor_directives_session_status",
+            "idx_advisor_reports_directive",
+            "idx_advisor_facts_workspace",
+            "idx_advisor_facts_expires",
+            "idx_advisor_lead_workspace",
+            "idx_advisor_lead_ag",
+            # R43/R44 migration 012 indexes.
+            "idx_memory_sessions_ws",
+            "idx_memory_docs_session",
+            "idx_memory_docs_ws",
+            "idx_lead_commands_ws_status",
+            "idx_lead_commands_session",
+            "idx_lead_command_events_cmd",
+            # R47 migration 013 + R46 migration 014 indexes.
+            "idx_harness_ledger_ws",
+            "idx_harness_ledger_analysis",
+            "idx_harness_ledger_domain",
+            "idx_harness_ledger_receipt",
+            "idx_turbo_grants_ws",
+            # R45 migration 015 indexes.
+            "idx_bindings_ws",
+            "idx_bindings_session",
+            "idx_desktop_approvals_status",
+            "idx_desktop_approvals_ws",
+            "idx_workspace_file_ops_ws",
         }
 
         session = db.create_session(
@@ -644,7 +1178,7 @@ def test_database_schema_wal_and_reopen_idempotent(tmp_path: Path):
         )
 
     with Database(db_path) as reopened:
-        assert reopened.schema_version == 1
+        assert reopened.schema_version == 15
         assert reopened.get_session_by_ag("ag-persist")["advisor_session_id"] == session[
             "advisor_session_id"
         ]
@@ -721,7 +1255,7 @@ def test_database_session_optimistic_lock_and_soft_archive(tmp_path: Path):
         adv_id = session["advisor_session_id"]
         assert session["version"] == 1
         assert session["current_generation"] == 1
-        assert session["auto_submit_mode"] == "key_only"
+        assert session["auto_submit_mode"] == "safe_auto"
         assert session["observed_exec_state"] == "IDLE"
         assert session["archived_at"] is None
 
@@ -1900,18 +2434,32 @@ def test_verdict_validator_rejects_schema_errors_without_pass(tmp_path: Path):
             result = validator.validate_and_store(payload)
             assert result.accepted is False
             assert result.error_code == expected_code
-            assert result.verdict == "ERROR"
-            assert result.review_state == "ERROR"
+            # Schema failures are recoverable: never terminal ERROR, never PASS.
+            assert result.verdict is None
+            assert result.review_state == "PENDING_TRIGGER"
             assert result.task_id == task["task_id"]
             row = db.get_task(task["task_id"])
-            assert row["review_state"] == "ERROR"
-            assert row["verdict"] == "ERROR"
+            assert row["review_state"] == "PENDING_TRIGGER"
+            assert row["verdict"] is None
             assert row["verdict"] != "PASS"
             assert row["user_confirmed"] == 0
             assert row["verdict_json"] is None
-            assert expected_code in (row["error_msg"] or "")
+            assert row["error_msg"] is None
             logs = db.list_logs(task_id=task["task_id"], log_type="remote_call")
-            assert any(expected_code in log["title"] for log in logs)
+            match_logs = [log for log in logs if expected_code in log["title"]]
+            assert match_logs
+            assert any(
+                json.loads(log.get("detail_json") or "{}").get("review_state_preserved")
+                == "PENDING_TRIGGER"
+                for log in match_logs
+            )
+
+            # Retry with a valid payload must still succeed on the same task.
+            repaired = make_verdict_payload(task["task_id"], snapshot.snapshot_hash)
+            repaired_result = validator.validate_and_store(repaired)
+            assert repaired_result.accepted is True
+            assert repaired_result.review_state == "READY"
+            assert repaired_result.verdict == "PASS"
 
         unknown = validator.validate_and_store(
             make_verdict_payload("task_missing", "hash_missing")

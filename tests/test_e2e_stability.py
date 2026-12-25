@@ -600,7 +600,13 @@ def test_healthz_contract_and_launcher_helpers(tmp_path: Path):
         health_resp = http_request(rd.local_port, "GET", "/healthz")
         assert health_resp.status_code == 200
         assert health_resp.headers.get("content-type", "").startswith("application/json")
-        assert health_resp.json() == {"ok": True, "protocol_version": PROTOCOL_VERSION}
+        health_body = health_resp.json()
+        assert health_body["ok"] is True
+        assert health_body["protocol_version"] == PROTOCOL_VERSION
+        assert isinstance(health_body.get("daemon_version"), str) and health_body["daemon_version"]
+        assert isinstance(health_body.get("boot_id"), str) and health_body["boot_id"]
+        assert "gemini_lead" in health_body.get("supported_collab_modes", [])
+        assert health_body.get("features", {}).get("gemini_lead") is True
 
         # Host header validation still applies to /healthz.
         bad_host = http_request(
@@ -621,10 +627,10 @@ def test_healthz_contract_and_launcher_helpers(tmp_path: Path):
         remote_health = http_request(rd.remote_port, "GET", "/healthz")
         assert remote_health.status_code == 404
 
-        assert launcher.check_health(rd.local_port) == {
-            "ok": True,
-            "protocol_version": PROTOCOL_VERSION,
-        }
+        checked_health = launcher.check_health(rd.local_port)
+        assert checked_health is not None
+        assert checked_health["ok"] is True
+        assert checked_health["protocol_version"] == PROTOCOL_VERSION
         assert launcher.check_health(rd.remote_port) is None
         assert launcher.check_health(free_port()) is None
 

@@ -158,6 +158,7 @@ class OrbWidget(QWidget):
     left_click_requested = Signal()
     tunnel_toggle_requested = Signal()
     open_console_requested = Signal()
+    workspace_add_current_requested = Signal()
     bind_clipboard_requested = Signal()
     copy_pending_prompt_requested = Signal()
     copy_fork_prompt_requested = Signal()
@@ -167,6 +168,7 @@ class OrbWidget(QWidget):
     hide_to_tray_requested = Signal()
     quit_requested = Signal()
     drag_finished = Signal(int, int)
+    desktop_approval_open_requested = Signal()
 
     def __init__(
         self,
@@ -199,6 +201,8 @@ class OrbWidget(QWidget):
         self._win32_style_applied = False
         self._tunnel_running = False
         self._auto_submit_mode = "key_only"
+        self._workspace_info: dict[str, Any] = {}
+        self._pending_desktop_approvals: list[dict[str, Any]] = []
         self._menu_open = False
         self._last_menu: QMenu | None = None
 
@@ -426,13 +430,19 @@ class OrbWidget(QWidget):
                 lines = [str(item) for item in list(provider())[:3]]
                 while len(lines) < 3:
                     lines.append("")
+                if self._pending_desktop_approvals:
+                    lines[2] = f"桌面端待确认: {len(self._pending_desktop_approvals)} 项（右键审批）"
                 return lines
             except Exception:
                 pass
         return [
             f"Gemini Advisor · {self._state}",
             f"待审: 0 (后台其他会话待审: 0)",
-            "终审: 无有效 PASS",
+            (
+                f"桌面端待确认: {len(self._pending_desktop_approvals)} 项（右键审批）"
+                if self._pending_desktop_approvals
+                else "终审: 无有效 PASS"
+            ),
         ]
 
     def show_hover(self, lines: Iterable[str] | None = None) -> None:
@@ -486,6 +496,13 @@ class OrbWidget(QWidget):
     def set_tunnel_running(self, running: bool) -> None:
         self._tunnel_running = bool(running)
 
+    def set_workspace_info(self, info: Any) -> None:
+        self._workspace_info = dict(info) if isinstance(info, dict) else {}
+
+    @property
+    def workspace_info(self) -> dict[str, Any]:
+        return dict(self._workspace_info)
+
     def set_l2_isolation_enabled(self, enabled: bool = True) -> None:
         self._l2_isolation_enabled = bool(enabled)
 
@@ -503,6 +520,20 @@ class OrbWidget(QWidget):
     def auto_submit_mode(self) -> str:
         return self._auto_submit_mode
 
+    def set_desktop_approvals(self, approvals: Iterable[dict[str, Any]]) -> None:
+        self._pending_desktop_approvals = [
+            dict(item) for item in approvals if isinstance(item, dict) and item.get("approval_id")
+        ]
+        try:
+            self._update_tooltip()
+        except Exception:
+            pass
+        if self.hover_capsule.isVisible():
+            self.refresh_hover()
+
+    def desktop_approval_count(self) -> int:
+        return len(self._pending_desktop_approvals)
+
     def build_context_menu(self) -> QMenu:
         """Build the compact 7-item context menu."""
 
@@ -516,6 +547,59 @@ class OrbWidget(QWidget):
         tunnel_action = menu.addAction(tunnel_label)
         tunnel_action.setData("tunnel_toggle")
         tunnel_action.triggered.connect(lambda _checked=False: self.tunnel_toggle_requested.emit())
+
+        if self._pending_desktop_approvals:
+            apr_action = menu.addAction(
+                f"桌面端待确认 ({len(self._pending_desktop_approvals)})…"
+            )
+            apr_action.setData("desktop_approval_open")
+            apr_action.triggered.connect(
+                lambda _checked=False: self.desktop_approval_open_requested.emit()
+            )
+
+        ws_info = self._workspace_info if isinstance(self._workspace_info, dict) else {}
+        ws_path = str(ws_info.get("path") or "").strip()
+        ws_status = str(ws_info.get("status") or "unbound")
+        ws_can_add = bool(ws_info.get("can_add")) and ws_status == "can_add"
+        ws_labels = {
+            "allowed": "已放行",
+            "can_add": "可加入",
+            "path_missing": "路径不存在",
+            "unbound": "未绑定目录",
+            "offline": "服务离线",
+        }
+        ws_label = ws_labels.get(ws_status, "未绑定目录")
+        if ws_status == "can_add" and not ws_can_add:
+            ws_label = "不可加入"
+        ws_basename = ws_path.replace("\\", "/").rstrip("/").split("/")[-1] if ws_path else "未绑定"
+        ws_meta = menu.addAction(f"当前工作区：{ws_basename} · {ws_label}")
+        ws_meta.setData("workspace_info")
+        ws_meta.setEnabled(False)
+        if ws_path:
+            ws_meta.setToolTip(ws_path)
+        if ws_can_add:
+            ws_action_label = "将当前工作区加入白名单…"
+        elif ws_status == "allowed":
+            ws_action_label = "当前工作区已在白名单"
+        elif ws_status == "path_missing":
+            ws_action_label = "工作区路径不存在，无法加入白名单"
+        elif ws_status == "offline":
+            ws_action_label = "Daemon 离线，无法加入白名单"
+        elif ws_status == "unbound":
+            ws_action_label = "当前会话未绑定工作区"
+        else:
+            ws_action_label = "当前工作区不可加入白名单"
+        ws_action = menu.addAction(ws_action_label)
+        ws_action.setData("workspace_add_current")
+        ws_action.setEnabled(bool(ws_can_add))
+        if ws_can_add:
+            ws_action.setToolTip(ws_path)
+        else:
+            ws_action.setToolTip(str(ws_info.get("reason_message") or ws_label))
+        ws_action.triggered.connect(
+            lambda _checked=False: self.workspace_add_current_requested.emit()
+        )
+        menu.addSeparator()
 
         console_action = menu.addAction("打开本机网页管理台")
         console_action.setData("open_console")

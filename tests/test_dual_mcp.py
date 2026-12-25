@@ -669,6 +669,12 @@ def test_runtime_auth_host_bearer_console_and_lock(tmp_path: Path):
         assert len(data["pin"]) == 6 and data["pin"].isdigit()
         workspace_paths = [item["path"] for item in data["workspaces"]]
         assert str(rd.repo) in workspace_paths
+        assert isinstance(data.get("bridge_connected"), bool)
+        assert isinstance(data.get("overlay_connected"), bool)
+        assert isinstance(data.get("queue_depth"), int)
+        assert "active_turn" in data
+        assert isinstance(data.get("queue_state"), dict)
+        assert data["queue_state"].get("queue_length") == data["queue_depth"]
 
         root = api_get(rd, "/", token=False, follow_redirects=False)
         assert root.status_code in (302, 307, 308)
@@ -988,7 +994,7 @@ def test_remote_port_isolation_blocks_all_local_admin_endpoints(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 4. Remote Streamable HTTP MCP six tools end-to-end
+# 4. Remote Streamable HTTP MCP eight tools end-to-end
 # ---------------------------------------------------------------------------
 def test_streamable_http_six_tools_review_workflow(tmp_path: Path):
     with running_daemon(tmp_path) as rd:
@@ -996,7 +1002,7 @@ def test_streamable_http_six_tools_review_workflow(tmp_path: Path):
         access_token = flow["access_token"]
 
         tool_names = mcp_list_tools(rd, access_token)
-        assert len(tool_names) == 6
+        assert len(tool_names) == 20
         assert set(tool_names) == set(REMOTE_TOOL_NAMES)
 
         push = local_push(rd)
@@ -2173,12 +2179,24 @@ def test_real_stdio_bridge_all_six_tools_and_offline_timeout(tmp_path: Path):
         expected_tools = {
             "advisor_push",
             "advisor_pull",
+            "advisor_shadow_push",
             "advisor_report_error",
             "advisor_fork_session",
             "advisor_memory",
+            "advisor_loop_op",
+            "advisor_control",
             "advisor_status",
+            "advisor_open_panel",
+            "advisor_app_action",
+            "advisor_fact_gate",
+            "advisor_sync_planning",
+            # REQ-010 Gemini lead bridge tools.
+            "propose_ag_directive",
+            "get_boss_facts",
+            "advisor_memory_doc",
+            "advisor_lead_command",
         }
-        assert len(phase1["names"]) == 6
+        assert len(phase1["names"]) == 17
         assert set(phase1["names"]) == expected_tools
 
         push_data = phase1["push"]

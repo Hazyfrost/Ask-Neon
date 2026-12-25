@@ -1,0 +1,10 @@
+{
+  "name": "ag-advisor-overlay",
+  "version": "2.0.0-r24",
+  "bundle_version": "r40-req010-20261222-1",
+  "protocol_version": 1,
+  "entry": "loader.js",
+  "bundle": "bundle.js",
+  "roles": ["ag_overlay", "pwa_bridge"],
+  "handshake_endpoint": "/overlay/handshake"
+}

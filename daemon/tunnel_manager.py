@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from daemon.proc_utils import hidden_subprocess_kwargs
+
 CLOUDFLARED_URL_RE = re.compile(r"https://[A-Za-z0-9-]+\.trycloudflare\.com")
 
 
@@ -311,9 +313,7 @@ def _default_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedPr
         "errors": "replace",
         "timeout": max(0.5, float(timeout)),
     }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, **kwargs)
+    return subprocess.run(cmd, **kwargs, **hidden_subprocess_kwargs())
 
 
 def _default_popen(
@@ -329,9 +329,7 @@ def _default_popen(
     }
     if env is not None:
         kwargs["env"] = dict(env)
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.Popen(cmd, **kwargs)
+    return subprocess.Popen(cmd, **kwargs, **hidden_subprocess_kwargs())
 
 
 def _default_public_url_probe(public_url: str, timeout: float) -> tuple[bool, str]:
