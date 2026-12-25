@@ -834,32 +834,126 @@ class ForkEngine:
                 raise
         return self._enrich_snapshot(row)
 
+    def resolve_source_ag_session_id(
+        self,
+        workspace_path: str | os.PathLike[str],
+        source_ag_session_id: str = "",
+        *,
+        target_ag_session_id: str = "",
+        source_title: str = "",
+    ) -> str:
+        raw_src = str(source_ag_session_id or "").strip()
+        title_q = str(source_title or "").strip()
+        if raw_src and raw_src.lower() not in ("auto", "latest"):
+            return raw_src
+        root = (
+            self.config.ensure_allowed_workspace(workspace_path)
+            if self.config is not None
+            else workspace_path
+        )
+        workspace_id = compute_workspace_id(root)
+        candidates = [
+            s
+            for s in self.db.list_sessions(workspace_id=workspace_id, include_archived=False)
+            if s.get("ag_session_id") and s.get("ag_session_id") != target_ag_session_id
+        ]
+        if title_q:
+            q_lower = title_q.lower()
+            exact = [s for s in candidates if str(s.get("title") or "").strip().lower() == q_lower]
+            matched = exact or [
+                s for s in candidates if q_lower in str(s.get("title") or "").strip().lower()
+            ]
+            if not matched:
+                raise ForkError(f"no source session matching title {title_q!r} in workspace")
+            bound = [s for s in matched if (s.get("gemini_chat_url") or "").strip()]
+            chosen = bound[0] if bound else matched[0]
+            return str(chosen["ag_session_id"])
+
+        bound = [s for s in candidates if (s.get("gemini_chat_url") or "").strip()]
+        if bound:
+            return str(bound[0]["ag_session_id"])
+        if candidates:
+            return str(candidates[0]["ag_session_id"])
+        raise ForkError("no previous session found in workspace for auto handover")
+
     def fork_session(
         self,
         workspace_path: str | os.PathLike[str],
-        source_ag_session_id: str,
-        target_ag_session_id: str,
+        source_ag_session_id: str = "",
+        target_ag_session_id: str = "",
         *,
         handoff_goal: str = "",
+        migrate_chat: bool = False,
+        inherit_collab_mode: bool = True,
+        source_title: str = "",
     ) -> dict[str, Any]:
-        if source_ag_session_id == target_ag_session_id:
+        resolved_source_ag = self.resolve_source_ag_session_id(
+            workspace_path,
+            source_ag_session_id,
+            target_ag_session_id=target_ag_session_id,
+            source_title=source_title,
+        )
+        if resolved_source_ag == target_ag_session_id:
             raise ForkError("source_ag_session_id and target_ag_session_id must differ")
-        source = self.ensure_session(workspace_path, source_ag_session_id)
+        source = self.ensure_session(workspace_path, resolved_source_ag)
         target = self.ensure_session(
             workspace_path,
             target_ag_session_id,
-            parent_ag_session_id=source_ag_session_id,
+            parent_ag_session_id=resolved_source_ag,
         )
         snapshot = self.get_fork_snapshot(
             workspace_path,
-            source_ag_session_id,
+            resolved_source_ag,
             handoff_goal=handoff_goal,
         )
+        source_chat_url = (source.get("gemini_chat_url") or "").strip() or None
+        target_chat_url = (target.get("gemini_chat_url") or "").strip() or None
+        chat_migrated = False
+        migrated_chat_url: str | None = None
+        updated_source = source
+        target_updates: dict[str, Any] = {
+            "parent_ag_session_id": resolved_source_ag,
+            "fork_snapshot_id": snapshot["snapshot_id"],
+        }
+
+        if migrate_chat and source_chat_url:
+            if target_chat_url and target_chat_url != source_chat_url:
+                raise ForkError(
+                    "target session is already bound to a different Gemini chat; cannot migrate_chat"
+                )
+            source_updates: dict[str, Any] = {
+                "gemini_chat_url": None,
+                "archived_at": source.get("archived_at") or utc_now_iso(),
+            }
+            if source.get("active_loop_id") and not target.get("active_loop_id"):
+                source_updates["active_loop_id"] = None
+                target_updates["active_loop_id"] = source["active_loop_id"]
+            updated_source = self.db.update_session_fields(
+                source["advisor_session_id"],
+                expected_version=int(source["version"]),
+                **source_updates,
+            )
+            target_updates["gemini_chat_url"] = source_chat_url
+            if source.get("preferred_model") and not target.get("preferred_model"):
+                target_updates["preferred_model"] = source["preferred_model"]
+            if source.get("preferred_thinking") and not target.get("preferred_thinking"):
+                target_updates["preferred_thinking"] = source["preferred_thinking"]
+            chat_migrated = True
+            migrated_chat_url = source_chat_url
+
+        inherited_collab_mode: str | None = None
+        if (
+            inherit_collab_mode
+            and source.get("collab_mode") == "deep"
+            and (target.get("collab_mode") or "daily") == "daily"
+        ):
+            target_updates["collab_mode"] = "deep"
+            inherited_collab_mode = "deep"
+
         updated_target = self.db.update_session_fields(
             target["advisor_session_id"],
             expected_version=int(target["version"]),
-            parent_ag_session_id=source_ag_session_id,
-            fork_snapshot_id=snapshot["snapshot_id"],
+            **target_updates,
         )
         bound = self.db.bind_fork_snapshot_target(
             snapshot["snapshot_id"], target_ag_session_id
@@ -867,6 +961,9 @@ class ForkEngine:
         return {
             "fork_snapshot_id": bound["snapshot_id"],
             "snapshot": self._enrich_snapshot(bound),
-            "source_session": source,
+            "source_session": updated_source,
             "target_session": updated_target,
+            "chat_migrated": chat_migrated,
+            "migrated_chat_url": migrated_chat_url,
+            "inherited_collab_mode": inherited_collab_mode,
         }

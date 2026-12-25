@@ -59,6 +59,14 @@ class RecordNotFoundError(LookupError):
     """Raised when a requested row does not exist."""
 
 
+class StateConflictError(RuntimeError):
+    """Raised when an optimistic CAS update fails because current status changed."""
+
+    def __init__(self, message: str, *, current_status: str = "") -> None:
+        super().__init__(message)
+        self.current_status = current_status
+
+
 class DuplicateRecordError(DatabaseError):
     """Raised when inserting a record that must be unique conflicts."""
 
@@ -1437,6 +1445,677 @@ class Database:
             if changed == 0:
                 raise RecordNotFoundError(f"memory not found: {mid}")
         return self.get_memory(mid)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # R43: session-scoped numbered memory
+    # ------------------------------------------------------------------
+
+    _MEMORY_KINDS = {"req", "files", "idea", "plan", "exec", "decision"}
+    _MEMORY_STATUSES = {"draft", "active", "superseded", "archived"}
+
+    def get_memory_session(self, session_code: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            "SELECT * FROM memory_sessions WHERE session_code = ?",
+            (_require_nonempty_str(session_code, "session_code"),),
+        )
+
+    def allocate_memory_session(
+        self,
+        *,
+        workspace_id: str,
+        advisor_session_id: str,
+        topic: str = "",
+    ) -> dict[str, Any]:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        adv = _optional_str(advisor_session_id, "advisor_session_id") or ""
+        topic_val = _optional_str(topic, "topic") or ""
+        with self._lock:
+            self._check_open()
+            existing = self._fetchone(
+                "SELECT * FROM memory_sessions WHERE workspace_id = ? AND advisor_session_id = ? "
+                "AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                (ws, adv),
+            )
+            if existing is not None:
+                return existing
+            row = self._conn.execute(
+                "SELECT session_code FROM memory_sessions "
+                "ORDER BY LENGTH(session_code) DESC, session_code DESC LIMIT 1"
+            ).fetchone()
+            next_num = int(row[0][1:]) + 1 if row and re.fullmatch(r"S\d{3,}", row[0]) else 1
+            code = f"S{next_num:03d}"
+            now = utc_now_iso()
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO memory_sessions "
+                    "(session_code, advisor_session_id, workspace_id, status, topic, next_doc_seq, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'active', ?, 1, ?, ?)",
+                    (code, adv, ws, topic_val, now, now),
+                )
+        return self.get_memory_session(code)  # type: ignore[return-value]
+
+    def ensure_legacy_memory_session(
+        self,
+        *,
+        workspace_id: str,
+        topic: str = "Legacy plans import",
+    ) -> dict[str, Any]:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        topic_val = _optional_str(topic, "topic") or ""
+        with self._lock:
+            self._check_open()
+            existing = self._fetchone(
+                "SELECT * FROM memory_sessions WHERE session_code = 'S000'"
+            )
+            if existing is not None:
+                return existing
+            now = utc_now_iso()
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO memory_sessions "
+                    "(session_code, advisor_session_id, workspace_id, status, topic, "
+                    "next_doc_seq, created_at, updated_at) "
+                    "VALUES ('S000', '', ?, 'active', ?, 1, ?, ?)",
+                    (ws, topic_val, now, now),
+                )
+        return self.get_memory_session("S000")  # type: ignore[return-value]
+
+    def next_memory_doc_seq(self, session_code: str) -> int:
+        code = _require_nonempty_str(session_code, "session_code")
+        with self._lock:
+            self._check_open()
+            row = self._conn.execute(
+                "SELECT next_doc_seq FROM memory_sessions WHERE session_code = ?",
+                (code,),
+            ).fetchone()
+            if row is None:
+                raise RecordNotFoundError(f"memory session not found: {session_code}")
+            seq = int(row[0])
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE memory_sessions SET next_doc_seq = ?, updated_at = ? WHERE session_code = ?",
+                    (seq + 1, utc_now_iso(), code),
+                )
+            return seq
+
+    def upsert_memory_doc(
+        self,
+        *,
+        doc_id: str,
+        session_code: str,
+        workspace_id: str,
+        kind: str,
+        rel_path: str,
+        title: str = "",
+        status: str = "draft",
+        summary: str = "",
+        sha256: str = "",
+        byte_size: int = 0,
+        line_count: int = 0,
+        est_tokens: int = 0,
+        refs: Any = None,
+        superseded_by: str = "",
+        updated_by: str = "",
+    ) -> dict[str, Any]:
+        did = _require_nonempty_str(doc_id, "doc_id")
+        code = _require_nonempty_str(session_code, "session_code")
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        if kind not in self._MEMORY_KINDS:
+            raise ValueError(f"invalid memory kind: {kind!r}")
+        if status not in self._MEMORY_STATUSES:
+            raise ValueError(f"invalid memory status: {status!r}")
+        now = utc_now_iso()
+        params = (
+            did,
+            code,
+            ws,
+            kind,
+            _optional_str(title, "title") or "",
+            status,
+            _optional_str(summary, "summary") or "",
+            _require_nonempty_str(rel_path, "rel_path"),
+            _optional_str(sha256, "sha256") or "",
+            _require_int(byte_size, "byte_size", minimum=0),
+            _require_int(line_count, "line_count", minimum=0),
+            _require_int(est_tokens, "est_tokens", minimum=0),
+            _serialize_json([] if refs is None else refs, "refs"),
+            _optional_str(superseded_by, "superseded_by") or "",
+            _optional_str(updated_by, "updated_by") or "",
+            now,
+            now,
+        )
+        with self._lock:
+            self._check_open()
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO memory_docs (doc_id, session_code, workspace_id, kind, title, status, "
+                        "summary, rel_path, sha256, byte_size, line_count, est_tokens, refs_json, "
+                        "superseded_by, created_at, updated_at, updated_by) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(doc_id) DO UPDATE SET "
+                        "session_code = excluded.session_code, workspace_id = excluded.workspace_id, "
+                        "kind = excluded.kind, title = excluded.title, status = excluded.status, "
+                        "summary = excluded.summary, rel_path = excluded.rel_path, sha256 = excluded.sha256, "
+                        "byte_size = excluded.byte_size, line_count = excluded.line_count, "
+                        "est_tokens = excluded.est_tokens, refs_json = excluded.refs_json, "
+                        "superseded_by = excluded.superseded_by, updated_at = excluded.updated_at, "
+                        "updated_by = excluded.updated_by",
+                        params,
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError(f"failed to upsert memory doc: {exc}") from exc
+        return self.get_memory_doc(did)  # type: ignore[return-value]
+
+    def get_memory_doc(self, doc_id: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            "SELECT * FROM memory_docs WHERE doc_id = ?",
+            (_require_nonempty_str(doc_id, "doc_id"),),
+        )
+
+    def list_memory_docs(
+        self,
+        *,
+        session_code: str | None = None,
+        workspace_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_code is not None:
+            clauses.append("session_code = ?")
+            params.append(_require_nonempty_str(session_code, "session_code"))
+        if workspace_id is not None:
+            clauses.append("workspace_id = ?")
+            params.append(_require_nonempty_str(workspace_id, "workspace_id"))
+        if status is not None:
+            if status not in self._MEMORY_STATUSES:
+                raise ValueError(f"invalid memory status: {status!r}")
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM memory_docs{where} ORDER BY session_code ASC, doc_id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(_require_int(limit, "limit", minimum=1))
+        return self._fetchall(sql, tuple(params))
+
+    def update_memory_doc_status(
+        self,
+        doc_id: str,
+        status: str,
+        *,
+        superseded_by: str = "",
+    ) -> dict[str, Any] | None:
+        did = _require_nonempty_str(doc_id, "doc_id")
+        if status not in self._MEMORY_STATUSES:
+            raise ValueError(f"invalid memory status: {status!r}")
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE memory_docs SET status = ?, superseded_by = ?, updated_at = ? WHERE doc_id = ?",
+                    (status, _optional_str(superseded_by, "superseded_by") or "", utc_now_iso(), did),
+                )
+                if cur.rowcount == 0:
+                    return None
+        return self.get_memory_doc(did)
+
+    def search_memory_docs(
+        self,
+        *,
+        workspace_id: str,
+        session_code: str | None = None,
+        kind: str | None = None,
+        keyword: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        lim = _require_int(limit, "limit", minimum=1)
+        if lim > 50:
+            raise ValueError("limit must be <= 50")
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws]
+        if session_code is not None:
+            clauses.append("session_code = ?")
+            params.append(_require_nonempty_str(session_code, "session_code"))
+        if kind is not None:
+            if kind not in self._MEMORY_KINDS:
+                raise ValueError(f"invalid memory kind: {kind!r}")
+            clauses.append("kind = ?")
+            params.append(kind)
+        kw = _optional_str(keyword, "keyword") or ""
+        if kw.strip():
+            pattern = f"%{kw.strip()}%"
+            clauses.append("(title LIKE ? OR summary LIKE ?)")
+            params.extend([pattern, pattern])
+        sql = (
+            "SELECT * FROM memory_docs WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY updated_at DESC LIMIT ?"
+        )
+        params.append(lim)
+        return self._fetchall(sql, tuple(params))
+
+    def get_active_memory_session(
+        self, workspace_id: str, advisor_session_id: str
+    ) -> dict[str, Any] | None:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        adv = _optional_str(advisor_session_id, "advisor_session_id") or ""
+        return self._fetchone(
+            "SELECT * FROM memory_sessions WHERE workspace_id = ? "
+            "AND advisor_session_id = ? AND status = 'active' "
+            "ORDER BY session_code DESC LIMIT 1",
+            (ws, adv),
+        )
+
+    def list_memory_sessions(
+        self,
+        workspace_id: str,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws]
+        if status is not None:
+            if status not in self._MEMORY_STATUSES:
+                raise ValueError(f"invalid memory session status: {status!r}")
+            clauses.append("status = ?")
+            params.append(status)
+        sql = (
+            "SELECT * FROM memory_sessions WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY updated_at DESC, session_code DESC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(_require_int(limit, "limit", minimum=1))
+        return self._fetchall(sql, tuple(params))
+
+    def update_memory_session(
+        self,
+        session_code: str,
+        *,
+        status: str | None = None,
+        topic: str | None = None,
+        manifest_rel_path: str | None = None,
+        summary_rel_path: str | None = None,
+        archived_at: str | None = None,
+    ) -> dict[str, Any]:
+        code = _require_nonempty_str(session_code, "session_code")
+        sets: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if status not in self._MEMORY_STATUSES:
+                raise ValueError(f"invalid memory session status: {status!r}")
+            sets.append("status = ?")
+            params.append(status)
+        for column, value in (
+            ("topic", topic),
+            ("manifest_rel_path", manifest_rel_path),
+            ("summary_rel_path", summary_rel_path),
+            ("archived_at", archived_at),
+        ):
+            if value is not None:
+                sets.append(f"{column} = ?")
+                params.append(_optional_str(value, column))
+        sets.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(code)
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                cur = self._conn.execute(
+                    f"UPDATE memory_sessions SET {', '.join(sets)} WHERE session_code = ?",
+                    tuple(params),
+                )
+                if cur.rowcount == 0:
+                    raise RecordNotFoundError(f"memory session not found: {code}")
+        return self.get_memory_session(code)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # R44: Gemini-as-lead command router
+    # ------------------------------------------------------------------
+
+    _LEAD_COMMAND_STATUSES = frozenset({
+        "RECEIVED", "CLASSIFIED", "PENDING_USER_APPROVAL", "QUEUED", "DISPATCHED",
+        "RUNNING", "VERIFYING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED",
+        "REJECTED", "INTERRUPTED",
+    })
+
+    def create_lead_command(
+        self,
+        *,
+        command_id: str,
+        idempotency_key: str,
+        advisor_session_id: str,
+        ag_session_id: str,
+        session_nonce: str,
+        workspace_id: str,
+        gemini_chat_id: str,
+        command_kind: str,
+        permission_tier: str = "T0",
+        status: str = "RECEIVED",
+        summary: str = "",
+        payload: dict | None = None,
+        user_confirmed: bool = False,
+        auth_source: str = "",
+        result: dict | None = None,
+        error_code: str = "",
+        exec_memory_doc_id: str = "",
+    ) -> dict[str, Any]:
+        cid = _require_nonempty_str(command_id, "command_id")
+        idem = _require_nonempty_str(idempotency_key, "idempotency_key")
+        adv = _require_nonempty_str(advisor_session_id, "advisor_session_id")
+        ag = _require_nonempty_str(ag_session_id, "ag_session_id")
+        nonce = _require_nonempty_str(session_nonce, "session_nonce")
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        chat = _require_nonempty_str(gemini_chat_id, "gemini_chat_id")
+        kind = _require_nonempty_str(command_kind, "command_kind")
+        if permission_tier not in ("T0", "T1", "T2", "T3"):
+            raise ValueError(f"invalid permission_tier: {permission_tier!r}")
+        if status not in self._LEAD_COMMAND_STATUSES:
+            raise ValueError(f"invalid lead command status: {status!r}")
+        payload_val = _serialize_json({} if payload is None else payload, "payload_json")
+        result_val = _serialize_json({} if result is None else result, "result_json")
+        confirmed_val = _require_bool_int(user_confirmed, "user_confirmed")
+        now = utc_now_iso()
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO lead_commands (
+                        command_id, idempotency_key, advisor_session_id, ag_session_id,
+                        session_nonce, workspace_id, gemini_chat_id, command_kind,
+                        permission_tier, status, summary, payload_json, user_confirmed,
+                        auth_source, result_json, error_code, exec_memory_doc_id,
+                        created_at, updated_at, started_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                    """,
+                    (
+                        cid, idem, adv, ag, nonce, ws, chat, kind, permission_tier, status,
+                        _optional_str(summary, "summary") or "",
+                        payload_val,
+                        confirmed_val,
+                        _optional_str(auth_source, "auth_source") or "",
+                        result_val,
+                        _optional_str(error_code, "error_code") or "",
+                        _optional_str(exec_memory_doc_id, "exec_memory_doc_id") or "",
+                        now, now,
+                    ),
+                )
+        return self.get_lead_command(cid)  # type: ignore[return-value]
+
+    def get_lead_command(self, command_id: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            "SELECT * FROM lead_commands WHERE command_id = ?",
+            (_require_nonempty_str(command_id, "command_id"),),
+        )
+
+    def get_lead_command_by_idempotency(self, idempotency_key: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            "SELECT * FROM lead_commands WHERE idempotency_key = ?",
+            (_require_nonempty_str(idempotency_key, "idempotency_key"),),
+        )
+
+    def list_lead_commands(
+        self,
+        *,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if workspace_id is not None:
+            clauses.append("workspace_id = ?")
+            params.append(_require_nonempty_str(workspace_id, "workspace_id"))
+        if advisor_session_id is not None:
+            clauses.append("advisor_session_id = ?")
+            params.append(_require_nonempty_str(advisor_session_id, "advisor_session_id"))
+        if status is not None:
+            if status not in self._LEAD_COMMAND_STATUSES:
+                raise ValueError(f"invalid lead command status: {status!r}")
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM lead_commands{where} ORDER BY created_at DESC, command_id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(_require_int(limit, "limit", minimum=1))
+        return self._fetchall(sql, tuple(params))
+
+    def update_lead_command(
+        self,
+        command_id: str,
+        *,
+        status: str | None = None,
+        expected_status: str | None = None,
+        summary: str | None = None,
+        payload: dict | None = None,
+        permission_tier: str | None = None,
+        user_confirmed: bool | None = None,
+        auth_source: str | None = None,
+        result: dict | None = None,
+        error_code: str | None = None,
+        exec_memory_doc_id: str | None = None,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+    ) -> dict[str, Any]:
+        cid = _require_nonempty_str(command_id, "command_id")
+        sets: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if status not in self._LEAD_COMMAND_STATUSES:
+                raise ValueError(f"invalid lead command status: {status!r}")
+            sets.append("status = ?")
+            params.append(status)
+        if permission_tier is not None:
+            if permission_tier not in ("T0", "T1", "T2", "T3"):
+                raise ValueError(f"invalid permission_tier: {permission_tier!r}")
+            sets.append("permission_tier = ?")
+            params.append(permission_tier)
+        for column, value in (
+            ("summary", summary),
+            ("auth_source", auth_source),
+            ("error_code", error_code),
+            ("exec_memory_doc_id", exec_memory_doc_id),
+            ("started_at", started_at),
+            ("completed_at", completed_at),
+        ):
+            if value is not None:
+                sets.append(f"{column} = ?")
+                params.append(_optional_str(value, column))
+        if payload is not None:
+            sets.append("payload_json = ?")
+            params.append(_serialize_json(payload, "payload_json"))
+        if result is not None:
+            sets.append("result_json = ?")
+            params.append(_serialize_json(result, "result_json"))
+        if user_confirmed is not None:
+            sets.append("user_confirmed = ?")
+            params.append(_require_bool_int(user_confirmed, "user_confirmed"))
+        sets.append("updated_at = ?")
+        params.append(utc_now_iso())
+        where_clause = "command_id = ?"
+        params.append(cid)
+        if expected_status is not None:
+            if expected_status not in self._LEAD_COMMAND_STATUSES:
+                raise ValueError(f"invalid expected_status: {expected_status!r}")
+            where_clause += " AND status = ?"
+            params.append(expected_status)
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                cur = self._conn.execute(
+                    f"UPDATE lead_commands SET {', '.join(sets)} WHERE {where_clause}",
+                    tuple(params),
+                )
+                if cur.rowcount == 0:
+                    if expected_status is not None:
+                        existing = self._conn.execute(
+                            "SELECT status FROM lead_commands WHERE command_id = ?",
+                            (cid,),
+                        ).fetchone()
+                        if existing is not None:
+                            raise StateConflictError(
+                                f"lead command {cid} status changed concurrently: expected {expected_status}, found {existing[0]}",
+                                current_status=str(existing[0]),
+                            )
+                    raise RecordNotFoundError(f"lead command not found: {cid}")
+        return self.get_lead_command(cid)  # type: ignore[return-value]
+
+    def append_lead_command_event(
+        self,
+        command_id: str,
+        *,
+        from_status: str = "",
+        to_status: str,
+        actor: str = "",
+        detail: dict | None = None,
+    ) -> dict[str, Any]:
+        cid = _require_nonempty_str(command_id, "command_id")
+        if to_status not in self._LEAD_COMMAND_STATUSES:
+            raise ValueError(f"invalid lead command status: {to_status!r}")
+        now = utc_now_iso()
+        detail_val = _serialize_json({} if detail is None else detail, "detail_json")
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO lead_command_events (
+                        command_id, from_status, to_status, actor, detail_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        _optional_str(from_status, "from_status") or "",
+                        to_status,
+                        _optional_str(actor, "actor") or "",
+                        detail_val,
+                        now,
+                    ),
+                )
+                event_id = cur.lastrowid
+        return self._fetchone(
+            "SELECT * FROM lead_command_events WHERE event_id = ?", (event_id,)
+        )  # type: ignore[return-value]
+
+    def list_lead_command_events(
+        self,
+        command_id: str,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        cid = _require_nonempty_str(command_id, "command_id")
+        sql = "SELECT * FROM lead_command_events WHERE command_id = ? ORDER BY event_id ASC"
+        params: list[Any] = [cid]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(_require_int(limit, "limit", minimum=1))
+        return self._fetchall(sql, tuple(params))
+
+    # ------------------------------------------------------------------
+    # R47: harness execution ledger (file analysis offload)
+    # ------------------------------------------------------------------
+
+    def record_harness_ledger_entry(
+        self,
+        *,
+        workspace_id: str,
+        analysis_id: str = "",
+        binding_id: str = "",
+        lead_command_id: str = "",
+        task_kind: str = "file_analysis_offload",
+        billing_domain: str = "external_free",
+        provider_id: str = "",
+        worker_id: str = "",
+        model_slug: str = "",
+        chunk_count: int = 0,
+        input_bytes_redacted: int = 0,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        est_cost_usd: float = 0.0,
+        duration_ms: int = 0,
+        citation_verify_pass_rate: float = 0.0,
+        cache_hit: bool = False,
+        report_doc_id: str = "",
+        status: str = "",
+    ) -> dict[str, Any]:
+        ws = _require_nonempty_str(workspace_id, "workspace_id")
+        if billing_domain not in ("external_free", "external_cheap"):
+            raise ValueError(f"invalid billing_domain: {billing_domain!r}")
+        now = utc_now_iso()
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO harness_execution_ledger (
+                        workspace_id, analysis_id, binding_id, lead_command_id,
+                        task_kind, billing_domain, provider_id, worker_id, model_slug,
+                        chunk_count, input_bytes_redacted, tokens_in, tokens_out,
+                        est_cost_usd, duration_ms, citation_verify_pass_rate,
+                        cache_hit, report_doc_id, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ws,
+                        _optional_str(analysis_id, "analysis_id") or "",
+                        _optional_str(binding_id, "binding_id") or "",
+                        _optional_str(lead_command_id, "lead_command_id") or "",
+                        _require_nonempty_str(task_kind, "task_kind"),
+                        billing_domain,
+                        _optional_str(provider_id, "provider_id") or "",
+                        _optional_str(worker_id, "worker_id") or "",
+                        _optional_str(model_slug, "model_slug") or "",
+                        _require_int(chunk_count, "chunk_count", minimum=0),
+                        _require_int(input_bytes_redacted, "input_bytes_redacted", minimum=0),
+                        _require_int(tokens_in, "tokens_in", minimum=0),
+                        _require_int(tokens_out, "tokens_out", minimum=0),
+                        float(est_cost_usd),
+                        _require_int(duration_ms, "duration_ms", minimum=0),
+                        float(citation_verify_pass_rate),
+                        1 if cache_hit else 0,
+                        _optional_str(report_doc_id, "report_doc_id") or "",
+                        _optional_str(status, "status") or "",
+                        now,
+                    ),
+                )
+                ledger_id = cur.lastrowid
+        return self._fetchone(
+            "SELECT * FROM harness_execution_ledger WHERE ledger_id = ?", (ledger_id,)
+        )  # type: ignore[return-value]
+
+    def list_harness_ledger_entries(
+        self,
+        *,
+        workspace_id: str | None = None,
+        analysis_id: str | None = None,
+        task_kind: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if workspace_id is not None:
+            clauses.append("workspace_id = ?")
+            params.append(_require_nonempty_str(workspace_id, "workspace_id"))
+        if analysis_id is not None:
+            clauses.append("analysis_id = ?")
+            params.append(_require_nonempty_str(analysis_id, "analysis_id"))
+        if task_kind is not None:
+            clauses.append("task_kind = ?")
+            params.append(_require_nonempty_str(task_kind, "task_kind"))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM harness_execution_ledger{where} ORDER BY ledger_id DESC LIMIT ?"
+        params.append(_require_int(limit, "limit", minimum=1))
+        return self._fetchall(sql, tuple(params))
 
     # ------------------------------------------------------------------
     # Event journal

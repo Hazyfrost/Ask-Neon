@@ -245,6 +245,41 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_memory_import(args: argparse.Namespace) -> int:
+    from daemon.config import AdvisorConfig, compute_workspace_id
+    from daemon.db import Database
+    from daemon.session_memory import SessionMemoryError, SessionMemoryService
+
+    workspace = Path(args.workspace).expanduser().resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    cfg_values: dict[str, Any] = {
+        "allowed_workspaces": [str(workspace)],
+        "r43_session_memory_enabled": True,
+    }
+    if args.db:
+        cfg_values["db_path"] = str(Path(args.db).expanduser().resolve())
+    cfg = AdvisorConfig.model_validate(cfg_values)
+    db = Database(cfg.db_path)
+    try:
+        svc = SessionMemoryService(
+            db,
+            workspace,
+            workspace_id=compute_workspace_id(str(workspace)),
+            config=cfg,
+        )
+        result = svc.import_legacy_plans()
+    except SessionMemoryError as exc:
+        _emit({"ok": False, "error": exc.code, "message": str(exc)})
+        return 2
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+    _emit(result)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="R36 Ask-Neon file-backed handoff, atomic tickets and progress CLI."
@@ -315,6 +350,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--workspace", default=".")
     p_resume.add_argument("--json", action="store_true")
     p_resume.set_defaults(func=_cmd_resume)
+
+    p_memory_import = sub.add_parser(
+        "memory-import",
+        help="Import .agent/plans/*.md as read-only S000_legacy memory pointers.",
+    )
+    p_memory_import.add_argument("--workspace", default=".")
+    p_memory_import.add_argument("--db", default=None, help="SQLite DB path (default config db_path).")
+    p_memory_import.set_defaults(func=_cmd_memory_import)
 
     p_run = sub.add_parser("run", help="Render prompt, run Ask-Neon runner, apply handoff.")
     p_run.add_argument("--mode", default="plan", choices=["plan", "debug", "review"])

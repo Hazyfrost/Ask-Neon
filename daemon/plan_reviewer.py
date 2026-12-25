@@ -784,6 +784,11 @@ class SubprocessReviewerBackend(PlanReviewerBackend):
         return env
 
     def _run_http(self, payload: dict[str, Any], timeout: float) -> str:
+        import urllib.parse
+
+        parsed_endpoint = urllib.parse.urlparse(self.endpoint)
+        if parsed_endpoint.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported reviewer endpoint scheme: {parsed_endpoint.scheme!r}")
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.endpoint,
@@ -791,7 +796,13 @@ class SubprocessReviewerBackend(PlanReviewerBackend):
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
+        host = (parsed_endpoint.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(req, timeout=max(1.0, timeout))
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=max(1.0, timeout))
+        with resp_ctx as resp:
             body = resp.read().decode("utf-8", errors="replace")
         try:
             parsed = json.loads(body)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import stat
 import threading
 import urllib.error
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from daemon.config import WorkspaceNotAllowedError, compute_hub_workspace_id, compute_workspace_id
+from daemon.desktop_store import DesktopStore
 from daemon.directive_store import (
     DIRECTIVE_DEFAULT_TTL_SECONDS,
     FORGED_CONFIRMATION_KEYS,
@@ -391,6 +393,69 @@ class AdvisorLeadManager:
             rb = os.path.normcase(os.path.abspath(str(b)))
         return ra == rb
 
+    def _desktop_writer_binding(
+        self, store: DesktopStore, workspace_path: str, advisor_session_id: str = ""
+    ) -> dict[str, Any] | None:
+        binding = None
+        if advisor_session_id:
+            candidate = store.find_binding_by_session(advisor_session_id)
+            if candidate and self._same_workspace(candidate.get("workspace_path") or "", workspace_path):
+                binding = candidate
+        if binding is None:
+            binding = store.find_binding_by_workspace(str(workspace_path))
+        return binding
+
+    def _desktop_writer_check(
+        self, workspace_path: str, advisor_session_id: str = ""
+    ) -> tuple[DesktopStore | None, dict[str, Any] | None]:
+        if not workspace_path:
+            return None, None
+        try:
+            store = DesktopStore(self.daemon.db)
+            binding = self._desktop_writer_binding(store, workspace_path, advisor_session_id)
+        except sqlite3.OperationalError:
+            return None, None
+        if binding is None:
+            return store, None
+        writer = str(binding.get("active_writer") or "none").strip().lower()
+        if writer == "local_user":
+            raise DirectiveError(
+                "USER_TAKEN_OVER", "local user has taken over this workspace", status_code=423
+            )
+        if writer == "gemini":
+            raise DirectiveError(
+                "WORKSPACE_BUSY_BY_GEMINI",
+                "Gemini desktop is currently writing to this workspace",
+                status_code=409,
+            )
+        return store, binding
+
+    def _desktop_writer_acquire(self, workspace_path: str, advisor_session_id: str = "") -> bool:
+        store, binding = self._desktop_writer_check(workspace_path, advisor_session_id)
+        if store is None or binding is None:
+            return False
+        if str(binding.get("active_writer") or "none").strip().lower() != "none":
+            return False
+        try:
+            store.update_binding(str(binding["binding_id"]), active_writer="antigravity")
+        except sqlite3.OperationalError:
+            return False
+        return True
+
+    def _desktop_writer_release(self, workspace_path: str, advisor_session_id: str = "") -> None:
+        if not workspace_path:
+            return
+        try:
+            store = DesktopStore(self.daemon.db)
+            binding = self._desktop_writer_binding(store, workspace_path, advisor_session_id)
+            if binding is None:
+                return
+            if str(binding.get("active_writer") or "none").strip().lower() != "antigravity":
+                return
+            store.update_binding(str(binding["binding_id"]), active_writer="none")
+        except sqlite3.OperationalError:
+            return
+
     def _active_scope_ids(self, workspace_id: str, *, include_exit_pending: bool = False) -> set[str]:
         rows = self.store.list_active_lead_sessions(
             workspace_id=workspace_id, include_exit_pending=include_exit_pending
@@ -686,12 +751,19 @@ class AdvisorLeadManager:
             ):
                 raise DirectiveError("WORKSPACE_MISMATCH", "directive belongs to another workspace", status_code=403)
         ws_id = str(row.get("workspace_id") or "")
+        directive_workspace_path = str(row.get("workspace_path") or workspace_path or "")
+        directive_advisor_session_id = str(row.get("advisor_session_id") or "")
+        self._desktop_writer_check(directive_workspace_path, directive_advisor_session_id)
         allowed = self._active_scope_ids(ws_id)
         claimed = self.store.claim_directive(
             directive_id,
             workspace_id=ws_id,
             allowed_ag_session_ids=allowed,
             paused=False,
+        )
+        self._desktop_writer_acquire(
+            str(claimed.get("workspace_path") or directive_workspace_path),
+            str(claimed.get("advisor_session_id") or directive_advisor_session_id),
         )
         return {"ok": True, "directive": self.store.to_public_directive(claimed)}
 
@@ -704,6 +776,7 @@ class AdvisorLeadManager:
         summary: str = "",
         modified_paths: Iterable[Any] | None = None,
     ) -> dict[str, Any]:
+        row = self.store.get_directive(directive_id)
         result = self.store.report_directive(
             directive_id,
             status=status,
@@ -711,6 +784,11 @@ class AdvisorLeadManager:
             summary=summary,
             modified_paths=modified_paths,
         )
+        if row is not None:
+            self._desktop_writer_release(
+                str(row.get("workspace_path") or ""),
+                str(row.get("advisor_session_id") or ""),
+            )
         return {"ok": True, **result}
 
     def ingest_facts(self, payload: Mapping[str, Any]) -> dict[str, Any]:

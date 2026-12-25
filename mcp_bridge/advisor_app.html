@@ -129,6 +129,28 @@ label.field-label{font-size:12px;color:var(--color-text-secondary)}
     <div id="session-status" class="status-line" aria-live="polite"></div>
   </section>
 
+  <section class="card" id="r44-panel" style="margin-top:12px">
+    <h2>Gemini 主 Agent 控制（R44）与编号记忆（R43）</h2>
+    <div id="r44-status-line" class="status-line" aria-live="polite"></div>
+    <div class="field-row">
+      <button id="btn-r44-refresh" class="btn small" type="button">刷新控制与命令</button>
+      <button id="btn-r44-pause" class="btn small" type="button">暂停自动执行</button>
+      <button id="btn-r44-resume" class="btn small" type="button">恢复自动执行</button>
+      <button id="btn-r44-takeover" class="btn small" type="button">人工接管</button>
+      <button id="btn-r44-handback" class="btn small" type="button">交还 Gemini</button>
+      <button id="btn-r44-stop" class="btn small danger" type="button">急停 / Kill Switch</button>
+    </div>
+    <div class="subhead">命令与 T2 本地确认（T0–T3）</div>
+    <div class="list" id="r44-command-list"></div>
+    <div class="field-row">
+      <button id="btn-r44-memory-refresh" class="btn small" type="button">刷新编号记忆</button>
+    </div>
+    <div class="subhead">编号记忆索引与列表（.agent/memory）</div>
+    <div class="list" id="r44-memory-list"></div>
+    <div id="r44-memory-meta" class="item-meta"></div>
+    <pre id="r44-memory-body" class="markdown-body" style="white-space:pre-wrap" hidden></pre>
+  </section>
+
   <section id="session-panel-detail" class="panel-stack tab-panel" role="tabpanel" aria-labelledby="tab-detail">
     <div class="grid">
       <section class="panel-block">
@@ -1110,6 +1132,7 @@ label.field-label{font-size:12px;color:var(--color-text-secondary)}
     renderSessionSelect();
     renderSessionMeta();
     loadSessionDetail(id);
+    r44Refresh(false).catch(() => {});
   }
 
   async function loadSessionDetail(sid) {
@@ -1798,6 +1821,7 @@ label.field-label{font-size:12px;color:var(--color-text-secondary)}
         if (state.mainView === "admin") await loadAdminData();
         else if (state.selectedSessionId) await loadSessionDetail(state.selectedSessionId);
       }
+      r44Refresh(state.mainView === "sessions" && Boolean(state.selectedSessionId)).catch(() => {});
     } catch (_) {
       btn.textContent = "刷新失败";
       await new Promise((r) => setTimeout(r, 1200));
@@ -1828,6 +1852,148 @@ label.field-label{font-size:12px;color:var(--color-text-secondary)}
   }
   function openConsole() { openLink(CONSOLE_URL).catch(() => {}); }
 
+  async function callLeadCommand(action, params) {
+    const res = await callServerTool("advisor_lead_command", Object.assign({ action: action }, params || {}));
+    return extractStructured(res);
+  }
+  function r44El(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function r44SetStatus(text, cls) {
+    const node = $("r44-status-line");
+    node.textContent = text || "";
+    node.className = "status-line" + (cls ? " " + cls : "");
+  }
+  function r44RenderControl(control) {
+    const c = control && typeof control === "object" ? control : {};
+    const paused = Boolean(c.paused);
+    const owner = String(c.control_owner || "gemini");
+    const kill = Boolean(c.paused_writes);
+    $("btn-r44-pause").disabled = paused || kill;
+    $("btn-r44-resume").disabled = !paused || kill;
+    $("btn-r44-takeover").disabled = owner === "local_user";
+    $("btn-r44-handback").disabled = owner !== "local_user";
+  }
+  function r44Clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+  function r44RenderCommands(commands) {
+    const box = $("r44-command-list");
+    r44Clear(box);
+    const list = Array.isArray(commands) ? commands : [];
+    if (!list.length) {
+      box.appendChild(r44El("div", "empty", "暂无主 Agent 命令"));
+      return;
+    }
+    list.slice(0, 20).forEach((raw) => {
+      const c = raw && typeof raw === "object" ? raw : {};
+      const card = r44El("div", "item");
+      card.setAttribute("data-r44-command-id", String(c.command_id || ""));
+      card.setAttribute("data-r44-status", String(c.status || ""));
+      card.appendChild(r44El("div", "item-title",
+        String(c.command_kind || "") + " · " + String(c.status || "") + " · " + String(c.permission_tier || c.tier || "") + " · " + String(c.summary || "")));
+      card.appendChild(r44El("div", "item-meta", "id=" + String(c.command_id || "-") + (c.error_code ? " · " + String(c.error_code) : "")));
+      if (String(c.status || "") === "PENDING_USER_APPROVAL" && c.user_confirmed !== true) {
+        const actions = r44El("div", "field-row");
+        const okBtn = r44El("button", "btn small primary", "确认执行（本地确认）");
+        okBtn.type = "button";
+        okBtn.setAttribute("data-r44-confirm", String(c.command_id || ""));
+        okBtn.addEventListener("click", () => { r44RunAction("lead_confirm", { command_id: String(c.command_id || ""), user_confirmed: true }); });
+        const noBtn = r44El("button", "btn small", "拒绝");
+        noBtn.type = "button";
+        noBtn.setAttribute("data-r44-reject", String(c.command_id || ""));
+        noBtn.addEventListener("click", () => { r44RunAction("lead_reject", { command_id: String(c.command_id || ""), reason: "panel_reject" }); });
+        actions.appendChild(okBtn);
+        actions.appendChild(noBtn);
+        card.appendChild(actions);
+      }
+      box.appendChild(card);
+    });
+  }
+  function r44RenderMemory(payload) {
+    const box = $("r44-memory-list");
+    r44Clear(box);
+    const data = payload && typeof payload === "object" ? payload : {};
+    const docs = Array.isArray(data.docs) ? data.docs : [];
+    const index = data.index && typeof data.index === "object" ? data.index : null;
+    const meta = $("r44-memory-meta");
+    if (index && typeof index.content === "string") {
+      meta.textContent = "工作区 " + String(data.workspace_id || "") + " · 索引 " + Number(index.size_bytes || 0) + "/" + Number(index.max_bytes || 4096) + " 字节";
+    } else {
+      meta.textContent = "工作区 " + String(data.workspace_id || "") + " · 文档 " + String(docs.length) + " 篇";
+    }
+    if (!docs.length) {
+      box.appendChild(r44El("div", "empty", "暂无编号记忆文档"));
+      return;
+    }
+    docs.slice(0, 50).forEach((d) => {
+      const doc = d && typeof d === "object" ? d : {};
+      const row = r44El("div", "item");
+      row.setAttribute("data-r44-doc-id", String(doc.doc_id || ""));
+      row.appendChild(r44El("div", "item-title", String(doc.doc_id || "") + " · [" + String(doc.kind || "") + "] " + String(doc.title || "")));
+      row.appendChild(r44El("div", "item-meta", String(doc.summary || "")));
+      const btn = r44El("button", "btn small", "读取文档（≤8KB）");
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await callLeadCommand("lead_memory_read", { doc_id: String(doc.doc_id || "") });
+          const body = $("r44-memory-body");
+          if (res && res.ok !== false) {
+            body.textContent = String(res.content || "");
+            body.hidden = false;
+            $("r44-memory-meta").textContent = String(res.doc_id || "") + " · " + String(res.kind || "") + " · 行 " + String(res.start_line || 1) + "-" + String(res.end_line || 0) + "/" + String(res.total_lines || 0) + " · 截断=" + String(Boolean(res.truncated));
+          } else {
+            r44SetStatus("读取失败：" + String((res && (res.message || res.error)) || "未知错误"), "error");
+          }
+        } catch (err) {
+          r44SetStatus("读取异常：" + String((err && err.message) || err), "error");
+        }
+      });
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  }
+  async function r44Refresh(includeMemory) {
+    const sid = state.selectedSessionId || "";
+    try {
+      const statusRes = await callLeadCommand("lead_status", sid ? { advisor_session_id: sid } : {});
+      if (statusRes && statusRes.ok !== false) r44RenderControl(statusRes);
+      const listRes = await callLeadCommand("lead_commands", sid ? { advisor_session_id: sid } : {});
+      if (listRes && listRes.ok !== false) {
+        if (listRes.control) r44RenderControl(listRes.control);
+        r44RenderCommands(listRes.commands || []);
+      }
+      if (includeMemory) {
+        const idx = await callLeadCommand("lead_memory_index", sid ? { advisor_session_id: sid } : {});
+        const lst = await callLeadCommand("lead_memory_list", sid ? { advisor_session_id: sid } : {});
+        if ((lst && lst.ok !== false) || (idx && idx.ok !== false)) {
+          r44RenderMemory(Object.assign({}, lst || {}, { index: idx && idx.ok !== false ? idx : null }));
+        } else {
+          r44SetStatus("记忆索引读取失败：" + String((idx && (idx.message || idx.error)) || "未知错误"), "error");
+        }
+      }
+    } catch (err) {
+      r44SetStatus("刷新失败：" + String((err && err.message) || err), "error");
+    }
+  }
+  async function r44RunAction(action, params) {
+    try {
+      const res = await callLeadCommand(action, params);
+      if (!res || res.ok === false) {
+        r44SetStatus(action + " 失败：" + String((res && (res.message || res.error)) || "未知错误"), "error");
+        return res;
+      }
+      r44SetStatus(action + " 完成", "");
+      await r44Refresh(false);
+      return res;
+    } catch (err) {
+      r44SetStatus(action + " 异常：" + String((err && err.message) || err), "error");
+      return null;
+    }
+  }
   function bindEvents() {
     $("btn-refresh").addEventListener("click", refresh);
     for (const id of ["btn-console", "btn-console-tunnel", "btn-console-pin", "btn-console-sessions", "btn-console-seal", "btn-console-cleanup"]) {
@@ -1860,6 +2026,13 @@ label.field-label{font-size:12px;color:var(--color-text-secondary)}
     $("btn-admin-inbox").addEventListener("click", refreshInboxOnly);
     $("btn-admin-audit").addEventListener("click", loadAdminAudit);
     $("btn-admin-perf").addEventListener("click", loadAdminPerf);
+    $("btn-r44-refresh").addEventListener("click", () => { r44Refresh(true); });
+    $("btn-r44-memory-refresh").addEventListener("click", () => { r44Refresh(true); });
+    $("btn-r44-pause").addEventListener("click", () => { r44RunAction("lead_pause", {}); });
+    $("btn-r44-resume").addEventListener("click", () => { r44RunAction("lead_resume", {}); });
+    $("btn-r44-takeover").addEventListener("click", () => { r44RunAction("lead_takeover", {}); });
+    $("btn-r44-handback").addEventListener("click", () => { r44RunAction("lead_handback", { snapshot_hash: "" }); });
+    $("btn-r44-stop").addEventListener("click", () => { r44RunAction("lead_stop", {}); });
   }
 
   window.addEventListener("message", (event) => {

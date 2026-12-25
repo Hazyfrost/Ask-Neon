@@ -1232,6 +1232,37 @@ BROWSER_EXE_NAMES = frozenset(
 )
 
 
+_PROC_EXE_DLLS: tuple[Any, Any] | None = None
+
+
+def _get_proc_exe_dlls() -> tuple[Any, Any]:
+    global _PROC_EXE_DLLS
+    if _PROC_EXE_DLLS is not None:
+        return _PROC_EXE_DLLS
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    _PROC_EXE_DLLS = (user32, kernel32)
+    return _PROC_EXE_DLLS
+
+
 def _window_process_exe(hwnd: int) -> str:
     """Return lowercase exe basename for ``hwnd``'s process, or ``""``."""
 
@@ -1245,25 +1276,7 @@ def _window_process_exe(hwnd: int) -> str:
             return ""
         from ctypes import wintypes
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32.GetWindowThreadProcessId.argtypes = [
-            wintypes.HWND,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
+        user32, kernel32 = _get_proc_exe_dlls()
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd_int, ctypes.byref(pid))
         if not pid.value:
@@ -1271,13 +1284,17 @@ def _window_process_exe(hwnd: int) -> str:
         handle = kernel32.OpenProcess(0x1000, False, pid.value)
         if not handle:
             return ""
-        size = wintypes.DWORD(32768)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(
-            handle, 0, buf, ctypes.byref(size)
-        ):
-            return ""
-        path = buf.value
+        path = ""
+        for buf_len in (1024, 32768):
+            size = wintypes.DWORD(buf_len)
+            buf = ctypes.create_unicode_buffer(buf_len)
+            if kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            ):
+                path = buf.value
+                break
+            if ctypes.get_last_error() != 122:  # ERROR_INSUFFICIENT_BUFFER
+                return ""
         if not path:
             return ""
         return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -1558,6 +1575,8 @@ class _WinEventWatcher:
         self._last_reposition_at = 0.0
         self._pending_move = False
         self._last_hover_at = 0.0
+        self._cached_ag_hwnd = 0
+        self._cached_ag_hwnd_at = 0.0
 
     @property
     def running(self) -> bool:
@@ -1727,13 +1746,30 @@ class _WinEventWatcher:
         elif event == EVENT_OBJECT_LOCATIONCHANGE:
             if id_object != 0:
                 return
+            now_mono = time.monotonic()
+            cached = self._cached_ag_hwnd
+            if cached and (now_mono - self._cached_ag_hwnd_at) < 5.0:
+                valid = True
+                if _WIN_READY:
+                    try:
+                        valid = bool(_user32.IsWindow(cached))
+                    except Exception:
+                        valid = False
+                if valid:
+                    if hwnd == cached:
+                        self._pending_move = True
+                    return
+                self._cached_ag_hwnd = 0
+            elif not cached and self._cached_ag_hwnd_at > 0.0 and (now_mono - self._cached_ag_hwnd_at) < 2.0:
+                return
             try:
                 ag = owner.find_antigravity_window()
             except Exception:
                 ag = None
-            if not ag:
-                return
-            if hwnd != _hwnd_int(ag.get("hwnd")):
+            ag_hwnd = _hwnd_int(ag.get("hwnd")) if ag else 0
+            self._cached_ag_hwnd = ag_hwnd
+            self._cached_ag_hwnd_at = now_mono
+            if not ag_hwnd or hwnd != ag_hwnd:
                 return
             self._pending_move = True
         elif event == EVENT_SYSTEM_MINIMIZESTART:

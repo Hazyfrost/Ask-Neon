@@ -1,13 +1,9 @@
-# Runtime dependencies for Ask-Neon (Python 3.11+)
-
-# Core daemon / MCP bridge / browser bridge communications
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 httpx>=0.27.0
 pydantic>=2.0.0
-mcp>=2.3.0
+mcp>=1.0.0
 websockets>=13.0
-psutil>=5.9.0
-
-# Optional legacy PySide6 orb UI (used only with --legacy-ui)
+pytest>=8.0.0
+pytest-asyncio>=0.24.0
 PySide6>=6.7.0

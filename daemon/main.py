@@ -796,9 +796,12 @@ class ReportErrorBody(StrictModel):
 
 class ForkSessionBody(StrictModel):
     workspace_path: str
-    source_ag_session_id: str
+    source_ag_session_id: str = ""
     target_ag_session_id: str
     handoff_goal: str = ""
+    migrate_chat: bool = False
+    inherit_collab_mode: bool = True
+    source_title: str = ""
 
 
 class MemoryBody(StrictModel):
@@ -1257,6 +1260,7 @@ _SAFE_READONLY_REMOTE_TOOLS = frozenset(
         "get_project_context",
         "search_workspace",
         "get_boss_facts",
+        "memory_read_op",
     }
 )
 _WRITE_REMOTE_TOOLS = frozenset(
@@ -1268,6 +1272,7 @@ _WRITE_REMOTE_TOOLS = frozenset(
         "project_memory_op",
         "loop_write_op",
         "propose_ag_directive",
+        "memory_write_op",
     }
 )
 _MAX_PERMISSION_RULES = 200
@@ -1649,6 +1654,18 @@ class AdvisorDaemon:
         adv_sid = str(session.get("advisor_session_id") or "")
         if not adv_sid:
             return
+        try:
+            from daemon.boss_state import sync_boss_state
+
+            sync_boss_state(
+                self.config,
+                collab_mode=normalize_collab_mode(session.get("collab_mode") or "daily"),
+                advisor_session_id=adv_sid,
+                ag_session_id=str(session.get("ag_session_id") or ""),
+                workspace_path=str(session.get("workspace_path") or ""),
+            )
+        except Exception:
+            pass
         try:
             self._overlay_publish(
                 {
@@ -10282,6 +10299,38 @@ class AdvisorDaemon:
                 )
 
             if name in (
+                "lead_status",
+                "lead_commands",
+                "lead_pause",
+                "lead_resume",
+                "lead_takeover",
+                "lead_handback",
+                "lead_stop",
+                "lead_confirm",
+                "lead_reject",
+                "lead_memory_index",
+                "lead_memory_list",
+                "lead_memory_read",
+            ):
+                result = self.overlay_lead_action(
+                    name,
+                    payload,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                )
+                ok = bool(result.pop("ok", False))
+                result.pop("action", None)
+                return self._overlay_ack(
+                    ctype,
+                    ok=ok,
+                    action=name,
+                    advisor_session_id=sid,
+                    ag_session_id=ag_id,
+                    client_action_id=payload.get("client_action_id") if isinstance(payload, dict) else None,
+                    **result,
+                )
+
+            if name in (
                 "session_fork_snapshot",
                 "session_fork_snapshot_get",
                 "session_fork_snapshot_seal",
@@ -12242,6 +12291,16 @@ class AdvisorDaemon:
             with self._gemini_ui_lock:
                 self._gemini_ui_state[sid] = state
                 self._gemini_ui_received_at[sid] = time.time()
+                if len(self._gemini_ui_state) > 128:
+                    oldest_sids = sorted(
+                        self._gemini_ui_state.keys(),
+                        key=lambda k: self._gemini_ui_received_at.get(k, 0.0),
+                    )[: len(self._gemini_ui_state) - 128]
+                    for old_sid in oldest_sids:
+                        if old_sid != sid:
+                            self._gemini_ui_state.pop(old_sid, None)
+                            self._gemini_ui_received_at.pop(old_sid, None)
+                            self._gemini_ui_last_request.pop(old_sid, None)
             merged = self._publish_gemini_ui_state(sid, ag_id)
             return {
                 "type": "bridge_ack",
@@ -14088,6 +14147,14 @@ class AdvisorDaemon:
                     )
             creations.append(now_ts)
             self._data_requests[request_id] = record
+            if len(self._data_requests) > 256:
+                evictable = [
+                    rid
+                    for rid, rec in self._data_requests.items()
+                    if rid != request_id and rec.get("status") != "PENDING"
+                ]
+                for rid in evictable[: len(self._data_requests) - 256]:
+                    self._data_requests.pop(rid, None)
 
         if auto_ok:
             return self._approve_data_request(request_id, decision="allow_scope_session", auto=True)
@@ -14944,12 +15011,44 @@ class AdvisorDaemon:
             setattr(self.config, key, getattr(validated, key))
         return validated
 
+    def _cascade_harness_emergency_stop(self, paused: bool) -> dict[str, Any]:
+        if not paused:
+            return {"ok": True, "skipped": True, "reason": "resume_not_auto_cascaded"}
+        base = str(getattr(self.config, "r46_harness_base_url", "") or "").strip().rstrip("/")
+        if not base:
+            return {"ok": False, "error": "HARNESS_URL_EMPTY"}
+        try:
+            parsed = urlparse(base)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+                return {"ok": False, "error": "HARNESS_URL_NOT_LOCAL"}
+            import urllib.request as _urllib_request
+
+            url = f"{base}/api/harness/emergency-stop?reason=kill_switch"
+            req = _urllib_request.Request(
+                url,
+                data=b'{"reason":"kill_switch"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            opener = _urllib_request.build_opener(_urllib_request.ProxyHandler({}))
+            with opener.open(req, timeout=1.5) as resp:
+                status = int(getattr(resp, "status", 200))
+                body = resp.read(2048).decode("utf-8", errors="replace")
+            return {"ok": True, "status": status, "body": body[:512]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:200]}
+
     def set_paused_writes(self, paused: bool) -> bool:
         if not isinstance(paused, bool):
             raise ApiError(400, "INVALID_REQUEST", "paused must be a bool")
         with self.op_lock:
             self._apply_config_changes(paused_writes=paused)
             self.kill_switch.set_paused(paused)
+            try:
+                self._cascade_harness_emergency_stop(paused)
+            except Exception:
+                pass
             try:
                 loop_orch = getattr(self, "loop_orchestrator", None)
                 if loop_orch is not None:
@@ -15126,6 +15225,38 @@ class AdvisorDaemon:
             "workspaces": rows,
             "count": len(rows),
         }
+
+    def overlay_lead_action(
+        self,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        advisor_session_id: str | None = None,
+        ag_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        from daemon.lead_api import LeadApiError, handle_lead_request
+
+        body = dict(payload) if isinstance(payload, dict) else {}
+        if advisor_session_id and not body.get("advisor_session_id"):
+            body["advisor_session_id"] = advisor_session_id
+        if ag_session_id and not body.get("ag_session_id"):
+            body["ag_session_id"] = ag_session_id
+        body["action"] = str(command or "").strip().lower()
+        try:
+            res = handle_lead_request(self, body, local_ui=True)
+        except LeadApiError as exc:
+            return exc.to_payload()
+        except Exception as exc:  # pragma: no cover - defensive
+            return {
+                "ok": False,
+                "error": "LEAD_ACTION_FAILED",
+                "error_code": "LEAD_ACTION_FAILED",
+                "message": str(exc),
+                "status_code": 500,
+            }
+        if isinstance(res, dict):
+            return res
+        return {"ok": True, "result": res}
 
     def overlay_project_memory_op(
         self,
@@ -17291,7 +17422,8 @@ class AdvisorDaemon:
     def mcp_advisor_fork_session(self, body: ForkSessionBody) -> dict[str, Any]:
         started = time.perf_counter()
         resolved, workspace_id = self._resolve_workspace(_require_text(body.workspace_path, "workspace_path", max_len=2048))
-        source = _require_text(body.source_ag_session_id, "source_ag_session_id", max_len=256)
+        source = str(body.source_ag_session_id or "").strip()[:256]
+        source_title = str(body.source_title or "").strip()[:256]
         target = _require_text(body.target_ag_session_id, "target_ag_session_id", max_len=256)
         handoff_goal = body.handoff_goal if isinstance(body.handoff_goal, str) else ""
         with self.op_lock:
@@ -17301,6 +17433,9 @@ class AdvisorDaemon:
                     source,
                     target,
                     handoff_goal=handoff_goal,
+                    migrate_chat=bool(body.migrate_chat),
+                    inherit_collab_mode=bool(body.inherit_collab_mode),
+                    source_title=source_title,
                 )
             except InvalidForkPayloadError as exc:
                 raise ApiError(400, getattr(exc, "code", "INVALID_FORK_PAYLOAD"), str(exc)) from exc
@@ -17318,6 +17453,8 @@ class AdvisorDaemon:
                     "source_ag_session_id": source,
                     "target_ag_session_id": target,
                     "fork_snapshot_id": result.get("fork_snapshot_id"),
+                    "chat_migrated": bool(result.get("chat_migrated")),
+                    "inherited_collab_mode": result.get("inherited_collab_mode"),
                 },
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
@@ -17327,6 +17464,8 @@ class AdvisorDaemon:
                     "source_ag_session_id": source,
                     "target_ag_session_id": target,
                     "fork_snapshot_id": result.get("fork_snapshot_id"),
+                    "chat_migrated": bool(result.get("chat_migrated")),
+                    "inherited_collab_mode": result.get("inherited_collab_mode"),
                 },
                 workspace_id=workspace_id,
             )
@@ -18957,6 +19096,444 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/api/mcp/advisor_control")
     def api_mcp_advisor_control(body: AgentControlBody) -> dict[str, Any]:
         return daemon.mcp_advisor_control(body)
+
+    @app.post("/api/memory/docs")
+    def api_memory_docs(body: dict[str, Any]) -> Any:
+        from daemon.memory_api import MemoryApiError, handle_memory_docs_request
+
+        try:
+            return handle_memory_docs_request(daemon, body)
+        except MemoryApiError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+
+    def _lead_call(
+        payload: dict[str, Any] | None,
+        *,
+        local_ui: bool,
+        command_id: str | None = None,
+    ) -> Any:
+        from daemon.lead_api import LeadApiError, handle_lead_request
+
+        try:
+            return handle_lead_request(
+                daemon, payload, local_ui=local_ui, command_id=command_id
+            )
+        except LeadApiError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+
+    @app.post("/api/lead/commands")
+    def api_lead_commands(body: dict[str, Any]) -> Any:
+        return _lead_call(body, local_ui=False)
+
+    @app.get("/api/lead/commands")
+    def api_lead_commands_list(
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> Any:
+        return _lead_call(
+            {
+                "action": "list",
+                "workspace_id": workspace_id,
+                "advisor_session_id": advisor_session_id,
+                "status": status,
+                "limit": limit,
+            },
+            local_ui=True,
+        )
+
+    @app.get("/api/lead/commands/{command_id}")
+    def api_lead_command_get(command_id: str) -> Any:
+        return _lead_call({"action": "get"}, local_ui=True, command_id=command_id)
+
+    @app.post("/api/lead/commands/{command_id}/confirm")
+    def api_lead_command_confirm(
+        command_id: str, body: dict[str, Any] | None = None
+    ) -> Any:
+        return _lead_call(
+            {**(body or {}), "action": "confirm"},
+            local_ui=True,
+            command_id=command_id,
+        )
+
+    @app.post("/api/lead/commands/{command_id}/reject")
+    def api_lead_command_reject(
+        command_id: str, body: dict[str, Any] | None = None
+    ) -> Any:
+        return _lead_call(
+            {**(body or {}), "action": "reject"},
+            local_ui=True,
+            command_id=command_id,
+        )
+
+    @app.post("/api/lead/commands/{command_id}/report")
+    def api_lead_command_report(
+        command_id: str, body: dict[str, Any] | None = None
+    ) -> Any:
+        return _lead_call(
+            {**(body or {}), "action": "report"},
+            local_ui=True,
+            command_id=command_id,
+        )
+
+    @app.post("/api/lead/pause")
+    def api_lead_pause(body: dict[str, Any] | None = None) -> Any:
+        return _lead_call({**(body or {}), "action": "pause"}, local_ui=True)
+
+    @app.post("/api/lead/resume")
+    def api_lead_resume(body: dict[str, Any] | None = None) -> Any:
+        return _lead_call({**(body or {}), "action": "resume"}, local_ui=True)
+
+    @app.post("/api/lead/takeover")
+    def api_lead_takeover(body: dict[str, Any] | None = None) -> Any:
+        return _lead_call({**(body or {}), "action": "takeover"}, local_ui=True)
+
+    @app.post("/api/lead/handback")
+    def api_lead_handback(body: dict[str, Any] | None = None) -> Any:
+        return _lead_call({**(body or {}), "action": "handback"}, local_ui=True)
+
+    @app.post("/api/lead/stop")
+    def api_lead_stop(body: dict[str, Any] | None = None) -> Any:
+        return _lead_call({**(body or {}), "action": "stop"}, local_ui=True)
+
+    @app.post("/api/lead/control")
+    def api_lead_control(body: dict[str, Any]) -> Any:
+        return _lead_call({**body, "action": body.get("action") or "control"}, local_ui=True)
+
+    @app.post("/api/mcp/lead_command_op")
+    def api_mcp_lead_command_op(body: dict[str, Any]) -> Any:
+        return _lead_call(body, local_ui=False)
+
+    @app.post("/api/mcp/offload_file_analysis")
+    def api_mcp_offload_file_analysis(body: dict[str, Any]) -> Any:
+        from daemon.remote_mcp import RemoteToolService
+
+        payload = body if isinstance(body, dict) else {}
+        return RemoteToolService(daemon).offload_file_analysis(
+            targets=payload.get("targets"),
+            questions=payload.get("questions"),
+            workspace_id=payload.get("workspace_id"),
+            binding_code=payload.get("binding_code"),
+            workspace_path=payload.get("workspace_path"),
+            focus_dimensions=payload.get("focus_dimensions"),
+            depth=payload.get("depth") or "standard",
+            output_mode=payload.get("output_mode") or "summary_plus_doc_ref",
+            advisor_session_id=payload.get("advisor_session_id"),
+            lead_command_id=payload.get("lead_command_id"),
+            ag_session_id=payload.get("ag_session_id"),
+        )
+
+    @app.post("/api/mcp/workspace_read_op")
+    def api_mcp_workspace_read_op(body: dict[str, Any]) -> Any:
+        from daemon.remote_mcp import RemoteToolService
+
+        payload = body if isinstance(body, dict) else {}
+        return RemoteToolService(daemon).workspace_read_op(**payload)
+
+    @app.post("/api/mcp/workspace_edit_op")
+    def api_mcp_workspace_edit_op(body: dict[str, Any]) -> Any:
+        from daemon.remote_mcp import RemoteToolService
+
+        payload = body if isinstance(body, dict) else {}
+        return RemoteToolService(daemon).workspace_edit_op(**payload)
+
+    @app.post("/api/mcp/project_session_op")
+    def api_mcp_project_session_op(body: dict[str, Any]) -> Any:
+        from daemon.remote_mcp import RemoteToolService
+
+        payload = body if isinstance(body, dict) else {}
+        return RemoteToolService(daemon).project_session_op(**payload)
+
+    # ------------------------------------------------------------------
+    # R45/R46 local control plane: harness status, turbo, desktop approvals
+    # ------------------------------------------------------------------
+    @app.get("/api/harness/status")
+    def api_harness_status() -> dict[str, Any]:
+        from daemon.boss_state import default_boss_state_path, read_boss_state
+        from daemon.harness_ledger import HarnessLedger
+
+        ledger = HarnessLedger(daemon.db)
+        try:
+            usage = ledger.usage_breakdown()
+        except Exception:
+            usage = {"total": 0, "by_billing_domain": {}, "native_tasks": 0}
+        try:
+            active_turbo = ledger.get_active_turbo_grant()
+        except Exception:
+            active_turbo = None
+        cfg = daemon.config
+        return {
+            "ok": True,
+            "usage": usage,
+            "active_turbo": active_turbo,
+            "boss_state_path": str(default_boss_state_path()),
+            "boss_state": read_boss_state(),
+            "harness_base_url": str(getattr(cfg, "r46_harness_base_url", "")),
+            "r46": {
+                "native_subagent_enabled": bool(getattr(cfg, "r46_native_subagent_enabled", False)),
+                "native_routing_mode": str(getattr(cfg, "r46_native_routing_mode", "external_cheap_first")),
+                "native_escalation_enabled": bool(getattr(cfg, "r46_native_escalation_enabled", False)),
+                "boss_strict_mode": bool(getattr(cfg, "r46_boss_strict_mode", True)),
+                "boss_allow_gemini_exception": bool(getattr(cfg, "r46_boss_allow_gemini_exception", False)),
+                "turbo_enabled": bool(getattr(cfg, "r46_turbo_enabled", False)),
+            },
+            "r45": {
+                "desktop_lead_enabled": bool(getattr(cfg, "r45_desktop_lead_enabled", False)),
+                "direct_file_read_enabled": bool(getattr(cfg, "r45_direct_file_read_enabled", False)),
+                "direct_file_write_enabled": bool(getattr(cfg, "r45_direct_file_write_enabled", False)),
+                "project_bootstrap_enabled": bool(getattr(cfg, "r45_project_bootstrap_enabled", False)),
+                "t1_allow_session_grant": bool(getattr(cfg, "r45_t1_allow_session_grant", False)),
+                "t1_max_consecutive_auto": int(getattr(cfg, "r45_t1_max_consecutive_auto", 3)),
+                "t2_max_files": int(getattr(cfg, "r45_t2_max_files", 10)),
+                "t2_max_lines": int(getattr(cfg, "r45_t2_max_lines", 600)),
+            },
+        }
+
+    @app.get("/api/harness/executions")
+    def api_harness_executions(
+        limit: int = 50,
+        workspace_id: str | None = None,
+        billing_domain: str | None = None,
+    ) -> dict[str, Any]:
+        from daemon.harness_ledger import HarnessLedger
+
+        rows = HarnessLedger(daemon.db).list_executions(
+            limit=limit, workspace_id=workspace_id, billing_domain=billing_domain
+        )
+        return {"ok": True, "executions": rows, "count": len(rows)}
+
+    @app.post("/api/harness/turbo/grant")
+    def api_harness_turbo_grant(body: dict[str, Any]) -> Any:
+        from daemon.harness_ledger import HarnessLedger
+
+        payload = body if isinstance(body, dict) else {}
+        if payload.get("user_confirmed") is not True:
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "error": "LOCAL_CONFIRM_REQUIRED", "message": "user_confirmed=true is required for turbo grants"},
+            )
+        cfg = daemon.config
+        if not bool(getattr(cfg, "r46_turbo_enabled", False)):
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "error": "R46_TURBO_DISABLED", "message": "r46_turbo_enabled is false"},
+            )
+        workspace_path = str(payload.get("workspace_path") or "").strip()
+        workspace_id = str(payload.get("workspace_id") or "").strip()
+        if workspace_path:
+            try:
+                resolved = cfg.ensure_allowed_workspace(workspace_path)
+            except WorkspaceNotAllowedError as exc:
+                return JSONResponse(status_code=403, content={"ok": False, "error": "WORKSPACE_NOT_ALLOWED", "message": str(exc)})
+            workspace_path = normalize_workspace_path(resolved)
+            workspace_id = compute_workspace_id(workspace_path)
+        scope = str(payload.get("scope") or getattr(cfg, "r46_turbo_scope", "task")).strip().lower()
+        if scope not in ("task", "phase", "session"):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_SCOPE", "message": "scope must be task, phase, or session"})
+        requested_ttl = int(payload.get("max_ttl_min") or getattr(cfg, "r46_turbo_max_ttl_min", 20))
+        cap = int(getattr(cfg, "r46_turbo_max_ttl_min", 20) or 20)
+        if scope == "session":
+            cap = min(cap, 30)
+        ttl = max(1, min(requested_ttl, cap))
+        grant = HarnessLedger(daemon.db).create_turbo_grant(
+            workspace_id=workspace_id,
+            workspace_path=workspace_path,
+            scope=scope,
+            max_ttl_min=ttl,
+            granted_by="local_user",
+            reason=str(payload.get("reason") or "")[:300],
+        )
+        try:
+            daemon.log(
+                daemon._audit_workspace_id(),
+                "auth_event",
+                "turbo grant created",
+                {"grant_id": grant.get("grant_id"), "scope": scope, "ttl_min": ttl},
+            )
+        except Exception:
+            pass
+        return {"ok": True, "grant": grant}
+
+    @app.post("/api/harness/turbo/{grant_id}/revoke")
+    def api_harness_turbo_revoke(grant_id: str) -> Any:
+        from daemon.harness_ledger import HarnessLedger
+
+        grant = HarnessLedger(daemon.db).revoke_turbo_grant(grant_id)
+        if grant is None:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "TURBO_NOT_FOUND", "message": "turbo grant not found"})
+        return {"ok": True, "grant": grant}
+
+    def _desktop_service() -> Any:
+        svc = getattr(daemon, "_desktop_lead_service", None)
+        if svc is None:
+            from daemon.desktop_service import DesktopLeadService
+
+            svc = DesktopLeadService(daemon)
+            try:
+                daemon._desktop_lead_service = svc
+            except Exception:
+                pass
+        return svc
+
+    @staticmethod
+    def _desktop_json_error(exc: Any) -> JSONResponse:
+        status = int(getattr(exc, "status_code", 400) or 400)
+        code = str(getattr(exc, "code", "DESKTOP_ERROR"))
+        return JSONResponse(
+            status_code=status,
+            content={
+                "ok": False,
+                "error": code,
+                "error_code": code,
+                "message": str(getattr(exc, "message", str(exc))),
+                **dict(getattr(exc, "details", {}) or {}),
+            },
+        )
+
+    @app.get("/api/desktop/approvals")
+    def api_desktop_approvals(
+        status: str | None = None,
+        workspace_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        rows = _desktop_service().list_approvals(status=status, workspace_id=workspace_id, limit=limit)
+        return {"ok": True, "approvals": rows, "count": len(rows)}
+
+    @app.get("/api/desktop/approvals/{approval_id}")
+    def api_desktop_approval_get(approval_id: str) -> Any:
+        approval = _desktop_service().get_approval(approval_id)
+        if approval is None:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "APPROVAL_NOT_FOUND", "message": "approval not found"})
+        return {"ok": True, "approval": approval}
+
+    @app.post("/api/desktop/approvals/{approval_id}/decide")
+    def api_desktop_approval_decide(approval_id: str, body: dict[str, Any]) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            return _desktop_service().local_decide_approval(
+                approval_id,
+                decision=str(payload.get("decision") or ""),
+                user_confirmed=payload.get("user_confirmed") is True,
+                note=str(payload.get("note") or ""),
+                decided_by=str(payload.get("decided_by") or "local_user"),
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.get("/api/desktop/bindings")
+    def api_desktop_bindings(include_archived: bool = False, limit: int = 50) -> dict[str, Any]:
+        rows = _desktop_service().list_bindings(include_archived=include_archived, limit=limit)
+        return {"ok": True, "bindings": rows, "count": len(rows)}
+
+    @app.post("/api/desktop/bindings")
+    def api_desktop_bindings_mutate(body: dict[str, Any]) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        action = str(payload.get("action") or "bind").strip().lower()
+        svc = _desktop_service()
+        try:
+            if action == "bind":
+                return svc.bind_session(
+                    advisor_session_id=str(payload.get("advisor_session_id") or ""),
+                    ag_session_id=str(payload.get("ag_session_id") or ""),
+                    workspace_path=payload.get("workspace_path"),
+                    active_writer=str(payload.get("active_writer") or "none"),
+                    created_by="local_user",
+                )
+            if action == "switch":
+                return svc.switch_binding(
+                    str(payload.get("binding_id") or ""),
+                    payload.get("workspace_path"),
+                    advisor_session_id=payload.get("advisor_session_id"),
+                    ag_session_id=payload.get("ag_session_id"),
+                )
+            if action == "archive":
+                return svc.archive_binding(str(payload.get("binding_id") or ""))
+            return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_ACTION", "message": "action must be bind, switch, or archive"})
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.post("/api/desktop/bootstrap/request")
+    def api_desktop_bootstrap_request(body: dict[str, Any]) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            return _desktop_service().request_bootstrap(
+                project_name=payload.get("project_name"),
+                parent_path=payload.get("parent_path"),
+                init_git=bool(payload.get("init_git", True)),
+                description=str(payload.get("description") or ""),
+                advisor_session_id=str(payload.get("advisor_session_id") or ""),
+                ag_session_id=str(payload.get("ag_session_id") or ""),
+                client_op_id=payload.get("client_op_id"),
+                runtime_subdir=payload.get("runtime_subdir"),
+                open_antigravity=bool(payload.get("open_antigravity", False)),
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.post("/api/desktop/bindings/{binding_id}/takeover")
+    def api_desktop_binding_takeover(binding_id: str, body: dict[str, Any] | None = None) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            return _desktop_service().takeover_binding(
+                binding_id,
+                user_confirmed=payload.get("user_confirmed") is True,
+                note=str(payload.get("note") or ""),
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.post("/api/desktop/bindings/{binding_id}/release")
+    def api_desktop_binding_release(binding_id: str, body: dict[str, Any] | None = None) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            return _desktop_service().release_binding(
+                binding_id,
+                user_confirmed=payload.get("user_confirmed") is True,
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.post("/api/desktop/bindings/{binding_id}/t1-grant")
+    def api_desktop_binding_t1_grant(binding_id: str, body: dict[str, Any] | None = None) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            if payload.get("action") == "revoke":
+                return _desktop_service().revoke_t1_session(binding_id)
+            return _desktop_service().grant_t1_session(
+                binding_id,
+                user_confirmed=payload.get("user_confirmed") is True,
+                ttl_s=payload.get("ttl_s"),
+                max_auto=payload.get("max_auto"),
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
+
+    @app.post("/api/desktop/bindings/{binding_id}/handshake")
+    def api_desktop_binding_handshake(binding_id: str, body: dict[str, Any] | None = None) -> Any:
+        from daemon.desktop_service import DesktopError
+
+        payload = body if isinstance(body, dict) else {}
+        try:
+            return _desktop_service().complete_handshake(
+                binding_id,
+                str(payload.get("ag_session_id") or ""),
+                workspace_path=str(payload.get("workspace_path") or ""),
+            )
+        except DesktopError as exc:
+            return _desktop_json_error(exc)
 
     # ------------------------------------------------------------------
     # Phase 3: Hooks ingress and realtime WebSocket channel

@@ -340,6 +340,60 @@ class LoopGC:
             )
         return candidates
 
+    def _collect_memory_archive_candidates(
+        self,
+        *,
+        cutoff: datetime,
+        skipped: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
+        roots = getattr(self.config, "allowed_workspaces", None) or []
+        for root_raw in roots:
+            try:
+                root = Path(root_raw).expanduser().resolve()
+            except Exception:
+                continue
+            archive_dir = root / ".agent" / "memory" / "archive"
+            if not archive_dir.is_dir():
+                continue
+            try:
+                real_archive = archive_dir.resolve()
+            except OSError:
+                continue
+            root_s = str(root).lower()
+            archive_s = str(real_archive).lower()
+            if archive_s != root_s and not archive_s.startswith(root_s + os.sep.lower()):
+                continue
+            try:
+                entries = sorted(archive_dir.glob("*.summary.md"), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    real_entry = str(entry.resolve()).lower()
+                    if not real_entry.startswith(archive_s + os.sep.lower()):
+                        continue
+                    stat_result = entry.stat()
+                    mtime = datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc)
+                except OSError:
+                    continue
+                if mtime >= cutoff:
+                    skipped["not_expired"] = int(skipped.get("not_expired", 0)) + 1
+                    continue
+                rel = entry.relative_to(root).as_posix()
+                candidates.append(
+                    {
+                        "kind": "memory_archive",
+                        "id": rel,
+                        "path": str(entry),
+                        "bytes": int(stat_result.st_size),
+                        "modified_at": mtime.isoformat(),
+                    }
+                )
+        return candidates
+
     def run(
         self,
         *,
@@ -391,7 +445,12 @@ class LoopGC:
             archive_candidates = self._collect_context_archive_candidates(
                 cutoff=cutoff, keep=3, skipped=skipped
             )
-            candidates = shadow_candidates + savepoint_candidates + archive_candidates
+            memory_candidates = self._collect_memory_archive_candidates(
+                cutoff=cutoff, skipped=skipped
+            )
+            candidates = (
+                shadow_candidates + savepoint_candidates + archive_candidates + memory_candidates
+            )
             public_candidates = [
                 {k: v for k, v in c.items() if k != "record"} for c in candidates
             ]
@@ -420,6 +479,18 @@ class LoopGC:
                                     (archive_id,),
                                 )
                                 removed = bool(changed_rows) or removed
+                        elif cand["kind"] == "memory_archive":
+                            raw_path = str(cand.get("path") or "")
+                            removed = False
+                            if raw_path:
+                                target = Path(raw_path)
+                                if target.exists():
+                                    try:
+                                        os.chmod(target, 0o666)
+                                    except OSError:
+                                        pass
+                                    target.unlink()
+                                    removed = True
                         else:
                             if not target.exists():
                                 removed = False

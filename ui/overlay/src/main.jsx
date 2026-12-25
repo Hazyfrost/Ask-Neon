@@ -6,6 +6,8 @@ import {
   nextOptionIndex,
   computeSelectPlacement,
   clampOrbToViewport,
+  computeOrbToastPlacement,
+  blockedQueueNoticeKey,
   canAutoCollapsePanel,
   classifyOverlayPointerDown,
   clampMenuPosition,
@@ -38,6 +40,25 @@ import {
 } from "./markdown.mjs";
 import designTokensCss from "../../shared/design_tokens.css";
 import { CLIENT_BUNDLE_VERSION, UI_REV_STORAGE_KEY } from "./bundle_version.mjs";
+import {
+  buildLeadConfirmCard,
+  deriveLeadControlButtons,
+  formatMemoryIndexView,
+  formatMemoryDocList,
+  buildMemoryReadView,
+  formatLeadReceipt,
+} from "./r43_r44_logic.mjs";
+import {
+  desktopApprovalFromEvent,
+  mergeDesktopApproval,
+  resolveDesktopApproval,
+  updateDesktopApprovalAfterDecision,
+  mergeDesktopBinding,
+  buildApprovalCard,
+  buildDesktopDecisionPayload,
+} from "./r45_r46_logic.mjs";
+
+const R44_CONTROL_ACTIONS = ["lead_pause", "lead_resume", "lead_takeover", "lead_handback", "lead_stop"];
 import {
   buildRoadmapNodes,
   derivePrimaryLoopAction,
@@ -632,11 +653,29 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .history-banner { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 10px; border-bottom: 1px solid var(--ag-border); background: rgba(59,130,246,0.10); font-size: 11px; color: var(--ag-text-secondary); }
 .history-banner-btn { border: 1px solid var(--ag-border); background: rgba(148,163,184,0.12); color: var(--ag-text-secondary); border-radius: 6px; font-size: 10px; padding: 2px 6px; cursor: pointer; white-space: nowrap; }
 .toast {
-  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
-  padding: 7px 13px; border-radius: 9px; background: #141925; border: 1px solid rgba(255,255,255,0.18);
-  box-shadow: 0 8px 24px rgba(0,0,0,0.4); color: var(--ag-text-primary); font-size: 12px;
-  pointer-events: none; max-width: min(80vw, 520px);
+  position: fixed; z-index: 2147483645; transform: translateY(-50%);
+  padding: 8px 12px; border-radius: 14px; background: rgba(15, 20, 32, 0.68); border: 1px solid rgba(255,255,255,0.20);
+  box-shadow: 0 10px 26px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.08); color: #f8fafc; font-size: 12px; line-height: 1.45;
+  letter-spacing: .1px; pointer-events: none; max-width: min(80vw, 320px);
+  backdrop-filter: blur(14px) saturate(1.25); -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  animation: agToastPop 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both; transition: opacity 140ms ease;
+  word-break: break-word; overflow-wrap: anywhere; white-space: normal;
 }
+.toast::after {
+  content: ""; position: absolute; top: 50%; width: 10px; height: 10px;
+  background: inherit; transform: translateY(-50%) rotate(45deg);
+}
+.toast[data-side="right"]::after {
+  left: -5px; border-left: 1px solid rgba(255,255,255,0.20); border-bottom: 1px solid rgba(255,255,255,0.20);
+}
+.toast[data-side="left"]::after {
+  right: -5px; border-right: 1px solid rgba(255,255,255,0.20); border-top: 1px solid rgba(255,255,255,0.20);
+}
+@keyframes agToastPop {
+  from { opacity: 0; transform: translateY(-50%) scale(0.94); }
+  to { opacity: 1; transform: translateY(-50%) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 @keyframes agPulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.82); } }
 @keyframes agSpin { to { transform: rotate(360deg); } }
 @keyframes agBlink { 50% { opacity: 0; } }
@@ -988,13 +1027,21 @@ button.panel-chip:focus-visible { outline: 2px solid rgba(96,165,250,0.65); outl
 .ag-root[data-theme="v2"] .attachment-chip.is-error { color: #991b1b; border-color: rgba(220, 38, 38, 0.32); background: rgba(254, 226, 226, 0.78); }
 .ag-root[data-theme="v2"] .attachment-chip.is-uploaded { color: #166534; border-color: rgba(21, 128, 61, 0.28); background: rgba(220, 252, 231, 0.74); }
 .ag-root[data-theme="v2"] .toast {
-  background: var(--ag-surface-2);
-  border: var(--ag-border-hairline-strong);
-  border-radius: var(--ag-radius-card);
-  box-shadow: var(--ag-shadow-menu);
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.78);
   color: var(--ag-text-primary);
-  backdrop-filter: var(--ag-glass-filter-sm);
-  -webkit-backdrop-filter: var(--ag-glass-filter-sm);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+}
+.ag-root[data-theme="v2"] .toast[data-side="right"]::after {
+  border-left-color: rgba(15, 23, 42, 0.14);
+  border-bottom-color: rgba(15, 23, 42, 0.14);
+}
+.ag-root[data-theme="v2"] .toast[data-side="left"]::after {
+  border-right-color: rgba(15, 23, 42, 0.14);
+  border-top-color: rgba(15, 23, 42, 0.14);
 }
 .ag-root[data-theme="v2"][data-glass="off"] .panel,
 .ag-root[data-theme="v2"][data-glass="off"] .menu,
@@ -3232,6 +3279,9 @@ function OverlayApp() {
   const [advisorLead, setAdvisorLead] = useState(null);
   const [advisorDirectives, setAdvisorDirectives] = useState([]);
   const [advisorDirectiveBusy, setAdvisorDirectiveBusy] = useState("");
+  const [desktopApprovals, setDesktopApprovals] = useState([]);
+  const [desktopBindings, setDesktopBindings] = useState([]);
+  const [desktopApprovalBusy, setDesktopApprovalBusy] = useState("");
   const [deepLoopEnabled, setDeepLoopEnabled] = useState(true);
   const [activeLoopId, setActiveLoopId] = useState(null);
   const [loopState, setLoopState] = useState(null);
@@ -3287,6 +3337,14 @@ function OverlayApp() {
   const [loopMemoryEntries, setLoopMemoryEntries] = useState([]);
   const [loopMemoryBusy, setLoopMemoryBusy] = useState(false);
   const [loopMemoryLoading, setLoopMemoryLoading] = useState(false);
+  const [r44Control, setR44Control] = useState({ paused: false, control_owner: "gemini", paused_writes: false });
+  const [r44Commands, setR44Commands] = useState([]);
+  const [r44MemoryIndex, setR44MemoryIndex] = useState(null);
+  const [r44MemoryDocs, setR44MemoryDocs] = useState([]);
+  const [r44MemoryRead, setR44MemoryRead] = useState(null);
+  const [r44MemoryOpen, setR44MemoryOpen] = useState(false);
+  const [r44Busy, setR44Busy] = useState(false);
+  const [r44Notice, setR44Notice] = useState("");
   const [loopMemoryCategory, setLoopMemoryCategory] = useState("decision");
   const [loopMemoryTitle, setLoopMemoryTitle] = useState("");
   const [loopMemoryContent, setLoopMemoryContent] = useState("");
@@ -3339,6 +3397,7 @@ function OverlayApp() {
   const composerDraftRef = useRef({ text: "", mode: "gemini" });
   const composerApiRef = useRef(null);
   const toastTimerRef = useRef(null);
+  const blockedHintShownKeysRef = useRef(new Set());
   const collapseTimerRef = useRef(null);
   const blurTimerRef = useRef(null);
   const shellStateRef = useRef(shellState);
@@ -3490,6 +3549,102 @@ function OverlayApp() {
       toastTimerRef.current = setTimeout(() => setToast(""), 3200);
     } catch (e) {}
   }, []);
+
+  const refreshDesktopState = useCallback(async (tokenOverride) => {
+    const token = String(tokenOverride || "");
+    if (!token) return;
+    try {
+      const headers = { Authorization: `Bearer ${token}` };
+      const [approvalsRes, bindingsRes] = await Promise.all([
+        fetch(`${BASE}/api/desktop/approvals?status=PENDING_LOCAL_APPROVAL`, { headers, cache: "no-store" }),
+        fetch(`${BASE}/api/desktop/bindings`, { headers, cache: "no-store" }),
+      ]);
+      if (approvalsRes.ok) {
+        const data = await approvalsRes.json();
+        if (data && data.ok) setDesktopApprovals(Array.isArray(data.approvals) ? data.approvals : []);
+      }
+      if (bindingsRes.ok) {
+        const data = await bindingsRes.json();
+        if (data && data.ok) setDesktopBindings(Array.isArray(data.bindings) ? data.bindings : []);
+      }
+    } catch (e) {}
+  }, []);
+
+  const decideDesktopApproval = useCallback(
+    async (approvalId, decision) => {
+      const id = String(approvalId || "").trim();
+      const token = String(info?.local_token || "");
+      const payload = buildDesktopDecisionPayload(decision);
+      if (!id || !token || !payload || desktopApprovalBusy) return;
+      setDesktopApprovalBusy(id);
+      try {
+        const res = await fetch(`${BASE}/api/desktop/approvals/${encodeURIComponent(id)}/decide`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(payload),
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data || data.ok !== true) {
+          showToast(`桌面审批失败：${(data && (data.error || data.message)) || res.status}`);
+          return;
+        }
+        setDesktopApprovals((prev) => updateDesktopApprovalAfterDecision(prev, id, data));
+        showToast(payload.decision === "approve" ? "已批准并执行" : "已拒绝请求");
+      } catch (e) {
+        showToast("桌面审批请求失败");
+      } finally {
+        setDesktopApprovalBusy("");
+      }
+    },
+    [info, desktopApprovalBusy, showToast]
+  );
+
+  const desktopBindingWriterAction = useCallback(
+    async (bindingId, action) => {
+      const id = String(bindingId || "").trim();
+      const token = String(info?.local_token || "");
+      const mode = action === "release" ? "release" : action === "handshake" ? "handshake" : "takeover";
+      if (!id || !token || desktopApprovalBusy) return;
+      const busyKey = `bind:${id}`;
+      setDesktopApprovalBusy(busyKey);
+      try {
+        const bodyPayload =
+          mode === "handshake"
+            ? {
+                ag_session_id: String(info?.ag_session_id || info?.session_id || "").trim(),
+                workspace_path: String(info?.workspace_path || "").trim(),
+              }
+            : { user_confirmed: true, note: "overlay_local_confirmed" };
+        const res = await fetch(`${BASE}/api/desktop/bindings/${encodeURIComponent(id)}/${mode}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(bodyPayload),
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data || data.ok !== true) {
+          showToast(`桌面绑定操作失败：${(data && (data.error || data.message)) || res.status}`);
+          return;
+        }
+        if (data.binding && typeof data.binding === "object") {
+          setDesktopBindings((prev) => mergeDesktopBinding(prev, data.binding));
+        }
+        showToast(
+          mode === "takeover"
+            ? "已人工接管该工作区"
+            : mode === "handshake"
+            ? "已完成 Antigravity 会话握手绑定"
+            : "已交还写入权"
+        );
+      } catch (e) {
+        showToast("桌面绑定请求失败");
+      } finally {
+        setDesktopApprovalBusy("");
+      }
+    },
+    [info, desktopApprovalBusy, showToast]
+  );
 
   const copyTextToClipboard = useCallback(
     async (text) => {
@@ -3824,6 +3979,23 @@ function OverlayApp() {
         }
         return;
       }
+      if (type === "desktop_approval_required") {
+        const approval = desktopApprovalFromEvent(msg);
+        if (approval) {
+          setDesktopApprovals((prev) => mergeDesktopApproval(prev, approval));
+          showToast("桌面端请求等待本地确认");
+        }
+        return;
+      }
+      if (type === "desktop_file_op_done" || type === "desktop_approval_decided") {
+        setDesktopApprovals((prev) => resolveDesktopApproval(prev, msg));
+        return;
+      }
+      if (type === "session_binding_changed") {
+        const nextBinding = msg.binding && typeof msg.binding === "object" ? msg.binding : null;
+        if (nextBinding) setDesktopBindings((prev) => mergeDesktopBinding(prev, nextBinding));
+        return;
+      }
       if (type === "collab_mode_changed") {
         const nextMode = normalizeCollabMode(msg.collab_mode);
         setCollabMode(nextMode);
@@ -4087,7 +4259,14 @@ function OverlayApp() {
           msg.overlay_patch && typeof msg.overlay_patch === "object" ? msg.overlay_patch : null
         );
         setPatchHintDismissed(false);
-        if (msg.switched && msg.blocked_by_other_session) {
+        const blockedNoticeKey = blockedQueueNoticeKey(msg);
+        if (blockedNoticeKey && !blockedHintShownKeysRef.current.has(blockedNoticeKey)) {
+          const shown = blockedHintShownKeysRef.current;
+          shown.add(blockedNoticeKey);
+          if (shown.size > 32) {
+            const oldest = shown.values().next().value;
+            if (oldest) shown.delete(oldest);
+          }
           showToast("其他对话仍在生成中；当前会话可独立查看，发送会排队等待");
         }
         return;
@@ -4379,6 +4558,12 @@ function OverlayApp() {
             showToast(`接续快照：${msg.message || msg.error || "操作失败"}`);
             return;
           }
+          if (String(msg.action || "").startsWith("lead_")) {
+            setR44Busy(false);
+            setR44Notice(String(msg.message || msg.error || "操作失败"));
+            showToast(`主 Agent 控制：${msg.message || msg.error || "操作失败"}`);
+            return;
+          }
           if (msg.action === "list_workspaces" || msg.action === "get_workspaces") {
             setLoopWorkspaceListLoading(false);
             showToast(`白名单列表：${msg.message || msg.error || "刷新失败"}`);
@@ -4634,6 +4819,44 @@ function OverlayApp() {
             plan_review_decision: "已记录审查决定",
           };
           showToast(loopAckLabels[act] || `深度合作操作完成：${act}`);
+          return;
+        }
+        if (String(msg.action || "").startsWith("lead_")) {
+          const act = String(msg.action || "");
+          const ctrl = msg.control && typeof msg.control === "object" ? msg.control : null;
+          if (ctrl) {
+            setR44Control(ctrl);
+          } else if (typeof msg.paused === "boolean" || typeof msg.control_owner === "string" || typeof msg.paused_writes === "boolean") {
+            setR44Control((prev) => ({
+              ...prev,
+              paused: typeof msg.paused === "boolean" ? msg.paused : prev.paused,
+              control_owner: typeof msg.control_owner === "string" ? msg.control_owner : prev.control_owner,
+              paused_writes: typeof msg.paused_writes === "boolean" ? msg.paused_writes : prev.paused_writes,
+            }));
+          }
+          if (Array.isArray(msg.commands)) setR44Commands(msg.commands);
+          if (msg.index && typeof msg.index === "object") setR44MemoryIndex(msg.index);
+          else if (act === "lead_memory_index" && typeof msg.content === "string") setR44MemoryIndex(msg);
+          if (Array.isArray(msg.docs)) setR44MemoryDocs(msg.docs);
+          if (act === "lead_memory_read" && msg.doc_id) setR44MemoryRead(msg);
+          if (msg.receipt && typeof msg.receipt === "object") setR44Notice(formatLeadReceipt(msg.receipt));
+          setR44Busy(false);
+          if (["lead_confirm", "lead_reject", "lead_stop", "lead_pause", "lead_resume", "lead_takeover", "lead_handback"].includes(act)) {
+            try {
+              sendRef.current?.({
+                type: "overlay_action",
+                action: "lead_status",
+                advisor_session_id: sessionRef.current.advisor_session_id,
+                ag_session_id: sessionRef.current.ag_session_id,
+              });
+              sendRef.current?.({
+                type: "overlay_action",
+                action: "lead_commands",
+                advisor_session_id: sessionRef.current.advisor_session_id,
+                ag_session_id: sessionRef.current.ag_session_id,
+              });
+            } catch (e) {}
+          }
           return;
         }
         if (msg.command === "overlay_message_action" || msg.command === "message_action") {
@@ -5187,6 +5410,9 @@ function OverlayApp() {
         if (!data || !data.ok || !data.local_token) throw new Error("invalid handshake");
         if (stopped) return;
         setInfo(data);
+        try {
+          void refreshDesktopState(data.local_token);
+        } catch (e) {}
         if (data.shell_state && typeof data.shell_state === "object") {
           prevShellModeRef.current = data.shell_state.mode || null;
           setShellState(data.shell_state);
@@ -5297,7 +5523,7 @@ function OverlayApp() {
       } catch (e) {}
       wsRef.current = null;
     };
-  }, [handleMessage, probeDaemonHealthz, updateConnDiag]);
+  }, [handleMessage, probeDaemonHealthz, updateConnDiag, refreshDesktopState]);
 
   useEffect(() => {
     saveR28PanelSize(undefined, panelSize);
@@ -6264,6 +6490,43 @@ function OverlayApp() {
     },
     [showToast]
   );
+
+  const leadAction = useCallback(
+    (action, extra) => {
+      setR44Busy(true);
+      const ok = sendRef.current({
+        type: "overlay_action",
+        action,
+        advisor_session_id: sessionRef.current.advisor_session_id,
+        ag_session_id: sessionRef.current.ag_session_id,
+        ...(extra || {}),
+      });
+      if (!ok) {
+        setR44Busy(false);
+        showToast("Daemon 离线，操作未发送");
+      }
+      return ok;
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    if (!panelOpen || connection !== "online") return;
+    try {
+      sendRef.current?.({
+        type: "overlay_action",
+        action: "lead_status",
+        advisor_session_id: sessionRef.current.advisor_session_id,
+        ag_session_id: sessionRef.current.ag_session_id,
+      });
+      sendRef.current?.({
+        type: "overlay_action",
+        action: "lead_commands",
+        advisor_session_id: sessionRef.current.advisor_session_id,
+        ag_session_id: sessionRef.current.ag_session_id,
+      });
+    } catch (e) {}
+  }, [panelOpen, connection]);
 
   const sendLoopCommand = useCallback(
     (action, extra) => {
@@ -7563,6 +7826,16 @@ function OverlayApp() {
   const orbBadgeCount = Math.max(unread, openActions.length, pendingActionCount);
   const orbUnreadBadge = formatUnreadBadge(orbBadgeCount);
   const orbLabel = orbAriaLabel({ commState: orbCommState, unread: orbBadgeCount });
+  const orbToastPlacement = toast
+    ? computeOrbToastPlacement({
+        orbX: pos.x,
+        orbY: pos.y,
+        orbW: collapsed ? 22 : 42,
+        orbH: collapsed ? 22 : 42,
+        viewportW: typeof window !== "undefined" ? window.innerWidth || 1280 : 1280,
+        viewportH: typeof window !== "undefined" ? window.innerHeight || 800 : 800,
+      })
+    : null;
 
   return (
     <div className="ag-root" data-theme={designTheme} data-glass={glassMode} data-ui-rev={uiRev} onPointerDownCapture={(ev) => {
@@ -7761,6 +8034,141 @@ function OverlayApp() {
             onToggleHeaderMenu={() => setHeaderMenuOpen((open) => !open)}
             onCloseHeaderMenu={() => setHeaderMenuOpen(false)}
           />
+          <div
+            className="r24-tool-card"
+            data-r44-control-bar="true"
+            style={{ marginTop: 8 }}
+          >
+            <div className="r24-section-title">R44 主 Agent 控制条</div>
+            <div className="r24-inline-note" data-r44-status-line="true">
+              {`${r44Control.paused ? "已暂停自动执行" : "自动执行中"} · ${r44Control.control_owner === "local_user" ? "人工接管" : "Gemini 主导"} · Kill Switch=${r44Control.paused_writes ? "开" : "关"}${r44Notice ? " · " + r44Notice : ""}`}
+            </div>
+            <div className="r24-advanced-grid">
+              {deriveLeadControlButtons(r44Control).map((btn) => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  className={`r24-btn${btn.danger ? " r24-btn-danger" : ""}`}
+                  data-r44-control-btn={btn.id}
+                  disabled={!btn.enabled || !R44_CONTROL_ACTIONS.includes(btn.action) || r44Busy || connection !== "online"}
+                  onClick={() => leadAction(btn.action, {})}
+                >
+                  {btn.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="r24-btn"
+                data-r44-refresh="true"
+                disabled={r44Busy || connection !== "online"}
+                onClick={() => {
+                  leadAction("lead_status");
+                  leadAction("lead_commands");
+                  if (r44MemoryOpen) {
+                    leadAction("lead_memory_index");
+                    leadAction("lead_memory_list");
+                  }
+                }}
+              >
+                刷新命令与状态
+              </button>
+              <button
+                type="button"
+                className="r24-btn"
+                data-r44-memory-toggle="true"
+                disabled={connection !== "online"}
+                onClick={() => {
+                  const next = !r44MemoryOpen;
+                  setR44MemoryOpen(next);
+                  if (next) {
+                    leadAction("lead_memory_index");
+                    leadAction("lead_memory_list");
+                  }
+                }}
+              >
+                {r44MemoryOpen ? "收起编号记忆" : "浏览编号记忆"}
+              </button>
+            </div>
+            {r44Commands.length > 0 && (
+              <div data-r44-command-list="true">
+                {r44Commands.slice(0, 8).map((row) => {
+                  const card = buildLeadConfirmCard(row);
+                  return (
+                    <div className="r24-tool-card" key={card.command_id} data-r44-command-card={card.command_id}>
+                      <div className="r24-section-title">{`${card.command_id} · ${card.tier_label} · ${card.status_label}`}</div>
+                      <div className="r24-inline-note">{card.summary}</div>
+                      {card.files_count > 0 && (
+                        <div className="r24-inline-note" data-r44-files="true">{`文件：${card.files.slice(0, 6).join(", ")}`}</div>
+                      )}
+                      {card.requires_confirm && (
+                        <div data-r44-confirm-card="true">
+                          <div className="r24-inline-note">{`需要本地确认：${card.title}${card.verify_label ? " · 验证：" + card.verify_label : ""}`}</div>
+                          <div className="r24-advanced-grid">
+                            <button
+                              type="button"
+                              className="r24-btn r24-btn-primary"
+                              data-r44-confirm={card.command_id}
+                              disabled={!card.can_confirm || r44Busy || connection !== "online"}
+                              onClick={() => leadAction("lead_confirm", { command_id: card.command_id, user_confirmed: true })}
+                            >
+                              确认执行
+                            </button>
+                            <button
+                              type="button"
+                              className="r24-btn r24-btn-warn"
+                              data-r44-reject={card.command_id}
+                              disabled={!card.can_reject || r44Busy || connection !== "online"}
+                              onClick={() => leadAction("lead_reject", { command_id: card.command_id, reason: "overlay_reject" })}
+                            >
+                              拒绝
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {r44MemoryOpen && (
+              <div data-r44-memory-panel="true">
+                <div className="r24-inline-note">
+                  {r44MemoryIndex
+                    ? (() => {
+                        const idx = formatMemoryIndexView(r44MemoryIndex);
+                        return `索引 ${idx.rel_path} · ${idx.size_bytes}/${idx.max_bytes} 字节 · 文档 ${r44MemoryDocs.length} 篇`;
+                      })()
+                    : `编号记忆文档 ${r44MemoryDocs.length} 篇`}
+                </div>
+                {formatMemoryDocList({ docs: r44MemoryDocs }).slice(0, 12).map((doc) => (
+                  <div className="r24-tool-card" key={doc.doc_id} data-r44-memory-doc={doc.doc_id}>
+                    <div className="r24-section-title">{`${doc.doc_id} · ${doc.kind_label} · ${doc.title}`}</div>
+                    <div className="r24-inline-note">{doc.summary}</div>
+                    <div className="r24-advanced-grid">
+                      <button
+                        type="button"
+                        className="r24-btn"
+                        data-r44-memory-read={doc.doc_id}
+                        disabled={r44Busy || connection !== "online"}
+                        onClick={() => leadAction("lead_memory_read", { doc_id: doc.doc_id, start_line: 1, end_line: 160 })}
+                      >
+                        读取（≤8KB）
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {r44MemoryRead && (() => {
+                  const view = buildMemoryReadView(r44MemoryRead);
+                  return (
+                    <div className="r24-tool-card" data-r44-memory-read-view={view.doc_id || "true"}>
+                      <div className="r24-section-title">{`${view.doc_id} · ${view.kind_label} · 行 ${view.start_line}-${view.end_line}/${view.total_lines}`}</div>
+                      <pre style={{ whiteSpace: "pre-wrap", maxHeight: 220, overflow: "auto" }}>{view.content}</pre>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
           <div
             className={`collab-bar r32-collab-bar ${
               effectiveCollabMode === "deep"
@@ -8181,6 +8589,109 @@ function OverlayApp() {
             } ${loopView === "chat" ? "r32-chat-view" : ""} ${loopDrawerOpen ? "has-workbench" : ""}`}
             data-r32-main="true"
           >
+            {(desktopApprovals.length > 0 || desktopBindings.length > 0) && (
+              <div
+                className="r45-desktop-approval-banner"
+                data-r45-desktop-approvals={String(desktopApprovals.length)}
+                data-r45-desktop-bindings={String(desktopBindings.length)}
+                style={{ margin: "8px 10px", padding: "8px 10px", border: "1px solid #d97706", borderRadius: "8px", background: "rgba(120,53,15,0.12)", fontSize: "12px" }}
+              >
+                {desktopApprovals.slice(0, 3).map((rawApproval) => {
+                  const card = buildApprovalCard(rawApproval);
+                  if (!card.approval_id) return null;
+                  const busy = desktopApprovalBusy === card.approval_id;
+                  return (
+                    <div
+                      key={card.approval_id}
+                      className="r45-desktop-approval-card"
+                      data-r45-approval-id={card.approval_id}
+                      data-r45-op-tier={card.op_tier}
+                      data-r45-approval-status={card.status}
+                      style={{ marginBottom: "6px", paddingBottom: "6px", borderBottom: "1px dashed rgba(217,119,6,0.4)" }}
+                    >
+                      <div className="r45-desktop-approval-head">
+                        <strong>桌面端待确认 · {card.op_type_label}</strong>
+                        <span> · {card.op_tier_label} · {card.status_label}</span>
+                      </div>
+                      <div className="r45-desktop-approval-summary">{card.summary}</div>
+                      {card.workspace_path ? (
+                        <div className="r45-desktop-approval-path" style={{ opacity: 0.8 }}>{card.workspace_path}</div>
+                      ) : null}
+                      {card.diff_preview ? (
+                        <pre className="r45-desktop-diff" style={{ maxHeight: "120px", overflow: "auto", whiteSpace: "pre-wrap" }}>{card.diff_preview}</pre>
+                      ) : null}
+                      {card.can_decide ? (
+                        <div className="r45-desktop-approval-actions">
+                          <button
+                            type="button"
+                            className="r24-btn r28-btn r24-btn-primary r32-compact-btn"
+                            data-r45-approve={card.approval_id}
+                            disabled={busy}
+                            onClick={() => decideDesktopApproval(card.approval_id, "approve")}
+                          >
+                            批准并执行
+                          </button>
+                          <button
+                            type="button"
+                            className="r24-btn r28-btn r32-compact-btn"
+                            data-r45-reject={card.approval_id}
+                            disabled={busy}
+                            onClick={() => decideDesktopApproval(card.approval_id, "reject")}
+                          >
+                            拒绝
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+                {desktopBindings.slice(0, 3).map((binding) => {
+                  const bid = String(binding?.binding_id || "");
+                  if (!bid) return null;
+                  const writer = String(binding?.active_writer || "none");
+                  return (
+                    <div
+                      key={bid}
+                      className="r45-desktop-binding-item"
+                      data-r45-binding-id={bid}
+                      data-r45-active-writer={writer}
+                      style={{ display: "flex", gap: "6px", alignItems: "center" }}
+                    >
+                      <span>桌面绑定 {bid.slice(0, 12)} · {writer}{binding?.binding_state === "pending_handshake" ? " · 待握手" : ""}</span>
+                      {binding?.binding_state === "pending_handshake" ? (
+                        <button
+                          type="button"
+                          className="r24-btn r28-btn r32-compact-btn"
+                          data-r45-handshake={bid}
+                          disabled={desktopApprovalBusy === `bind:${bid}`}
+                          onClick={() => desktopBindingWriterAction(bid, "handshake")}
+                        >
+                          完成握手
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="r24-btn r28-btn r32-compact-btn"
+                        data-r45-takeover={bid}
+                        disabled={desktopApprovalBusy === `bind:${bid}`}
+                        onClick={() => desktopBindingWriterAction(bid, "takeover")}
+                      >
+                        人工接管
+                      </button>
+                      <button
+                        type="button"
+                        className="r24-btn r28-btn r32-compact-btn"
+                        data-r45-release={bid}
+                        disabled={desktopApprovalBusy === `bind:${bid}`}
+                        onClick={() => desktopBindingWriterAction(bid, "release")}
+                      >
+                        交还
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <aside className="r32-workbench-pane">
           {loopDrawerOpen && uiRev === "legacy" && (
             <div className="loop-drawer" data-loop-drawer="true">
@@ -10876,7 +11387,23 @@ function OverlayApp() {
         </div>
       )}
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && orbToastPlacement && (
+        <div
+          className="toast orb-toast"
+          data-orb-toast="true"
+          data-side={orbToastPlacement.side}
+          role="status"
+          aria-live="polite"
+          style={{
+            top: `${orbToastPlacement.top}px`,
+            left: orbToastPlacement.left != null ? `${orbToastPlacement.left}px` : "auto",
+            right: orbToastPlacement.right != null ? `${orbToastPlacement.right}px` : "auto",
+            maxWidth: `${orbToastPlacement.maxWidth}px`,
+          }}
+        >
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

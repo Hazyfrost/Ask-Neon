@@ -2,9 +2,10 @@
 """Resident guardian that keeps Gemini Advisor running alongside Antigravity.
 
 Modes:
-  --guardian   Hidden resident loop: ensures the daemon is online and the
-               legacy PySide6 floating orb is running whenever Antigravity is
-               running (and the embedded overlay is not connected).
+  --guardian   Hidden resident loop: ensures the daemon is online only.
+               The legacy PySide6 floating orb is deprecated and is NEVER
+               launched; the guardian terminates any stray legacy orb processes
+               (only the new embedded React overlay is used).
   --hook       Fast Antigravity SessionStart hook entry.  Spawns a detached
                guardian if needed and prints ``{}`` for the hook contract.
   --status     Print a compact JSON snapshot (never includes tokens/PINs).
@@ -32,7 +33,6 @@ DEFAULT_CONFIG_PATH = ROOT / "config.json"
 DEFAULT_LOCAL_PORT = 28799
 DEFAULT_INTERVAL_SECONDS = 4.0
 DAEMON_SPAWN_COOLDOWN_S = 15.0
-ORB_SPAWN_COOLDOWN_S = 5.0
 LOCK_NAME = "advisor_autostart.lock"
 STATE_NAME = "advisor_autostart_state.json"
 LOG_MAX_BYTES = 1_000_000
@@ -64,10 +64,6 @@ def _log_path(runtime_path: Path) -> Path:
     if local and local.strip():
         return Path(local) / "AgAdvisor" / "logs" / "autostart.log"
     return _state_dir(runtime_path) / "logs" / "autostart.log"
-
-
-def _orb_log_path(runtime_path: Path) -> Path:
-    return _log_path(runtime_path).parent / "orb.log"
 
 
 def _rotate_log_if_needed(path: Path) -> None:
@@ -418,32 +414,6 @@ def spawn_daemon_launcher(config_path: Path, runtime_path: Path) -> int:
     return int(proc.pid)
 
 
-def spawn_orb(runtime_path: Path, log_path: Path) -> int:
-    runtime = Path(runtime_path).expanduser()
-    if not runtime.is_file():
-        raise FileNotFoundError(f"runtime not found: {runtime}")
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    _rotate_log_if_needed(log_path)
-    cmd = [str(_pythonw_exe()), "-m", "ui.app", "--runtime", str(runtime)]
-    env = dict(os.environ)
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    env["AG_ADVISOR_RUNTIME_PATH"] = str(runtime)
-    with open(log_path, "ab") as log_handle:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            **_hidden_kwargs(),
-        )
-    return int(proc.pid)
-
-
 def terminate_process(pid: int, *, timeout: float = 3.0) -> bool:
     psutil = _psutil()
     if psutil is not None:
@@ -516,7 +486,7 @@ def reconcile_once(
     attempts: dict[str, float],
     now: float | None = None,
 ) -> dict[str, Any]:
-    """One idempotent pass: daemon -> overlay check -> legacy orb."""
+    """One idempotent pass: daemon -> overlay check -> stop stray legacy orb."""
     now = time.monotonic() if now is None else float(now)
     port = resolve_local_port(config_path)
     state_path = state_path_for(runtime_path)
@@ -530,6 +500,7 @@ def reconcile_once(
         "orb_running": False,
         "orb_spawned": False,
         "orb_stopped_for_overlay": False,
+        "legacy_orb_stopped": False,
     }
 
     online = check_daemon_health(port)
@@ -548,48 +519,43 @@ def reconcile_once(
 
     overlay = fetch_overlay_connected(runtime_path)
     result["overlay_connected"] = overlay
-    tracked_pid = state.get("orb_pid")
-    tracked_ct = state.get("orb_create_time")
-    if overlay is True:
-        if tracked_pid and is_same_process(int(tracked_pid), tracked_ct):
-            if terminate_process(int(tracked_pid)):
-                log(f"embedded overlay connected; stopped legacy orb pid={tracked_pid}")
-                result["orb_stopped_for_overlay"] = True
-        if tracked_pid is not None:
-            state.pop("orb_pid", None)
-            state.pop("orb_create_time", None)
-            write_state(state_path, state)
-        return result
+    result["antigravity_running"] = is_antigravity_running()
 
-    ag_running = is_antigravity_running()
-    result["antigravity_running"] = ag_running
     existing = find_orb_processes()
     if existing:
         result["orb_running"] = True
-        # Refresh tracked pid if our tracked one disappeared but an orb exists.
-        if tracked_pid and not is_same_process(int(tracked_pid), tracked_ct):
-            state.pop("orb_pid", None)
-            state.pop("orb_create_time", None)
-            write_state(state_path, state)
-        return result
 
-    if not ag_running:
-        return result
+    candidate_pids: list[int] = []
+    for item in existing:
+        try:
+            pid = int(item.get("pid") or 0)
+        except Exception:
+            pid = 0
+        if pid > 0:
+            candidate_pids.append(pid)
+    tracked_pid = state.get("orb_pid")
+    tracked_ct = state.get("orb_create_time")
+    if tracked_pid and is_same_process(int(tracked_pid), tracked_ct):
+        candidate_pids.append(int(tracked_pid))
 
-    if now - float(attempts.get("orb", 0.0)) < ORB_SPAWN_COOLDOWN_S:
-        return result
-    try:
-        pid = spawn_orb(runtime_path, _orb_log_path(runtime_path))
-        attempts["orb"] = now
-        state["orb_pid"] = pid
-        state["orb_create_time"] = proc_create_time(pid)
+    seen: set[int] = set()
+    stopped_any = False
+    for pid in candidate_pids:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if terminate_process(pid):
+            stopped_any = True
+            log(f"legacy PySide6 orb is deprecated; terminated stray pid={pid}")
+
+    if tracked_pid is not None or "orb_create_time" in state:
+        state.pop("orb_pid", None)
+        state.pop("orb_create_time", None)
         write_state(state_path, state)
-        result["orb_running"] = True
-        result["orb_spawned"] = True
-        log(f"Antigravity running and overlay inactive; started legacy orb pid={pid}")
-    except Exception as exc:
-        attempts["orb"] = now
-        log(f"orb launch failed: {type(exc).__name__}: {exc}")
+
+    if stopped_any:
+        result["legacy_orb_stopped"] = True
+        result["orb_stopped_for_overlay"] = overlay is True
     return result
 
 
@@ -687,7 +653,10 @@ def build_status(config_path: Path, runtime_path: Path) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="advisor_autostart",
-        description="Keep the Gemini Advisor daemon and floating orb alive with Antigravity.",
+        description=(
+            "Keep the Gemini Advisor daemon alive and monitor the embedded React overlay "
+            "with Antigravity; the legacy PySide6 orb is deprecated and never launched."
+        ),
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--guardian", action="store_true", help="Run the hidden resident guardian loop")

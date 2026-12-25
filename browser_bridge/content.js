@@ -4572,11 +4572,14 @@
           }
         }
         // R9: our own overlay updates must not keep resetting the idle timer.
-        if (externalMutation) lastDomActivityAt = Date.now();
+        if (externalMutation) {
+          lastDomActivityAt = Date.now();
+          scheduleScan();
+        }
       } catch (e) {
         lastDomActivityAt = Date.now();
+        scheduleScan();
       }
-      scheduleScan();
     });
     if (document.documentElement) {
       observer.observe(document.documentElement, {
@@ -4585,8 +4588,14 @@
         characterData: true,
       });
     }
+    let lastIdleScanAt = 0;
     setInterval(() => {
       try {
+        if (!tracking && !pendingSend) {
+          const now = Date.now();
+          if (now - lastIdleScanAt < 2000) return;
+          lastIdleScanAt = now;
+        }
         scan();
       } catch (e) {}
     }, 420);

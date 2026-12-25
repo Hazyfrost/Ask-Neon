@@ -2699,6 +2699,16 @@ function reportBindErrorOnce(sid, code, message) {
   const key = `${sid}|${code}|${message}`;
   const now = Date.now();
   if (now - (bindErrorThrottle.get(key) || 0) < 8000) return;
+  if (bindErrorThrottle.size >= 200) {
+    for (const [k, ts] of bindErrorThrottle.entries()) {
+      if (now - ts >= 60000) bindErrorThrottle.delete(k);
+    }
+    while (bindErrorThrottle.size >= 200) {
+      const oldest = bindErrorThrottle.keys().next().value;
+      if (oldest === undefined) break;
+      bindErrorThrottle.delete(oldest);
+    }
+  }
   bindErrorThrottle.set(key, now);
   reportBridgeError(sid, bridgeError(code, message));
 }

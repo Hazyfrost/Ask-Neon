@@ -1347,6 +1347,40 @@ class AgentControl:
             self._audit(action)
             return res if isinstance(res, dict) else {"ok": bool(res)}
 
+        if action in (
+            "lead_status", "lead_pause", "lead_resume", "lead_stop",
+            "lead_takeover", "lead_handback", "lead_commands",
+        ):
+            from daemon.lead_api import LeadApiError, handle_lead_request
+
+            mapping = {
+                "lead_status": "control_status",
+                "lead_pause": "pause",
+                "lead_resume": "resume",
+                "lead_stop": "stop",
+                "lead_takeover": "takeover",
+                "lead_handback": "handback",
+                "lead_commands": "list",
+            }
+            payload = dict(ctx)
+            payload["action"] = mapping[action]
+            try:
+                res = handle_lead_request(self.daemon, payload, local_ui=True)
+            except LeadApiError as exc:
+                raise AgentControlError(
+                    exc.status_code, exc.code, exc.message, **exc.details
+                ) from exc
+            self._audit(
+                action,
+                sid=ctx.get("advisor_session_id"),
+                detail={
+                    "control_owner": (res or {}).get("control_owner")
+                    if isinstance(res, dict)
+                    else None
+                },
+            )
+            return res
+
         raise AgentControlError(
             400,
             "INVALID_ACTION",

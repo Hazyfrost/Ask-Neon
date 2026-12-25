@@ -7,18 +7,16 @@ Lifecycle:
 2. Start ``python -m daemon.main --config <path>`` when no healthy daemon is
    running, then poll ``GET /healthz`` until it is ready (no auth required, but
    the daemon still enforces exact ``Host: 127.0.0.1:<port>`` validation).
-3. In the default embedded-overlay mode, do not launch the legacy PySide6 orb
-   window; the React overlay is injected into Antigravity's renderer and talks
-   to the daemon directly.  Pass ``--legacy-ui`` to explicitly launch the
-   PySide6 UI (``python -m ui.app --runtime <runtime.json>``) instead, or
-   ``--no-ui`` / ``--headless`` for daemon lifecycle only.  Overlay mode also
-   runs a best-effort preflight and periodic watcher for the Antigravity
-   ``app.asar`` overlay patch so vendor updates are re-patched automatically
-   once Antigravity is closed.
-4. On UI close, Ctrl+C / Ctrl+Break / SIGTERM, error, or optional ``--exit-after``
+3. The default and only UI mode is the embedded React overlay injected into
+   Antigravity's renderer (it talks to the daemon directly); the legacy PySide6
+   orb is deprecated and is never launched.  Pass ``--no-ui`` / ``--headless``
+   for daemon lifecycle only.  Overlay mode also runs a best-effort preflight
+   and periodic watcher for the Antigravity ``app.asar`` overlay patch so
+   vendor updates are re-patched automatically once Antigravity is closed.
+4. On Ctrl+C / Ctrl+Break / SIGTERM, error, or optional ``--exit-after``
    timeout: best-effort ``POST /api/tunnel/stop`` for daemon processes we own,
    gracefully stop the daemon (Ctrl+Break/SIGTERM -> graceful shutdown), and
-   terminate process trees as a fallback so no stale Python/UI/tunnel process is
+   terminate process trees as a fallback so no stale Python/tunnel process is
    left behind.
 """
 
@@ -424,42 +422,6 @@ def _overlay_patch_watch_loop(stop_event: threading.Event, *, root: str | None =
             continue
 
 
-def _spawn_ui(
-    runtime_path: Path,
-) -> tuple[subprocess.Popen[str], "collections.deque[str]", threading.Thread]:
-    cmd = [
-        sys.executable,
-        "-m",
-        "ui.app",
-        "--runtime",
-        str(runtime_path),
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(PROJECT_ROOT),
-            env=_child_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-    except Exception as exc:
-        raise LauncherError(f"failed to spawn UI: {exc}") from exc
-    tail: "collections.deque[str]" = collections.deque(maxlen=40)
-    drain = threading.Thread(
-        target=_drain_stream,
-        args=(proc, tail),
-        name="advisor-launcher-ui-log",
-        daemon=True,
-    )
-    drain.start()
-    return proc, tail, drain
-
-
 def _taskkill_tree(pid: int) -> None:
     if os.name != "nt" or pid <= 0:
         return
@@ -649,12 +611,8 @@ def run_launcher(args: argparse.Namespace) -> int:
     daemon_tail: "collections.deque[str]" = collections.deque(maxlen=40)
     daemon_drain: threading.Thread | None = None
     daemon_owned = False
-    ui_proc: subprocess.Popen[str] | None = None
-    ui_tail: "collections.deque[str]" = collections.deque(maxlen=40)
-    ui_drain: threading.Thread | None = None
     exit_code = 0
-    legacy_ui = bool(getattr(args, "legacy_ui", False)) and not bool(args.no_ui)
-    overlay_mode = not bool(args.no_ui) and not legacy_ui
+    overlay_mode = not bool(args.no_ui)
     patch_watch_thread: threading.Thread | None = None
 
     try:
@@ -731,38 +689,8 @@ def run_launcher(args: argparse.Namespace) -> int:
                     flush=True,
                 )
 
-        if legacy_ui:
-            runtime_deadline = time.monotonic() + min(5.0, max(0.5, health_timeout))
-            while (
-                time.monotonic() < runtime_deadline
-                and not stop_event.is_set()
-                and read_runtime(runtime_path) is None
-            ):
-                stop_event.wait(0.05)
-            if read_runtime(runtime_path) is None:
-                raise LauncherError(
-                    f"runtime.json not available at {runtime_path}; cannot start UI"
-                )
-            if stop_event.is_set():
-                return 0
-            ui_proc, ui_tail, ui_drain = _spawn_ui(runtime_path)
-            print("Advisor mini orb UI started.", flush=True)
-
         wait_started = time.monotonic()
         while not stop_event.is_set():
-            if ui_proc is not None:
-                ui_rc = ui_proc.poll()
-                if ui_rc is not None:
-                    if ui_rc != 0:
-                        detail = " | ".join(list(ui_tail)[-6:])
-                        print(
-                            f"Advisor UI exited with rc={ui_rc}"
-                            + (f": {detail}" if detail else ""),
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        exit_code = 1
-                    break
             if daemon_proc is not None and daemon_owned and daemon_proc.poll() is not None:
                 detail = " | ".join(list(daemon_tail)[-6:])
                 print(
@@ -792,7 +720,6 @@ def run_launcher(args: argparse.Namespace) -> int:
         exit_code = 1
     finally:
         try:
-            stop_process(ui_proc, graceful_ms=0)
             if daemon_proc is not None and daemon_owned:
                 if daemon_proc.poll() is None:
                     send_tunnel_stop(local_port, runtime_path, timeout=2.0)
@@ -813,9 +740,8 @@ def run_launcher(args: argparse.Namespace) -> int:
             # Keep ``signal_callback`` referenced until cleanup completes so ctypes
             # never collects the native console-control callback.
             _ = signal_callback
-            for drain in (ui_drain, daemon_drain):
-                if drain is not None and drain.is_alive():
-                    drain.join(timeout=1.0)
+            if daemon_drain is not None and daemon_drain.is_alive():
+                daemon_drain.join(timeout=1.0)
             if patch_watch_thread is not None and patch_watch_thread.is_alive():
                 patch_watch_thread.join(timeout=1.0)
     return exit_code
@@ -840,12 +766,6 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_ui",
         action="store_true",
         help="Daemon lifecycle only: do not check/patch Antigravity or launch any UI",
-    )
-    parser.add_argument(
-        "--legacy-ui",
-        dest="legacy_ui",
-        action="store_true",
-        help="Explicitly launch the legacy external PySide6 mini orb UI instead of overlay mode",
     )
     parser.add_argument(
         "--health-timeout",

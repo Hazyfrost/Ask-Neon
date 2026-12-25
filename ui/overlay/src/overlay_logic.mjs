@@ -656,3 +656,54 @@ export function buildLoopM3ViewModel(
     blind_review_badge: formatLoopBlindReviewBadge(current || st),
   };
 }
+
+export function computeOrbToastPlacement({
+  orbX = 0,
+  orbY = 0,
+  orbW = 42,
+  orbH = 42,
+  viewportW = 1280,
+  viewportH = 800,
+  margin = 8,
+  gap = 12,
+  maxWidth = 300,
+} = {}) {
+  const vw = Math.max(1, Number(viewportW) || 0);
+  const vh = Math.max(1, Number(viewportH) || 0);
+  const ox = Number.isFinite(Number(orbX)) ? Number(orbX) : 0;
+  const oy = Number.isFinite(Number(orbY)) ? Number(orbY) : 0;
+  const ow = Math.max(1, Number(orbW) || 42);
+  const oh = Math.max(1, Number(orbH) || 42);
+  const g = Math.max(0, Number(gap) || 0);
+  const m = Math.max(0, Number(margin) || 0);
+  const leftSpace = Math.max(0, ox - g - m);
+  const rightSpace = Math.max(0, vw - (ox + ow) - g - m);
+  const side = rightSpace >= leftSpace ? "right" : "left";
+  const available = side === "right" ? rightSpace : leftSpace;
+  const width = Math.max(72, Math.min(Math.max(72, Number(maxWidth) || 300), available || 220));
+  const top = Math.max(30, Math.min(vh - 30, oy + oh / 2));
+  return {
+    side,
+    top: Math.round(top),
+    maxWidth: Math.round(width),
+    left: side === "right" ? Math.round(ox + ow + g) : null,
+    right: side === "left" ? Math.round(vw - (ox - g)) : null,
+  };
+}
+
+export function blockedQueueNoticeKey(init = {}) {
+  const msg = init && typeof init === "object" ? init : {};
+  if (!msg.switched || !msg.blocked_by_other_session) return "";
+  const blocking = String(msg.blocking_session_id || "").trim();
+  if (!blocking) return "";
+  const active =
+    (msg.active_turn && typeof msg.active_turn === "object" ? msg.active_turn : null) ||
+    (msg.queue_state &&
+    typeof msg.queue_state === "object" &&
+    msg.queue_state.active_turn &&
+    typeof msg.queue_state.active_turn === "object"
+      ? msg.queue_state.active_turn
+      : null);
+  const turnId = active ? String(active.turn_id || active.request_id || "").trim() : "";
+  return `blocked:${blocking}:${turnId || "active"}`;
+}

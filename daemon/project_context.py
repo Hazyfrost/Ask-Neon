@@ -38,6 +38,8 @@ from daemon.snapshot_manager import (
 PROJECT_BRIEF_REL = "docs/planning/00_PROJECT_BRIEF.md"
 CURRENT_PHASE_REL = "docs/planning/01_CURRENT_PHASE.md"
 FILE_INDEX_REL = "docs/planning/02_FILE_INDEX.md"
+MEMORY_INDEX_REL = ".agent/memory/00_INDEX.md"
+MEMORY_INDEX_MAX_BYTES = 1536
 PLANNING_DOC_RELS = (PROJECT_BRIEF_REL, CURRENT_PHASE_REL, FILE_INDEX_REL)
 
 MAX_PLANNING_DOC_BYTES = 64 * 1024
@@ -479,6 +481,28 @@ def safe_read_planning_doc(
     }
 
 
+def _load_memory_index_raw(workspace_root: Path | str) -> str:
+    try:
+        root = Path(os.path.realpath(str(workspace_root)))
+        rel_parts = MEMORY_INDEX_REL.split("/")
+        target = root.joinpath(*rel_parts)
+        if not target.exists() or _is_link_path(target):
+            return ""
+        real = Path(os.path.realpath(str(target)))
+        root_s = str(root)
+        real_s = str(real)
+        if real_s != root_s and not real_s.startswith(root_s + os.sep):
+            return ""
+        if not real.is_file():
+            return ""
+        # Read one byte past the cap so callers can detect truncation.
+        with real.open("rb") as fh:
+            raw = fh.read(MEMORY_INDEX_MAX_BYTES + 1)
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
 def _clean_attachment_path(raw: Any, workspace_root: Path | str | None) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -899,6 +923,7 @@ def build_context_doc_payload(
     max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
     recent_uploads: Sequence[Mapping[str, Any]] | None = None,
     active_memories: Sequence[Mapping[str, Any]] | None = None,
+    memory_index_summary: str | None = None,
     nonce: str,
     nonce_bytes: int = 16,
     generated_at: str | None = None,
@@ -1017,6 +1042,37 @@ def build_context_doc_payload(
     uploads_total = len(uploads)
     memories_total = len(memories)
 
+    if memory_index_summary is None:
+        raw_mi_full = _load_memory_index_raw(workspace_root)
+        mi_original_bytes = len(raw_mi_full.encode("utf-8"))
+    else:
+        raw_mi_full = str(memory_index_summary or "")
+        mi_original_bytes = len(raw_mi_full.encode("utf-8"))
+    raw_memory_index = _truncate_utf8_bytes(raw_mi_full, MEMORY_INDEX_MAX_BYTES)
+    memory_index = {
+        "rel_path": MEMORY_INDEX_REL,
+        "present": bool(raw_memory_index),
+        "size_bytes": len(raw_memory_index.encode("utf-8")),
+        "max_bytes": MEMORY_INDEX_MAX_BYTES,
+        "truncated": mi_original_bytes > MEMORY_INDEX_MAX_BYTES,
+    }
+
+    def _render_memory_index() -> dict[str, Any]:
+        out = dict(memory_index)
+        content = ""
+        if raw_memory_index:
+            text_with_marker = raw_memory_index
+            if out.get("truncated"):
+                text_with_marker = raw_memory_index + "\n...[TRUNCATED]"
+            content = wrap_untrusted_data(
+                text_with_marker,
+                source="session_memory:00_INDEX.md",
+                nonce=nonce,
+                n_bytes=nonce_bytes,
+            )
+        out["content"] = content
+        return out
+
     payload: dict[str, Any] = {
         "ok": True,
         "workspace_id": workspace_id or None,
@@ -1035,6 +1091,8 @@ def build_context_doc_payload(
         "active_memories": memories,
         "planning_freshness": _safe_planning_freshness(workspace_root),
     }
+    if raw_memory_index or memory_index_summary is not None:
+        payload["memory_index_summary"] = _render_memory_index()
     # Initial size may already exceed the budget.
     truncated_any = False
     notes: list[str] = []
@@ -1046,6 +1104,8 @@ def build_context_doc_payload(
         payload["project_brief"] = _render_doc(brief)
         payload["current_phase"] = _render_doc(phase)
         payload["file_index"] = _render_doc(file_index)
+        if "memory_index_summary" in payload:
+            payload["memory_index_summary"] = _render_memory_index()
 
     _refresh_docs()
     # If missing docs carry a small hint, drop hint text before touching content.
@@ -1089,6 +1149,33 @@ def build_context_doc_payload(
             _refresh_docs()
             if raw_len == 0:
                 break
+
+    # Stage 1.5: shrink memory_index_summary only after file_index has yielded.
+    if _size() > budget and raw_memory_index and file_index.get("hint"):
+        # A file_index hint is lower priority than the memory index itself.
+        file_index.pop("hint", None)
+        _refresh_docs()
+    if _size() > budget and raw_memory_index:
+        over = _size() - budget
+        raw_memory_index = _truncate_utf8_bytes(
+            raw_memory_index,
+            max(0, len(raw_memory_index.encode("utf-8")) - over - 256),
+        )
+        memory_index["truncated"] = True
+        memory_index["size_bytes"] = len(raw_memory_index.encode("utf-8"))
+        truncated_any = True
+        notes.append(
+            "memory_index_summary truncated to stay within max_chars; call memory_read_op action=index for full text."
+        )
+        payload["memory_index_summary"] = _render_memory_index()
+        while _size() > budget and raw_memory_index:
+            over = _size() - budget
+            new_len = max(0, len(raw_memory_index.encode("utf-8")) - max(over + 256, 512))
+            raw_memory_index = _truncate_utf8_bytes(raw_memory_index, new_len)
+            memory_index["size_bytes"] = len(raw_memory_index.encode("utf-8"))
+            if not raw_memory_index:
+                memory_index["present"] = False
+            payload["memory_index_summary"] = _render_memory_index()
 
     # Stage 2: shrink current_phase content similarly.
     if _size() > budget and phase.get("_raw"):

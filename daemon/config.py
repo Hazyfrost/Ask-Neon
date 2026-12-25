@@ -225,6 +225,89 @@ class AdvisorConfig(BaseModel):
     r30_reviewer_provider: str = ""
     r30_subagent_hub_command: list[str] = Field(default_factory=list)
     r30_subagent_hub_endpoint: str = ""
+    # R43: session-scoped numbered memory.
+    r43_session_memory_enabled: bool = False
+    r43_memory_root_rel: str = ".agent/memory"
+    r43_max_doc_bytes: int = Field(default=32768, ge=256, le=1048576)
+    r43_max_read_bytes: int = Field(default=8192, ge=256, le=262144)
+    r43_max_index_bytes: int = Field(default=4096, ge=256, le=65536)
+    r43_active_sessions_in_index: int = Field(default=5, ge=1, le=50)
+    r43_auto_archive_doc_threshold: int = Field(default=20, ge=1, le=1000)
+    # R44: Gemini-as-lead controlled command routing.
+    r44_gemini_lead_enabled: bool = False
+    r44_execution_channel: Literal["auto", "subagent_hub", "local_queue"] = "auto"
+    r44_allow_t0_auto: bool = True
+    r44_allow_t1_with_session_auth: bool = False
+    r44_t1_max_files: int = Field(default=3, ge=1, le=100)
+    r44_t1_max_lines: int = Field(default=120, ge=1, le=100000)
+    r44_t1_max_consecutive_auto: int = Field(default=3, ge=0, le=100)
+    r44_t0_timeout_s: int = Field(default=60, ge=1, le=3600)
+    r44_t1_timeout_s: int = Field(default=180, ge=1, le=7200)
+    r44_t2_timeout_s: int = Field(default=300, ge=1, le=14400)
+    r44_max_transient_retries: int = Field(default=1, ge=0, le=10)
+    r44_receipt_max_bytes: int = Field(default=1536, ge=256, le=65536)
+    # R47: read-only file analysis offload to low-cost/free external workers.
+    r46_file_offload_enabled: bool = False
+    r46_file_offload_allow_external_egress: bool = False
+    r46_file_offload_allowed_tiers: list[Literal["free", "cheap"]] = Field(
+        default_factory=lambda: ["free", "cheap"]
+    )
+    r46_file_offload_forbid_native: Literal[True] = True
+    r46_file_offload_max_files: int = Field(default=20, ge=1, le=50)
+    r46_file_offload_max_file_bytes: int = Field(default=524288, ge=1024, le=2097152)
+    r46_file_offload_max_total_bytes: int = Field(default=2097152, ge=1024, le=8388608)
+    r46_file_offload_chunk_lines: int = Field(default=250, ge=20, le=2000)
+    r46_file_offload_max_parallel_chunks: int = Field(default=3, ge=1, le=3)
+    r46_file_offload_chunk_timeout_s: int = Field(default=35, ge=5, le=120)
+    r46_file_offload_total_timeout_s: int = Field(default=120, ge=10, le=300)
+    r46_file_offload_max_concurrent_per_session: int = Field(default=2, ge=1, le=4)
+    r46_file_offload_max_calls_per_hour: int = Field(default=120, ge=1, le=10000)
+    r46_file_offload_max_calls_per_day: int = Field(default=1000, ge=1, le=100000)
+    r46_file_offload_return_max_bytes: int = Field(default=2560, ge=512, le=8192)
+    r46_file_offload_cache_ttl_s: int = Field(default=1800, ge=0, le=86400)
+    r46_file_offload_report_keep: int = Field(default=50, ge=1, le=200)
+    # R46: Antigravity native subagents, cheap-first escalation and BOSS constraint.
+    r46_native_subagent_enabled: bool = False
+    r46_native_routing_mode: Literal["external_cheap_first", "native_first", "native_only", "external_only"] = "external_cheap_first"
+    r46_native_escalation_enabled: bool = False
+    r46_native_require_prior_failure: bool = True
+    r46_native_min_cheap_attempts: int = Field(default=2, ge=1, le=10)
+    r46_native_try_external_mid_before_native: bool = True
+    r46_native_allowed_tier: Literal["pro"] = "pro"
+    r46_native_max_concurrency: int = Field(default=1, ge=1, le=4)
+    r46_native_max_per_command: int = Field(default=1, ge=1, le=20)
+    r46_native_max_per_session: int = Field(default=2, ge=1, le=50)
+    r46_native_max_per_day: int = Field(default=5, ge=1, le=200)
+    r46_native_quota_share_cap: float = Field(default=0.15, ge=0.0, le=1.0)
+    r46_native_max_tokens_per_task: int = Field(default=120000, ge=1000, le=2000000)
+    r46_native_cooldown_base_min: int = Field(default=30, ge=1, le=1440)
+    r46_boss_strict_mode: bool = True
+    r46_boss_allow_gemini_exception: bool = False
+    r46_harness_base_url: str = "http://127.0.0.1:50999"
+    r46_agy_bin_path: str = ""
+    r46_turbo_enabled: bool = False
+    r46_turbo_scope: Literal["task", "phase", "session"] = "task"
+    r46_turbo_max_ttl_min: int = Field(default=20, ge=1, le=240)
+    r46_turbo_require_shadow_sandbox: bool = True
+    r46_turbo_require_local_confirm: bool = True
+    # R45: Gemini Windows desktop client direct drive, safe file ops and project bootstrap.
+    r45_desktop_lead_enabled: bool = False
+    r45_direct_file_read_enabled: bool = False
+    r45_direct_file_write_enabled: bool = False
+    r45_project_bootstrap_enabled: bool = False
+    r45_allowed_project_roots: list[str] = Field(default_factory=list)
+    r45_t1_allow_session_grant: bool = False
+    r45_t1_max_files: int = Field(default=3, ge=1, le=20)
+    r45_t1_max_lines: int = Field(default=120, ge=1, le=2000)
+    r45_t1_max_consecutive_auto: int = Field(default=3, ge=0, le=100)
+    r45_approval_ttl_s: int = Field(default=300, ge=30, le=3600)
+    r45_max_read_bytes: int = Field(default=8192, ge=256, le=262144)
+    r45_max_edit_bytes: int = Field(default=32768, ge=256, le=1048576)
+    r45_t2_max_files: int = Field(default=10, ge=1, le=50)
+    r45_t2_max_lines: int = Field(default=600, ge=1, le=5000)
+    r45_t1_grant_ttl_s: int = Field(default=1800, ge=60, le=14400)
+    r45_project_runtime_subdir: str = Field(default="")
+    r45_error_circuit_threshold: int = Field(default=3, ge=1, le=20)
     # R22: consult model policy (highest available model + highest thinking).
     consult_model_override: str | None = None
     consult_strict_model_enforce: bool = True
@@ -244,6 +327,46 @@ class AdvisorConfig(BaseModel):
         if not isinstance(value, str) or not value.strip() or "\x00" in value:
             raise ValueError("deep_loop_shadow_root must be a non-empty path string")
         return value.strip()
+
+    @field_validator("r46_file_offload_allowed_tiers")
+    @classmethod
+    def _validate_file_offload_tiers(cls, value: list[str]) -> list[str]:
+        if not isinstance(value, list) or not value:
+            raise ValueError("r46_file_offload_allowed_tiers must be a non-empty list")
+        allowed = {"free", "cheap"}
+        bad = [item for item in value if item not in allowed]
+        if bad:
+            raise ValueError("r46_file_offload_allowed_tiers only allows free/cheap")
+        return value
+
+    @field_validator("r43_memory_root_rel")
+    @classmethod
+    def _validate_r43_memory_root_rel(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise ValueError("r43_memory_root_rel must be a non-empty path string")
+        normalized = value.strip().replace("\\", "/")
+        if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+            raise ValueError("r43_memory_root_rel must be a relative path")
+        if ".." in normalized.split("/"):
+            raise ValueError("r43_memory_root_rel must not contain '..' segments")
+        return normalized
+
+    @field_validator("r45_project_runtime_subdir")
+    @classmethod
+    def _validate_r45_project_runtime_subdir(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("r45_project_runtime_subdir must be a string")
+        if "\x00" in value:
+            raise ValueError("r45_project_runtime_subdir must not contain NUL bytes")
+        normalized = value.strip().replace("\\", "/")
+        if not normalized:
+            return ""
+        if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+            raise ValueError("r45_project_runtime_subdir must be a relative path")
+        parts = [p for p in normalized.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ValueError("r45_project_runtime_subdir must not contain '..' segments")
+        return "/".join(parts)
 
     @field_validator("deep_loop_mode_b_runners")
     @classmethod

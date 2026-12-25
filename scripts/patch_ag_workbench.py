@@ -26,12 +26,14 @@ Safety properties:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -235,6 +237,134 @@ def patch_lock(
             local_lock.release()
         except RuntimeError:
             pass
+
+
+APP_PATCH_LOCK_NAME = ".antigravity-app-patch.lock"
+APP_PATCH_LOCK_STALE_SECONDS = 300.0
+
+
+def _app_patch_lock_path(root: Path) -> Path | None:
+    """Shared lock next to app.asar; Subjects of Queengravity uses the same file."""
+    mode, asar, files = _locate_targets(root)
+    if mode == "asar" and asar is not None:
+        return asar.with_name(APP_PATCH_LOCK_NAME)
+    if mode == "directory" and files:
+        return files[0].parent / APP_PATCH_LOCK_NAME
+    return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                # Cannot inspect it (permissions / protected process): assume alive.
+                return True
+            try:
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@contextmanager
+def app_patch_lock(
+    root: str | os.PathLike[str],
+    *,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    poll_interval: float = 0.05,
+) -> Iterator[Path | None]:
+    """Cooperative lock shared with other tools that rewrite app.asar.
+
+    Subjects of Queengravity acquires the same ``<resources>/.antigravity-app-patch.lock``
+    file with O_EXCL create, so the two patchers never swap/write app.asar at the
+    same instant. Stale locks are reclaimed by age or a dead owner pid.
+    """
+    path = _app_patch_lock_path(resolve_ag_root(root))
+    if path is None:
+        yield None
+        return
+    payload = json.dumps(
+        {
+            "tool": "gemini-advisor",
+            "pid": os.getpid(),
+            "token": f"{time.time_ns()}",
+            "created": time.time(),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    acquired = False
+    try:
+        while True:
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                stale = False
+                try:
+                    stat = path.stat()
+                    if time.time() - stat.st_mtime > APP_PATCH_LOCK_STALE_SECONDS:
+                        stale = True
+                    else:
+                        try:
+                            held = json.loads(path.read_text(encoding="utf-8"))
+                        except Exception:
+                            held = {}
+                        pid = held.get("pid") if isinstance(held, dict) else None
+                        if (
+                            isinstance(pid, int)
+                            and pid > 0
+                            and pid != os.getpid()
+                            and not _pid_is_alive(pid)
+                        ):
+                            stale = True
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+                if stale:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    raise PatchError(f"shared app patch lock busy: {path}")
+                time.sleep(max(0.01, poll_interval))
+            except OSError as exc:
+                raise PatchError(f"unable to open shared app patch lock {path}: {exc}") from exc
+        yield path
+    finally:
+        if acquired:
+            try:
+                if path.read_bytes() == payload:
+                    path.unlink()
+            except OSError:
+                pass
 
 
 def _utc_from_epoch(ts: float) -> str:
@@ -914,6 +1044,7 @@ def _rebuild_asar(
     data_base: int,
     replacements: Mapping[str, bytes],
 ) -> tuple[bytes, list[str]]:
+    header = copy.deepcopy(header)
     entries = _walk_entries(header)
     packed: list[tuple[int, str, dict[str, Any]]] = []
     for path, node in entries.items():
@@ -969,6 +1100,86 @@ def _rebuild_asar(
 # ---------------------------------------------------------------------------
 # Atomic file writes and backups
 # ---------------------------------------------------------------------------
+
+
+def _validate_js_source(label: str, data: bytes) -> None:
+    """Reject invalid JavaScript before it can be written into a patch target."""
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node:
+        return
+    fd, temp_name = tempfile.mkstemp(prefix="ag-advisor-check-", suffix=".js")
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        try:
+            completed = subprocess.run(
+                [node, "--check", str(temp_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                check=False,
+            )
+        except Exception as exc:
+            raise PatchError(f"JavaScript syntax validation could not run for {label}: {exc}") from exc
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).decode("utf-8", "replace").strip()
+            raise PatchError(f"JavaScript syntax validation failed for {label}: {detail[:400]}")
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+
+
+def _verify_rebuilt_asar(
+    old_raw: bytes,
+    old_header: Mapping[str, Any],
+    old_data_base: int,
+    new_raw: bytes,
+    replacements: Mapping[str, bytes],
+) -> None:
+    """Verify the rebuilt archive before it is allowed to replace app.asar.
+
+    Checks that the candidate parses, keeps the exact same entry set, changes
+    only the intended entries, preserves every other file's bytes, and carries
+    matching per-file integrity hashes.
+    """
+    old_entries = _walk_entries(old_header)
+    try:
+        new_header, new_data_base = parse_asar(new_raw)
+    except Exception as exc:
+        raise PatchError(f"rebuilt archive failed to parse: {exc}") from exc
+    new_entries = _walk_entries(new_header)
+    if set(old_entries) != set(new_entries):
+        raise PatchError("rebuilt archive changed its entry list")
+    for path, old_node in old_entries.items():
+        new_node = new_entries[path]
+        if old_node.get("link") is not None or new_node.get("link") is not None:
+            if old_node.get("link") != new_node.get("link"):
+                raise PatchError(f"rebuilt archive changed link entry {path}")
+            continue
+        if bool(old_node.get("unpacked")) or bool(new_node.get("unpacked")):
+            if bool(old_node.get("unpacked")) != bool(new_node.get("unpacked")):
+                raise PatchError(f"rebuilt archive changed unpacked flag for {path}")
+            continue
+        if "offset" not in new_node or "offset" not in old_node:
+            raise PatchError(f"rebuilt archive lost entry data for {path}")
+        if path in replacements:
+            expected = bytes(replacements[path])
+        else:
+            old_offset = old_data_base + int(old_node["offset"])
+            old_size = int(old_node.get("size", 0))
+            expected = old_raw[old_offset : old_offset + old_size]
+        new_offset = new_data_base + int(new_node["offset"])
+        new_size = int(new_node.get("size", 0))
+        actual = new_raw[new_offset : new_offset + new_size]
+        if actual != expected:
+            raise PatchError(f"rebuilt archive bytes mismatch for {path}")
+        integrity = new_node.get("integrity")
+        if isinstance(integrity, Mapping) and integrity.get("hash"):
+            if str(integrity["hash"]).lower() != hashlib.sha256(actual).hexdigest():
+                raise PatchError(f"rebuilt archive integrity mismatch for {path}")
 
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
@@ -1303,7 +1514,7 @@ def apply_patch(
 ) -> tuple[dict[str, Any], int]:
     resolved = resolve_ag_root(root)
     try:
-        with patch_lock(timeout=lock_timeout):
+        with patch_lock(timeout=lock_timeout), app_patch_lock(resolved, timeout=lock_timeout):
             return _apply_patch_locked(resolved, force=force)
     except PatchError as exc:
         status, _ = check_status(resolved)
@@ -1370,8 +1581,12 @@ def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[st
                 offset = data_base + int(node["offset"])
                 old_data = raw[offset : offset + int(node.get("size", 0))]
                 kind = _patch_kind_for_path(path)
-                replacements[path] = _render_patched_bytes(old_data, kind)
+                rendered = _render_patched_bytes(old_data, kind)
+                if kind == "js":
+                    _validate_js_source(path, rendered)
+                replacements[path] = rendered
             new_raw, touched = _rebuild_asar(raw, header, data_base, replacements)
+            _verify_rebuilt_asar(raw, header, data_base, new_raw, replacements)
             version = public.get("antigravity_version") or internal.get("asar_version")
             previous_patch = any(item.get("patched") for item in info.get("entries", {}).values())
             backup: Path
@@ -1390,6 +1605,16 @@ def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[st
                         "is missing; refusing to overwrite"
                     )
             _atomic_write_bytes(asar, new_raw)
+            try:
+                verified = asar.read_bytes() == new_raw
+            except OSError:
+                verified = False
+            if not verified:
+                try:
+                    _atomic_write_bytes(asar, raw)
+                except Exception:
+                    pass
+                raise PatchError(f"post-write verification failed for {asar}; original archive restored")
             backup_bytes = backup.read_bytes()
             backup_sha = hashlib.sha256(backup_bytes).hexdigest()
             new_sha = hashlib.sha256(new_raw).hexdigest()
@@ -1421,11 +1646,17 @@ def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[st
         else:
             files = internal["files"]
             version = public.get("antigravity_version")
-            # Preflight: never modify any file if one of the already-patched
-            # files is missing a matching pristine backup for this version.
+            prepared: list[tuple[Path, bytes, str, bytes]] = []
             for path in files:
                 data = path.read_bytes()
                 kind = _patch_kind_for_path(str(path))
+                patched_bytes = _render_patched_bytes(data, kind)
+                if kind == "js":
+                    _validate_js_source(str(path), patched_bytes)
+                prepared.append((path, data, kind, patched_bytes))
+            # Preflight: never modify any file if one of the already-patched
+            # files is missing a matching pristine backup for this version.
+            for path, data, kind, _patched in prepared:
                 if _marker_present(data, kind):
                     found = _find_backup_for_target(path, version=version)
                     if found is None or not found.is_file():
@@ -1434,22 +1665,29 @@ def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[st
                             f"{version or 'unknown'} is missing; refusing to overwrite"
                         )
             first_backup: Path | None = None
-            for path in files:
-                data = path.read_bytes()
-                kind = _patch_kind_for_path(str(path))
-                patched_bytes = _render_patched_bytes(data, kind)
-                now_patched = _marker_present(data, kind)
-                if not now_patched:
-                    backup = _backup_path_for(
-                        path, version=version, pristine_sha256=hashlib.sha256(data).hexdigest()
-                    )
-                    _write_backup(path, data, backup_path=backup)
-                else:
-                    found = _find_backup_for_target(path, version=version)
-                    backup = found if found is not None else None
-                if first_backup is None and backup is not None:
-                    first_backup = backup
-                _atomic_write_bytes(path, patched_bytes)
+            written: list[tuple[Path, bytes]] = []
+            try:
+                for path, data, kind, patched_bytes in prepared:
+                    now_patched = _marker_present(data, kind)
+                    if not now_patched:
+                        backup = _backup_path_for(
+                            path, version=version, pristine_sha256=hashlib.sha256(data).hexdigest()
+                        )
+                        _write_backup(path, data, backup_path=backup)
+                    else:
+                        found = _find_backup_for_target(path, version=version)
+                        backup = found if found is not None else None
+                    if first_backup is None and backup is not None:
+                        first_backup = backup
+                    _atomic_write_bytes(path, patched_bytes)
+                    written.append((path, data))
+            except Exception:
+                for restored_path, original_data in reversed(written):
+                    try:
+                        _atomic_write_bytes(restored_path, original_data)
+                    except Exception:
+                        pass
+                raise
             _write_state(
                 {
                     "root": str(resolved),
@@ -1492,7 +1730,7 @@ def restore_patch(
 ) -> tuple[dict[str, Any], int]:
     resolved = resolve_ag_root(root)
     try:
-        with patch_lock(timeout=lock_timeout):
+        with patch_lock(timeout=lock_timeout), app_patch_lock(resolved, timeout=lock_timeout):
             return _restore_patch_locked(resolved, force=force)
     except PatchError as exc:
         status, _ = check_status(resolved)

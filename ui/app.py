@@ -192,6 +192,8 @@ class AdvisorOrbApp(QObject):
         self.orb.auto_submit_mode_requested.connect(self._handle_mode_change)
         self.orb.hide_to_tray_requested.connect(self._hide_to_tray)
         self.orb.quit_requested.connect(self.shutdown)
+        self.orb.desktop_approval_open_requested.connect(self._handle_desktop_approval_open)
+        self._desktop_approvals: dict[str, dict[str, Any]] = {}
 
         self.ws_client = AdvisorWsClient(
             runtime_path=self.runtime_path,
@@ -356,6 +358,29 @@ class AdvisorOrbApp(QObject):
                     self._refresh_daemon_meta()
                 except Exception:
                     pass
+            if msg_type == "desktop_approval_required":
+                apr = message.get("approval") if isinstance(message.get("approval"), dict) else {}
+                aid = str(message.get("approval_id") or apr.get("approval_id") or "").strip()
+                if aid:
+                    merged = dict(apr)
+                    merged.setdefault("approval_id", aid)
+                    merged.setdefault("op_type", str(message.get("op_type") or ""))
+                    merged.setdefault("op_tier", str(message.get("op_tier") or "T2"))
+                    merged.setdefault("workspace_path", str(message.get("workspace_path") or ""))
+                    if isinstance(message.get("preview"), dict):
+                        merged["preview"] = message.get("preview")
+                    self._desktop_approvals[aid] = merged
+                    self.orb.set_desktop_approvals(self._desktop_approvals.values())
+                    tier = str(merged.get("op_tier") or "T2")
+                    op_type = str(merged.get("op_type") or "workspace_edit")
+                    notice = f"桌面端待确认 [{tier}] {op_type}（右键悬浮球审批）"
+                    self.orb.show_notice(notice, duration_ms=8000)
+                    self._notify("Gemini 桌面端待确认", notice)
+            elif msg_type in {"desktop_approval_decided", "desktop_file_op_done"}:
+                aid = str(message.get("approval_id") or "").strip()
+                if aid and aid in self._desktop_approvals:
+                    self._desktop_approvals.pop(aid, None)
+                    self.orb.set_desktop_approvals(self._desktop_approvals.values())
             if str(message.get("type") or "") == "tunnel_state_changed":
                 payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
                 auto_restarted = bool(
@@ -650,6 +675,69 @@ class AdvisorOrbApp(QObject):
 
         self._run_background("workspace_add_current", call)
 
+    def _handle_desktop_approval_open(self) -> None:
+        if not self._desktop_approvals:
+            self.orb.show_notice("当前无待确认的桌面端请求")
+            return
+        aid, item = next(iter(self._desktop_approvals.items()))
+        op_type = str(item.get("op_type") or "workspace_edit")
+        op_tier = str(item.get("op_tier") or "T2")
+        ws_path = str(item.get("workspace_path") or "")
+        preview = item.get("preview") if isinstance(item.get("preview"), dict) else {}
+        diff_text = str(preview.get("diff") or preview.get("diff_preview") or "")
+        if not diff_text and isinstance(preview.get("files"), list):
+            parts = [
+                str(f.get("diff") or f.get("rel_path") or "")
+                for f in preview.get("files", [])[:3]
+                if isinstance(f, dict)
+            ]
+            diff_text = "\n".join(p for p in parts if p)
+        detail = f"操作类型：{op_type} ({op_tier})\n工作区：{ws_path or '(未指定)'}"
+        if diff_text:
+            detail += f"\n\n预览（截断）：\n{diff_text[:1200]}"
+        decision = ""
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            box = QMessageBox(self.orb)
+            box.setWindowTitle(f"Gemini 桌面端审批 · {op_tier}")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(f"是否批准桌面端 {op_type} 请求？")
+            box.setInformativeText(detail)
+            btn_approve = box.addButton("批准执行", QMessageBox.ButtonRole.AcceptRole)
+            btn_reject = box.addButton("拒绝", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_approve:
+                decision = "approve"
+            elif clicked is btn_reject:
+                decision = "reject"
+            else:
+                return
+        except Exception as exc:
+            self._notify("Gemini Advisor", f"无法打开桌面审批窗: {exc}")
+            return
+
+        payload = {
+            "decision": decision,
+            "user_confirmed": True,
+            "decided_by": "qt_orb",
+            "note": "orb_local_confirmed",
+        }
+
+        def call() -> Any:
+            return local_api_request(
+                "POST",
+                f"/api/desktop/approvals/{aid}/decide",
+                payload,
+                runtime_path=self.runtime_path,
+                timeout=15.0,
+                extra_headers={"X-Advisor-Local-UI": "qt-orb"},
+            )
+
+        self._run_background("desktop_approval_decide", call)
+
     def _handle_bind_clipboard(self) -> None:
         url = self._get_clipboard()
         if not url:
@@ -742,6 +830,17 @@ class AdvisorOrbApp(QObject):
                 self.orb.show_notice(msg)
                 self._notify("Gemini Advisor", msg)
             self._refresh_ui()
+        elif action == "desktop_approval_decide":
+            if isinstance(result, dict):
+                aid = str((result.get("approval") or {}).get("approval_id") or "")
+                if aid:
+                    self._desktop_approvals.pop(aid, None)
+                    self.orb.set_desktop_approvals(self._desktop_approvals.values())
+                status_text = str(result.get("status") or "DONE")
+                msg = f"桌面端审批已处理：{status_text}"
+                self.orb.show_notice(msg)
+                self._notify("Gemini Advisor", msg)
+            self._refresh_ui()
 
     def _on_action_failed(self, action: str, error: str) -> None:
         if action == "tunnel_start":
@@ -764,6 +863,9 @@ class AdvisorOrbApp(QObject):
         elif action == "workspace_add_current":
             self._notify("Gemini Advisor", f"加入白名单失败: {error}")
             self.orb.show_notice(f"加入白名单失败: {error}"[:120])
+        elif action == "desktop_approval_decide":
+            self._notify("Gemini Advisor", f"桌面审批执行失败: {error}")
+            self.orb.show_notice(f"桌面审批失败: {error}"[:120])
             try:
                 self._refresh_daemon_meta()
             except Exception:
