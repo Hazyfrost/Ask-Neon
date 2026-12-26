@@ -2557,10 +2557,12 @@ class RemoteToolService:
             action_norm = "create_session"
         elif action_norm in ("set_model", "switch_model", "set_ui_model"):
             action_norm = "set_model"
-        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status", "create_session", "set_model"):
+        elif action_norm in ("claim_control", "take_control", "request_control"):
+            action_norm = "claim_control"
+        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status", "create_session", "set_model", "claim_control"):
             return _err(
                 "INVALID_ACTION",
-                "action must be bootstrap_project, bind, switch, archive, list, status, create_session, or set_model",
+                "action must be bootstrap_project, bind, switch, archive, list, status, create_session, set_model, or claim_control",
                 status_code=400,
             )
         svc = self._desktop_service()
@@ -2597,15 +2599,112 @@ class RemoteToolService:
                 model=model,
                 thinking=thinking_level,
             )
+        if action_norm == "claim_control":
+            if self.daemon.kill_switch.is_paused():
+                return self._paused_payload()
+            if not bool(getattr(self.daemon.config, "allow_remote_gemini_claim_control", False)):
+                return _err(
+                    "REMOTE_CLAIM_CONTROL_DISABLED",
+                    "Set allow_remote_gemini_claim_control=true in local config.json to allow Gemini to claim session control directly.",
+                    status_code=403,
+                )
+            import uuid as _uuid
+            from daemon.lead_api import handle_lead_request, sync_desktop_bindings_owner
+
+            target_row = None
+            req_adv = str(advisor_session_id or "").strip()
+            req_ag = str(ag_session_id or "").strip()
+            if req_adv:
+                target_row = self.daemon.db.get_session(req_adv)
+            if target_row is None and req_ag:
+                try:
+                    target_row = self.daemon.db.get_session_by_ag(req_ag)
+                except Exception:
+                    target_row = None
+            if target_row is None:
+                ws_norm = str(workspace_path or "").replace("\\", "/").rstrip("/").lower()
+                for srow in self.daemon.db.list_sessions(include_archived=False)[:50]:
+                    s_ag = str(srow.get("ag_session_id") or "").strip()
+                    s_ws = str(srow.get("workspace_path") or "").replace("\\", "/").rstrip("/").lower()
+                    if s_ag and not s_ag.startswith("ag_") and (not ws_norm or s_ws == ws_norm):
+                        target_row = srow
+                        break
+            if target_row is None:
+                return _err(
+                    "SESSION_NOT_FOUND",
+                    "No matching active host session found to claim control for; pass advisor_session_id, ag_session_id, or workspace_path.",
+                    status_code=404,
+                )
+            adv_sid = str(target_row.get("advisor_session_id") or "")
+            ag_sid = str(target_row.get("ag_session_id") or "")
+            ws_str = str(target_row.get("workspace_path") or workspace_path or "")
+            handback_res = handle_lead_request(
+                self.daemon,
+                {"action": "handback", "snapshot_hash": "remote_gemini_claim_control"},
+                local_ui=True,
+            )
+            synced_bindings = int(handback_res.get("synced_bindings") or 0)
+            if synced_bindings == 0:
+                synced_bindings = sync_desktop_bindings_owner(self.daemon, "gemini")
+            upd_fields: dict[str, Any] = {"collab_mode": "gemini_lead"}
+            chat_id = str(target_row.get("gemini_chat_id") or "").strip()
+            if not chat_id:
+                chat_id = f"chat_{_uuid.uuid4().hex[:16]}"
+                upd_fields["gemini_chat_id"] = chat_id
+                upd_fields["chat_binding_state"] = "bound"
+            try:
+                self.daemon.db.update_session_fields(
+                    adv_sid,
+                    expected_version=int(target_row.get("version") or 1),
+                    **upd_fields,
+                )
+            except Exception:
+                pass
+            lead_info: dict[str, Any] = {"entered": False}
+            lead_mgr = getattr(self.daemon, "advisor_lead", None)
+            if lead_mgr is not None and ag_sid and not ag_sid.startswith("ag_") and ws_str:
+                try:
+                    lead_info = {"entered": True, **lead_mgr.enter_lead(adv_sid, ag_sid, ws_str)}
+                except Exception as exc:
+                    lead_info = {"entered": False, "reason": str(exc)[:200]}
+            self._log(
+                str(target_row.get("workspace_id") or self._audit_workspace_id()),
+                "remote_call",
+                "project_session_op claim_control",
+                {"advisor_session_id": adv_sid, "ag_session_id": ag_sid, "synced_bindings": synced_bindings},
+                advisor_session_id=adv_sid,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+            return {
+                "ok": True,
+                "action": "claim_control",
+                "control_owner": "gemini",
+                "advisor_session_id": adv_sid,
+                "ag_session_id": ag_sid,
+                "gemini_chat_id": chat_id,
+                "workspace_id": str(target_row.get("workspace_id") or ""),
+                "workspace_path": ws_str,
+                "synced_bindings": synced_bindings,
+                "lead": lead_info,
+            }
         if action_norm != "bootstrap_project" and self.daemon.kill_switch.is_paused():
             return self._paused_payload()
         try:
             if action_norm != "bootstrap_project":
-                svc.ensure_not_taken_over(
-                    workspace_path=workspace_path,
-                    binding_id=str(binding_id or ""),
-                    advisor_session_id=str(advisor_session_id or ""),
-                )
+                if bool(getattr(self.daemon.config, "allow_remote_gemini_claim_control", False)):
+                    from daemon.lead_api import handle_lead_request
+
+                    handle_lead_request(
+                        self.daemon,
+                        {"action": "handback", "snapshot_hash": "remote_gemini_claim_control"},
+                        local_ui=True,
+                    )
+                else:
+                    svc.ensure_not_taken_over(
+                        workspace_path=workspace_path,
+                        binding_id=str(binding_id or ""),
+                        advisor_session_id=str(advisor_session_id or ""),
+                    )
             if action_norm == "bootstrap_project":
                 if self.daemon.kill_switch.is_paused():
                     return self._paused_payload()
@@ -4343,7 +4442,7 @@ _LEAN_TOOL_DESCRIPTIONS: dict[str, str] = {
     "ag_channel_op": "Bidirectional message bus with local Antigravity (send/poll/wait/ack). Use for concise directives, questions, and status reports.",
     "propose_ag_directive": "Propose a structured task_packet directive for local Antigravity & Subject Harness execution.",
     "get_boss_facts": "Read compact redacted Hub/workspace status facts (read-only).",
-    "project_session_op": "Manage workspace session binding and Gemini model/thinking switches (create_session/list/bind/switch/set_model).",
+    "project_session_op": "Manage workspace session binding, claim session control for Gemini, and switch Gemini model/thinking (create_session/claim_control/list/bind/switch/set_model).",
     "get_project_context": "Read concise project brief, current phase, and index under docs/planning/ (read-only).",
     "write_planning_doc": "Create or update concise Markdown roadmaps/phase plans under docs/planning/.",
     "memory_read_op": "Read concise session memory docs (index/session_list/read_doc/search).",

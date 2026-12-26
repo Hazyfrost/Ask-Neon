@@ -355,3 +355,54 @@ def test_create_session_reuse_backfills_gemini_chat_id_for_lead_command(tmp_path
     )
     assert dispatched.get("error_code") != "SESSION_BINDING_MISMATCH", dispatched
     assert dispatched["ok"] is True, dispatched
+
+
+def test_remote_gemini_claim_control_hands_over_session(tmp_path: Path) -> None:
+    d = _StubDaemon(tmp_path)
+    ws = str(d.workspace)
+    ws_id = d.config.workspace_id_for(d.workspace)
+    d.db.create_session(
+        advisor_session_id="adv_claim",
+        ag_session_id="53c681aa-0000-4000-8000-000000000099",
+        workspace_id=ws_id,
+        workspace_path=ws,
+        session_nonce="nonce_claim",
+        gemini_chat_id=None,
+        collab_mode="daily",
+    )
+    from daemon.lead_api import handle_lead_request
+
+    handle_lead_request(d, {"action": "takeover"}, local_ui=True)
+    remote = RemoteToolService(d)
+
+    # 1. Blocked by default when allow_remote_gemini_claim_control=False
+    denied = remote.project_session_op(
+        action="claim_control",
+        workspace_path=ws,
+        advisor_session_id="adv_claim",
+    )
+    assert denied["ok"] is False and denied["error_code"] == "REMOTE_CLAIM_CONTROL_DISABLED"
+
+    # 2. Blocked by Kill Switch even when enabled
+    d.config = d.config.model_copy(update={"allow_remote_gemini_claim_control": True})
+    d.kill_switch.paused = True
+    paused = remote.project_session_op(
+        action="claim_control",
+        workspace_path=ws,
+        advisor_session_id="adv_claim",
+    )
+    assert paused["ok"] is False
+
+    # 3. Succeeds when enabled and Kill Switch is OFF
+    d.kill_switch.paused = False
+    claimed = remote.project_session_op(
+        action="claim_control",
+        workspace_path=ws,
+        advisor_session_id="adv_claim",
+    )
+    assert claimed["ok"] is True, claimed
+    assert claimed["control_owner"] == "gemini"
+    assert claimed["advisor_session_id"] == "adv_claim"
+    assert claimed["gemini_chat_id"]
+    sess = d.db.get_session("adv_claim")
+    assert sess is not None and sess["collab_mode"] == "gemini_lead"
