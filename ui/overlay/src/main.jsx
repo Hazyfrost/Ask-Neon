@@ -3606,7 +3606,11 @@ function OverlayApp() {
       const id = String(bindingId || "").trim();
       const token = String(info?.local_token || "");
       const mode = action === "release" ? "release" : action === "handshake" ? "handshake" : "takeover";
-      if (!id || !token || desktopApprovalBusy) return;
+      if (!id || desktopApprovalBusy) return;
+      if (!token) {
+        showToast("缺少本地令牌，请刷新悬浮窗或通过 Antigravity 对话执行");
+        return;
+      }
       const busyKey = `bind:${id}`;
       setDesktopApprovalBusy(busyKey);
       try {
@@ -4940,7 +4944,26 @@ function OverlayApp() {
           if (act === "lead_memory_read" && msg.doc_id) setR44MemoryRead(msg);
           if (msg.receipt && typeof msg.receipt === "object") setR44Notice(formatLeadReceipt(msg.receipt));
           setR44Busy(false);
-          if (["lead_confirm", "lead_reject", "lead_stop", "lead_pause", "lead_resume", "lead_takeover", "lead_handback"].includes(act)) {
+          const leadToastLabels = {
+            lead_takeover: "已切换为人工接管（已同步所有工作区绑定）",
+            lead_handback: "已交还主导权给 Gemini（已解除本地锁定）",
+            lead_stop: "已开启紧急急停（所有远程写操作已熔断）",
+            lead_resume_writes: "已解除紧急急停（恢复远程写操作）",
+            lead_pause: "已暂停自动执行",
+            lead_resume: "已恢复自动执行",
+            lead_confirm: "已确认执行该指令",
+            lead_reject: "已拒绝该指令",
+          };
+          if (msg.ok === false) {
+            showToast(`操作失败：${msg.message || msg.error || act}`);
+          } else if (leadToastLabels[act]) {
+            const syncSuffix =
+              typeof msg.synced_bindings === "number" && msg.synced_bindings > 0
+                ? `（同步 ${msg.synced_bindings} 条绑定）`
+                : "";
+            showToast(`${leadToastLabels[act]}${syncSuffix}`);
+          }
+          if (["lead_confirm", "lead_reject", "lead_stop", "lead_resume_writes", "lead_pause", "lead_resume", "lead_takeover", "lead_handback"].includes(act)) {
             try {
               sendRef.current?.({
                 type: "overlay_action",
@@ -6603,6 +6626,10 @@ function OverlayApp() {
       if (!ok) {
         setR44Busy(false);
         showToast("Daemon 离线，操作未发送");
+      } else {
+        setTimeout(() => {
+          setR44Busy(false);
+        }, 8000);
       }
       return ok;
     },
@@ -8138,54 +8165,48 @@ function OverlayApp() {
             data-r44-control-bar="true"
             style={{ marginTop: 8 }}
           >
-            <div className="r24-section-title">R44 主 Agent 控制条</div>
+            <div className="r24-section-title">主控开关（极简模式）</div>
             <div className="r24-inline-note" data-r44-status-line="true">
-              {`${r44Control.paused ? "已暂停自动执行" : "自动执行中"} · ${r44Control.control_owner === "local_user" ? "人工接管" : "Gemini 主导"} · Kill Switch=${r44Control.paused_writes ? "开" : "关"}${r44Notice ? " · " + r44Notice : ""}`}
+              {`主导权：${r44Control.control_owner === "local_user" ? "人工接管" : "Gemini 主导"} · 全自动：${advisorLead?.full_auto_mode ? "开" : "关"} · 急停：${r44Control.paused_writes ? "开" : "关"}${r44Notice ? " · " + r44Notice : ""}`}
             </div>
             <div className="r24-advanced-grid">
-              {deriveLeadControlButtons(r44Control).map((btn) => (
-                <button
-                  key={btn.id}
-                  type="button"
-                  className={`r24-btn${btn.danger ? " r24-btn-danger" : ""}`}
-                  data-r44-control-btn={btn.id}
-                  disabled={!btn.enabled || !R44_CONTROL_ACTIONS.includes(btn.action) || r44Busy || connection !== "online"}
-                  onClick={() => leadAction(btn.action, {})}
-                >
-                  {btn.label}
-                </button>
-              ))}
               <button
                 type="button"
-                className="r24-btn"
-                data-r44-refresh="true"
+                className={`r24-btn${r44Control.control_owner === "local_user" ? " r24-btn-primary" : ""}`}
+                data-r44-control-btn={r44Control.control_owner === "local_user" ? "lead_handback" : "lead_takeover"}
                 disabled={r44Busy || connection !== "online"}
-                onClick={() => {
-                  leadAction("lead_status");
-                  leadAction("lead_commands");
-                  if (r44MemoryOpen) {
-                    leadAction("lead_memory_index");
-                    leadAction("lead_memory_list");
-                  }
-                }}
+                onClick={() =>
+                  leadAction(r44Control.control_owner === "local_user" ? "lead_handback" : "lead_takeover", {})
+                }
               >
-                刷新命令与状态
+                {r44Busy
+                  ? "处理中…"
+                  : r44Control.control_owner === "local_user"
+                    ? "交还 Gemini（解锁全部）"
+                    : "人工接管"}
               </button>
               <button
                 type="button"
-                className="r24-btn"
-                data-r44-memory-toggle="true"
+                className={`r24-btn${r44Control.paused_writes ? " r24-btn-primary" : " r24-btn-danger"}`}
+                data-r44-control-btn={r44Control.paused_writes ? "lead_resume_writes" : "lead_stop"}
+                disabled={r44Busy || connection !== "online"}
+                onClick={() =>
+                  leadAction(r44Control.paused_writes ? "lead_resume_writes" : "lead_stop", {})
+                }
+              >
+                {r44Busy ? "处理中…" : r44Control.paused_writes ? "解除急停" : "紧急急停"}
+              </button>
+              <button
+                type="button"
+                className={`r24-btn${advisorLead?.full_auto_mode ? " r24-btn-primary" : ""}`}
+                data-r44-full-auto-toggle="true"
                 disabled={connection !== "online"}
                 onClick={() => {
-                  const next = !r44MemoryOpen;
-                  setR44MemoryOpen(next);
-                  if (next) {
-                    leadAction("lead_memory_index");
-                    leadAction("lead_memory_list");
-                  }
+                  const next = !Boolean(advisorLead?.full_auto_mode);
+                  sendLoopCommand("set_full_auto_mode", { enabled: next });
                 }}
               >
-                {r44MemoryOpen ? "收起编号记忆" : "浏览编号记忆"}
+                {advisorLead?.full_auto_mode ? "全自动授权：开" : "全自动授权：关"}
               </button>
             </div>
             {r44Commands.length > 0 && (
@@ -8304,26 +8325,21 @@ function OverlayApp() {
               >
                 日常
               </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={effectiveCollabMode === "deep"}
-                aria-label="深度合作"
-                className={`r32-mode-btn r32-deep-btn ${effectiveCollabMode === "deep" ? "is-active" : ""}`}
-                data-r32-deep-switch="true"
-                data-collab-mode-btn="deep"
-                disabled={!deepLoopEnabled && effectiveCollabMode !== "deep"}
-                onClick={() => handleCollabModeSelect("deep")}
-                title={
-                  deepLoopEnabled
-                    ? effectiveCollabMode === "deep"
-                      ? "深度合作：路线图 / 工单 / 自动推进（切回其他模式不会中止后台任务）"
-                      : "切换到深度合作（输入目标后自动启动任务）"
-                    : "deep_loop_enabled=false，深度合作已禁用"
-                }
-              >
-                深度
-              </button>
+              {deepLoopEnabled && (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveCollabMode === "deep"}
+                  aria-label="深度合作"
+                  className={`r32-mode-btn r32-deep-btn ${effectiveCollabMode === "deep" ? "is-active" : ""}`}
+                  data-r32-deep-switch="true"
+                  data-collab-mode-btn="deep"
+                  onClick={() => handleCollabModeSelect("deep")}
+                  title="深度合作：路线图 / 工单 / 自动推进"
+                >
+                  深度
+                </button>
+              )}
               <button
                 type="button"
                 role="radio"
@@ -8774,7 +8790,10 @@ function OverlayApp() {
                     </div>
                   );
                 })}
-                {desktopBindings.slice(0, 3).map((binding) => {
+                {desktopBindings
+                  .filter((b) => b?.binding_state === "pending_handshake")
+                  .slice(0, 2)
+                  .map((binding) => {
                   const bid = String(binding?.binding_id || "");
                   if (!bid) return null;
                   const writer = String(binding?.active_writer || "none");
@@ -8786,35 +8805,15 @@ function OverlayApp() {
                       data-r45-active-writer={writer}
                       style={{ display: "flex", gap: "6px", alignItems: "center" }}
                     >
-                      <span>桌面绑定 {bid.slice(0, 12)} · {writer}{binding?.binding_state === "pending_handshake" ? " · 待握手" : ""}</span>
-                      {binding?.binding_state === "pending_handshake" ? (
-                        <button
-                          type="button"
-                          className="r24-btn r28-btn r32-compact-btn"
-                          data-r45-handshake={bid}
-                          disabled={desktopApprovalBusy === `bind:${bid}`}
-                          onClick={() => desktopBindingWriterAction(bid, "handshake")}
-                        >
-                          完成握手
-                        </button>
-                      ) : null}
+                      <span>待握手绑定 {bid.slice(0, 12)}</span>
                       <button
                         type="button"
                         className="r24-btn r28-btn r32-compact-btn"
-                        data-r45-takeover={bid}
+                        data-r45-handshake={bid}
                         disabled={desktopApprovalBusy === `bind:${bid}`}
-                        onClick={() => desktopBindingWriterAction(bid, "takeover")}
+                        onClick={() => desktopBindingWriterAction(bid, "handshake")}
                       >
-                        人工接管
-                      </button>
-                      <button
-                        type="button"
-                        className="r24-btn r28-btn r32-compact-btn"
-                        data-r45-release={bid}
-                        disabled={desktopApprovalBusy === `bind:${bid}`}
-                        onClick={() => desktopBindingWriterAction(bid, "release")}
-                      >
-                        交还
+                        完成握手
                       </button>
                     </div>
                   );
