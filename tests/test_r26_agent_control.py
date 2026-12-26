@@ -142,8 +142,8 @@ def test_r26_http_control_status_sessions_upload_and_security_guards(tmp_path: P
             pin = client.post(
                 "/api/mcp/advisor_control", json={"action": "remote_pin_get"}, headers=headers
             )
-            assert pin.status_code == 200, pin.text
-            assert pin.json()["ok"] is True
+            assert pin.status_code == 403, pin.text
+            assert pin.json()["local_only"] is True
 
             invalid = client.post(
                 "/api/mcp/advisor_control", json={"action": "no_such_action"}, headers=headers
@@ -257,6 +257,7 @@ def test_r26_http_control_status_sessions_upload_and_security_guards(tmp_path: P
             assert resume_denied.status_code == 403, resume_denied.text
             assert resume_denied.json()["error"] == "ACTION_NOT_ALLOWED"
 
+            # Not even with the user's say-so: releasing is done in the local UI.
             resume = client.post(
                 "/api/mcp/advisor_control",
                 json={
@@ -267,9 +268,10 @@ def test_r26_http_control_status_sessions_upload_and_security_guards(tmp_path: P
                 },
                 headers=headers,
             )
-            assert resume.status_code == 200, resume.text
-            assert resume.json()["paused_writes"] is False
-            assert env.daemon.kill_switch.is_paused() is False
+            assert resume.status_code == 403, resume.text
+            assert resume.json()["local_only"] is True
+            assert env.daemon.kill_switch.is_paused() is True
+            env.daemon.set_paused_writes(False)
 
             # Local loop_op bridge keeps working for read and write.
             enter = client.post(

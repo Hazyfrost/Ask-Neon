@@ -83,6 +83,8 @@
   "shell_background_service_trim": true,
   "chrome_executable": "",
   "overlay_auto_patch_enabled": true,
+  "trusted_extension_ids": [],
+  "trusted_overlay_exe_dirs": [],
   "overlay_watch_interval_s": 20,
   "overlay_patch_settle_s": 10,
   "overlay_patch_max_retries_per_hash": 3,

@@ -886,7 +886,7 @@ def apply_hidden_style(hwnd: Any, width: int = 1280, height: int = 900) -> dict[
     if not (_WIN_READY and _user32 is not None and hwnd_i):
         return {"ok": False, "hwnd": hwnd_i}
     try:
-        offx, offy = compute_offscreen_position(width, height)
+        offx, offy = compute_offscreen_position(width, height, _virtual_screen_rect())
         ex = int(_get_window_long(hwnd_i, GWL_EXSTYLE))
         ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
         _set_window_long(hwnd_i, GWL_EXSTYLE, ex)
@@ -1195,6 +1195,19 @@ def _monitor_work_area_for_point(x: int, y: int, hwnd: int = 0) -> list[int] | N
             pass
     try:
         return _monitor_work_area(int(hwnd or 0))
+    except Exception:
+        return None
+
+
+def _virtual_screen_rect() -> list[int] | None:
+    """Return the rect that spans all monitors, or None."""
+
+    if not (_WIN_READY and _user32 is not None):
+        return None
+    try:
+        # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+        left, top, width, height = (int(_user32.GetSystemMetrics(i)) for i in (76, 77, 78, 79))
+        return [left, top, left + width, top + height] if width > 0 and height > 0 else None
     except Exception:
         return None
 
@@ -2613,7 +2626,7 @@ class WindowShellManager:
         if not exe:
             return {"ok": False, "launched": False, "hwnd": 0, "hidden": True,
                     "error": "browser_not_found"}
-        offx, offy = compute_offscreen_position(1280, 900)
+        offx, offy = compute_offscreen_position(1280, 900, _virtual_screen_rect())
         args = build_r7_chrome_args(
             exe=exe,
             target_url=target_url,

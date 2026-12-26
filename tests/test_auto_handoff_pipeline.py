@@ -1508,10 +1508,9 @@ def test_dispatch_ack_failure_after_injected_preserves_injected_trace(daemon_fac
     assert failed["ok"] is True and failed["accepted"] is False
     row = d.db.get_handoff(hid)
     assert row is not None
-    assert row["state"] in (
-        HandoffState.RETRY_WAIT.value,
-        HandoffState.NEEDS_MANUAL.value,
-    )
+    # Never retried by itself: the prompt may already be in the conversation.
+    assert row["state"] == HandoffState.NEEDS_MANUAL.value
+    assert row["reason"] == "submit_unconfirmed"
     ack = json.loads(row["dispatch_ack_json"])
     assert ack["stage"] == "FAILED"
     assert ack["code"] == "SUBMIT_UNCONFIRMED"

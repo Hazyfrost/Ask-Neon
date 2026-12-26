@@ -17,6 +17,7 @@ from daemon.desktop_store import DesktopStore
 from daemon.file_ops import FileOpError, WorkspaceFileOps, default_savepoint_root
 from daemon.harness_ledger import HarnessLedger
 from daemon.loop_executor import LoopExecutionError, WorkspaceWriteLock
+from daemon.path_policy import enclosing_project, paths_overlap
 from daemon.project_bootstrap import ProjectBootstrapError, ProjectBootstrapService
 
 
@@ -184,6 +185,13 @@ class DesktopLeadService:
             resolved = self.config.ensure_allowed_workspace(raw_path)
         except WorkspaceNotAllowedError as exc:
             raise DesktopError("WORKSPACE_NOT_ALLOWED", str(exc), 403) from exc
+        project = enclosing_project(resolved, self.config.allowed_workspaces)
+        if project is not None:
+            raise DesktopError(
+                "WORKSPACE_NOT_PROJECT_ROOT",
+                f"use the project root as workspace_path and make rel_path relative to it: {project}",
+                403,
+            )
         ws_path = normalize_workspace_path(resolved)
         return Path(ws_path), compute_workspace_id(ws_path)
 
@@ -219,7 +227,35 @@ class DesktopLeadService:
             binding = self.store.find_binding_by_workspace(workspace_path)
         return binding
 
+    def ensure_not_taken_over(
+        self,
+        *,
+        workspace_path: Any = None,
+        binding_id: str = "",
+        advisor_session_id: str = "",
+    ) -> None:
+        """Refuse while the user holds this workspace, session or binding.
+
+        Looks at every active binding, not just the newest: a binding created
+        later, or for a directory above or below, must not hide a takeover.
+        """
+
+        for binding in self.store.list_taken_over_bindings():
+            held = str(binding.get("workspace_path") or "")
+            if (
+                (binding_id and binding.get("binding_id") == binding_id)
+                or (advisor_session_id and binding.get("advisor_session_id") == advisor_session_id)
+                or (workspace_path and held and paths_overlap(held, str(workspace_path)))
+            ):
+                raise DesktopError(
+                    "USER_TAKEN_OVER",
+                    "the local user has taken over this workspace",
+                    423,
+                    {"binding_id": binding.get("binding_id"), "active_writer": "local_user"},
+                )
+
     def _check_writer_gate(self, resolved: Path, advisor_session_id: str = "") -> dict[str, Any] | None:
+        self.ensure_not_taken_over(workspace_path=resolved)
         binding = self._active_binding(workspace_path=str(resolved), advisor_session_id=advisor_session_id)
         if binding is None:
             return None
@@ -540,10 +576,13 @@ class DesktopLeadService:
             and max_auto > 0
             and self._t1_auto_counts.get((ws_id, adv_sid), 0) < max_auto
         )
+        full_auto = (
+            str(self.db.get_daemon_meta("req010.full_auto_mode") or "0").strip() == "1"
+            and not self._paused()
+        )
         auto_t1 = (
-            tier == "T1"
-            and not self._t1_error_circuit_open(ws_id)
-            and (grant_ok or session_ok)
+            (tier == "T1" and not self._t1_error_circuit_open(ws_id) and (grant_ok or session_ok))
+            or (full_auto and tier in ("T1", "T2"))
         )
         op_id = f"op_{uuid.uuid4().hex[:16]}"
         if auto_t1:
@@ -696,16 +735,15 @@ class DesktopLeadService:
         if self._paused():
             raise DesktopError("WRITE_PAUSED", "kill switch is paused; file writes are blocked", 423)
         resolved = Path(workspace_path)
-        binding = self._check_writer_gate(resolved, advisor_session_id=advisor_session_id)
+        self._check_writer_gate(resolved, advisor_session_id=advisor_session_id)
         ops = self._file_ops(resolved)
         with self._workspace_write_lock(workspace_path):
+            # Again, because the user may have taken over while we waited.
+            binding = self._check_writer_gate(resolved, advisor_session_id=advisor_session_id)
             binding_id = str(binding.get("binding_id") or "") if binding else ""
-            switched_writer = bool(
-                binding_id
-                and str(binding.get("active_writer") or "none").strip().lower() == "none"
-            )
-            if switched_writer:
-                self.store.update_binding(binding_id, active_writer="gemini")
+            switched_writer = bool(binding_id) and self.store.swap_writer(binding_id, "none", "gemini")
+            if binding_id and not switched_writer:
+                self._check_writer_gate(resolved, advisor_session_id=advisor_session_id)
             try:
                 try:
                     self.store.record_file_op(
@@ -776,7 +814,8 @@ class DesktopLeadService:
             finally:
                 if switched_writer:
                     try:
-                        self.store.update_binding(binding_id, active_writer="none")
+                        # Only our own hold: a takeover during the write must stay.
+                        self.store.swap_writer(binding_id, "gemini", "none")
                     except Exception:
                         pass
 
@@ -838,6 +877,8 @@ class DesktopLeadService:
             )
         if decision_norm == "reject":
             updated = self.store.decide_approval(aid, status="REJECTED", decided_by=str(decided_by or "local_user"), note=str(note or ""))
+            if updated is None:
+                raise DesktopError("APPROVAL_CONFLICT", "approval was already decided", 409)
             self._log(
                 str(approval.get("workspace_id") or "workspace_unknown"),
                 "auth_event",

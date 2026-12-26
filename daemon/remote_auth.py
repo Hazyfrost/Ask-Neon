@@ -18,6 +18,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,11 @@ WRITE_PAUSED_CODE = "WRITE_PAUSED"
 PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 REDIRECT_FORBIDDEN_SCHEMES = {"javascript", "data", "vbscript", "file"}
+# A six-digit PIN is only safe while guesses are scarce: 5 per lockout, and
+# lockouts double from one minute up to an hour.
+PIN_MAX_FAILURES = 5
+PIN_LOCK_BASE_SECONDS = 60
+PIN_LOCK_MAX_SECONDS = 3600
 
 OAUTH_PUBLIC_PATHS = frozenset(
     {
@@ -351,6 +357,9 @@ class RemoteAuthManager:
         self.kill_switch = KillSwitch(initial_paused)
 
         self._pin = self._new_pin_code()
+        self._pin_failures = 0
+        self._pin_lockouts = 0
+        self._pin_locked_until = 0.0
         self._clients: dict[str, OAuthClient] = {}
         self._codes: dict[str, AuthCodeRecord] = {}
         self._access_tokens: dict[str, AccessTokenRecord] = {}
@@ -579,6 +588,7 @@ class RemoteAuthManager:
         with self._lock:
             old_pin = self._pin
             self._pin = self._new_pin_code()
+            self._clear_pin_failures_locked()
             self._codes.clear()
             revoked_access = 0
             revoked_refresh = 0
@@ -597,15 +607,43 @@ class RemoteAuthManager:
         self._audit("pin_reset", {"revoke_tokens": bool(revoke_tokens), **{k: result[k] for k in ("revoked_access_tokens", "revoked_refresh_tokens")}})
         return result
 
+    def _clear_pin_failures_locked(self) -> None:
+        self._pin_failures = 0
+        self._pin_lockouts = 0
+        self._pin_locked_until = 0.0
+
+    def _record_pin_failure_locked(self) -> None:
+        # Counted across all clients: behind the tunnel every caller has the
+        # same address, and registering new clients is free.
+        self._pin_failures += 1
+        if self._pin_failures < PIN_MAX_FAILURES:
+            return
+        delay = min(PIN_LOCK_MAX_SECONDS, PIN_LOCK_BASE_SECONDS * 2**self._pin_lockouts)
+        self._pin_failures = 0
+        self._pin_lockouts += 1
+        self._pin_locked_until = self._clock() + delay
+        self._audit("pin_locked", {"seconds": delay, "lockouts": self._pin_lockouts})
+
+    def pin_lock_remaining(self) -> int:
+        """Seconds until another PIN attempt is accepted, 0 when not locked."""
+
+        with self._lock:
+            return max(0, math.ceil(self._pin_locked_until - self._clock()))
+
     def consume_pin(self, pin: Any) -> bool:
         with self._lock:
+            if self.pin_lock_remaining() > 0:
+                self._audit("pin_rejected", {"reason": "locked"})
+                return False
             if not self._valid_pin_format(pin):
                 self._audit("pin_rejected", {"reason": "invalid_format"})
                 return False
             ok = hmac.compare_digest(str(pin), self._pin)
             if not ok:
                 self._audit("pin_rejected", {"reason": "mismatch"})
+                self._record_pin_failure_locked()
                 return False
+            self._clear_pin_failures_locked()
             # One-time PIN: rotate immediately after successful consumption.
             self._pin = self._new_pin_code()
         self._audit("pin_accepted", {})
@@ -1089,6 +1127,13 @@ class RemoteAuthManager:
             if isinstance(pin, list):
                 pin = pin[0] if pin else None
             if not self.consume_pin(pin):
+                wait = self.pin_lock_remaining()
+                if wait > 0:
+                    raise OAuthError(
+                        "pin_locked",
+                        f"too many incorrect PINs; retry in {wait}s or reset the PIN in the local console",
+                        status_code=429,
+                    )
                 raise OAuthError("invalid_pin", "one-time PIN is incorrect", status_code=401)
             code = secrets.token_urlsafe(32)
             now = self._clock()

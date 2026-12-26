@@ -135,7 +135,7 @@ class DesktopStore:
         target = str(client_op_id or "")
         if not target:
             return None
-        clauses = ["status IN ('PENDING_LOCAL_APPROVAL', 'APPROVED', 'EXECUTED')"]
+        clauses = ["status IN ('PENDING_LOCAL_APPROVAL', 'APPROVED', 'COMPLETED')"]
         args: list[Any] = []
         if workspace_id:
             clauses.append("workspace_id = ?")
@@ -158,7 +158,8 @@ class DesktopStore:
                 expires = datetime.fromisoformat(str(item.get("expires_at")))
                 if expires.tzinfo is None:
                     expires = expires.replace(tzinfo=timezone.utc)
-                if expires <= current:
+                # The deadline is for deciding; a finished operation stays finished.
+                if expires <= current and item.get("status") != "COMPLETED":
                     continue
             except Exception:
                 pass
@@ -191,6 +192,8 @@ class DesktopStore:
         note: str = "",
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
+        """Decide a pending approval. None means it was no longer pending."""
+
         current = now or _utc_now()
         with self.db._lock:
             cur = self.db._conn.execute(
@@ -200,7 +203,7 @@ class DesktopStore:
                 (str(status), str(decided_by), str(note or "")[:500], _iso(current), str(approval_id)),
             )
             self.db._conn.commit()
-        return self.get_approval(approval_id, now=current) if cur.rowcount else self.get_approval(approval_id, now=current)
+        return self.get_approval(approval_id, now=current) if cur.rowcount else None
 
     # -- bindings ------------------------------------------------------
     def create_binding(
@@ -256,6 +259,14 @@ class DesktopStore:
             ).fetchall()
         return [x for x in (_row(r) for r in rows) if x is not None]
 
+    def list_taken_over_bindings(self) -> list[dict[str, Any]]:
+        with self.db._lock:
+            rows = self.db._conn.execute(
+                "SELECT * FROM session_workspace_bindings "
+                "WHERE binding_state = 'active' AND active_writer = 'local_user'"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def find_binding_by_session(self, advisor_session_id: str) -> dict[str, Any] | None:
         with self.db._lock:
             row = self.db._conn.execute(
@@ -293,6 +304,34 @@ class DesktopStore:
             )
             self.db._conn.commit()
         return self.get_binding(binding_id)
+
+    def swap_writer(self, binding_id: str, expected: str, writer: str) -> bool:
+        """Change the active writer only if it is still ``expected``."""
+
+        with self.db._lock:
+            cur = self.db._conn.execute(
+                "UPDATE session_workspace_bindings SET active_writer = ?, updated_at = ? "
+                "WHERE binding_id = ? AND active_writer = ?",
+                (writer, _iso(), str(binding_id), expected),
+            )
+            self.db._conn.commit()
+        return cur.rowcount > 0
+
+    def release_stale_writers(self) -> int:
+        """Free bindings held by a writer that died with the previous daemon.
+
+        A takeover by the local user is a decision, not a running write, so it
+        survives the restart.
+        """
+
+        with self.db._lock:
+            cur = self.db._conn.execute(
+                "UPDATE session_workspace_bindings SET active_writer = 'none', updated_at = ? "
+                "WHERE active_writer IN ('gemini', 'antigravity')",
+                (_iso(),),
+            )
+            self.db._conn.commit()
+        return cur.rowcount
 
     def archive_binding(self, binding_id: str) -> dict[str, Any] | None:
         now = _iso()

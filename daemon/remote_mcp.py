@@ -68,6 +68,7 @@ from daemon.snapshot_manager import (
     LineTooLongError,
     PathEscapeError,
     ReadOutputTooLargeError,
+    SensitivePathError,
     SnapshotError,
     SymlinkEscapeError,
     entries_from_manifest,
@@ -1015,6 +1016,9 @@ class RemoteToolService:
                 end_line=end_line,
                 max_lines=self.daemon.config.max_read_lines,
             )
+        except SensitivePathError as exc:
+            self._log_file_read_error(workspace_id, relative_path, start_line, end_line, "SENSITIVE_FILE", started)
+            return _err("SENSITIVE_FILE", str(exc), status_code=403)
         except BinaryFileError as exc:
             self._log_file_read_error(workspace_id, relative_path, start_line, end_line, "BINARY_FILE", started)
             return _err("BINARY_FILE", str(exc))
@@ -2384,6 +2388,12 @@ class RemoteToolService:
         if action_norm != "bootstrap_project" and self.daemon.kill_switch.is_paused():
             return self._paused_payload()
         try:
+            if action_norm != "bootstrap_project":
+                svc.ensure_not_taken_over(
+                    workspace_path=workspace_path,
+                    binding_id=str(binding_id or ""),
+                    advisor_session_id=str(advisor_session_id or ""),
+                )
             if action_norm == "bootstrap_project":
                 if self.daemon.kill_switch.is_paused():
                     return self._paused_payload()
@@ -2403,7 +2413,6 @@ class RemoteToolService:
                     advisor_session_id=str(advisor_session_id or ""),
                     ag_session_id=str(ag_session_id or ""),
                     workspace_path=workspace_path,
-                    active_writer=active_writer,
                     created_by="desktop_mcp",
                 )
             elif action_norm == "switch":
@@ -4338,9 +4347,10 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
         description=(
             "Controlled Gemini-as-lead command entry: action=dispatch|status|list|events. "
             "dispatch submits a structured whitelisted command (inspect_and_report, run_verify, "
-            "apply_atomic_ticket, start_deep_loop, update_memory_doc) bound to the active "
-            "session; T2/T1 default to local UI approval, T3 is hard rejected (403), remote "
-            "callers cannot set user_confirmed/force. Returns a compact <=1.5KB receipt."
+            "apply_atomic_ticket, start_deep_loop, update_memory_doc, list_harness_workers, "
+            "dispatch_subagent, abort_subagent) bound to the active session; T2/T1 default to "
+            "local UI approval unless local Full-Auto mode is enabled, T3 is hard rejected (403), "
+            "remote callers cannot set user_confirmed/force. Returns a compact <=1.5KB receipt."
         ),
         annotations=WRITE_TOOL_ANNOTATIONS,
     )

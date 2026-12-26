@@ -7,5 +7,14 @@
         "timeout": 5
       }
     ]
+  },
+  "gemini-advisor-boss-guard": {
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "node \"..\\..\\hooks\\boss_guard_hook.mjs\"",
+        "timeout": 5
+      }
+    ]
   }
 }

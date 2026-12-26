@@ -26,6 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from daemon.origin_guard import bundled_extension_id
 from daemon.config import AdvisorConfig  # noqa: E402
 from daemon.main import (  # noqa: E402
     AdvisorDaemon,
@@ -410,28 +411,37 @@ def test_overlay_handshake_static_assets_and_ws_roles(tmp_path: Path) -> None:
         assert evil_origin.status_code == 403
         assert evil_origin.json()["error"] == "INVALID_ORIGIN"
 
+        # A dev server or a foreign extension is not an Advisor UI.
+        for foreign in ("http://localhost:3000", "chrome-extension://abcdefghijklmnop"):
+            denied = client.post(
+                "/overlay/handshake",
+                json={},
+                headers={"Origin": foreign, "X-Advisor-Overlay": "1"},
+            )
+            assert denied.status_code == 403, foreign
+            assert h.local_token not in denied.text
+
         missing_header = client.post(
             "/overlay/handshake",
             json={},
-            headers={"Origin": "http://127.0.0.1:28799"},
+            headers={"Origin": f"http://127.0.0.1:{h.local_port}"},
         )
         assert missing_header.status_code == 403
         assert missing_header.json()["error"] == "OVERLAY_HANDSHAKE_FORBIDDEN"
 
         opt_ok = client.options(
-            "/overlay/handshake", headers={"Origin": "http://127.0.0.1:28799"}
+            "/overlay/handshake", headers={"Origin": f"http://127.0.0.1:{h.local_port}"}
         )
         assert opt_ok.status_code == 204
-        assert opt_ok.headers["access-control-allow-origin"] == "http://127.0.0.1:28799"
+        assert opt_ok.headers["access-control-allow-origin"] == f"http://127.0.0.1:{h.local_port}"
         assert client.options(
             "/overlay/handshake", headers={"Origin": "https://evil.example"}
         ).status_code == 403
 
         for origin, header_name in (
-            ("http://127.0.0.1:28799", "X-Advisor-Overlay"),
             (f"http://127.0.0.1:{h.local_port}", "X-Advisor-Overlay"),
             ("vscode-file://vscode-app", "X-Advisor-Overlay"),
-            ("chrome-extension://abcdefghijklmnop", "X-Advisor-Bridge"),
+            (f"chrome-extension://{bundled_extension_id()}", "X-Advisor-Bridge"),
         ):
             resp = client.post(
                 "/overlay/handshake",
@@ -517,7 +527,7 @@ def test_overlay_handshake_static_assets_and_ws_roles(tmp_path: Path) -> None:
             body2 = client.post(
                 "/overlay/handshake",
                 json={},
-                headers={"Origin": "http://127.0.0.1:28799", "X-Advisor-Overlay": "1"},
+                headers={"Origin": f"http://127.0.0.1:{h.local_port}", "X-Advisor-Overlay": "1"},
             ).json()
             assert body2["overlay_connected"] is True
             assert body2["bridge_connected"] is True
@@ -1934,7 +1944,7 @@ def test_remote_guard_body_cap_and_read_file_limits(tmp_path: Path) -> None:
             "\n".join(f"line {idx}" for idx in range(320)) + "\n", encoding="utf-8"
         )
         fake_secret = "sk-" + "proj-" + ("AbCdEf123456" * 3)
-        (repo / "secret.txt").write_text(
+        (repo / "deploy-notes.txt").write_text(
             f"API_KEY = '{fake_secret}'\n", encoding="utf-8"
         )
         service = RemoteToolService(h.daemon)
@@ -1965,7 +1975,7 @@ def test_remote_guard_body_cap_and_read_file_limits(tmp_path: Path) -> None:
             ws_repo, "many.txt", 1, h.daemon.config.max_read_lines + 1
         )
         assert too_many["ok"] is False and too_many["error"] == "READ_RANGE_ERROR"
-        secret = service.read_workspace_file(ws_repo, "secret.txt")
+        secret = service.read_workspace_file(ws_repo, "deploy-notes.txt")
         assert secret["ok"] is True
         assert fake_secret not in secret["content"]
         assert "[REDACTED" in secret["content"]

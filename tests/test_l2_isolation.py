@@ -532,7 +532,7 @@ def test_tunnel_idle_auto_close_with_simulated_clock(tmp_path: Path) -> None:
         stopped = tm.status()
         assert stopped["running"] is False
         assert stopped["public_url"] is None
-        assert calls[-1][1:] == ["funnel", "off"]
+        assert ["funnel", "off"] in [call[1:] for call in calls]
 
         logs = daemon.db.list_logs(workspace_id=ws_id, log_type="remote_call", limit=200)
         idle_logs = [row for row in logs if row.get("title") == "tunnel_idle_auto_closed"]

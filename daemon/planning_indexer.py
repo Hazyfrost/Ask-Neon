@@ -18,6 +18,12 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+try:
+    from daemon.path_policy import is_secret_path
+except ImportError:  # pragma: no cover - copied alone; the checks below still apply
+    def is_secret_path(rel_path: str) -> bool:
+        return False
+
 try:  # pragma: no cover - fallback keeps the module usable when copied alone
     from daemon.proc_utils import hidden_subprocess_kwargs
 except Exception:  # pragma: no cover
@@ -243,7 +249,7 @@ def _resolve_root(workspace_root: Path | str | None) -> Path:
 
 def _is_sensitive_file(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1].lower()
-    if name.startswith(".env") or ".env." in name:
+    if is_secret_path(rel) or name.startswith(".env") or ".env." in name:
         return True
     if any(token in name for token in ("secret", "credential", "password", "apikey", "api_key")):
         return True

@@ -126,7 +126,7 @@ npm run build
 
 - `OPTIONS/GET` 不适用；`OPTIONS /overlay/handshake` 返回 204 + CORS 头（仅当 Origin 允许）。
 - `POST /overlay/handshake`：
-  - Origin 白名单：`vscode-file://vscode-app`、`chrome-extension://*`、以及 `http(s)://127.0.0.1|localhost|[::1]`（含任意本机端口）。不允许外部域名/缺失 Origin → `403 INVALID_ORIGIN`。
+  - Origin 校验（`daemon/origin_guard.py`）：`vscode-file://vscode-app`、固定扩展 ID（默认 `fhpohfmfookedjmjobodjgbcjbphccmo` 及 `trusted_extension_ids`）、本机管理台 Origin，以及经 `psutil` 核对监听进程确属 Antigravity（或 `trusted_overlay_exe_dirs`）的动态回环 Origin。不允许外部域名、未验证的本地 dev server、未知扩展或缺失 Origin → `403 INVALID_ORIGIN`。
   - 必须带 `X-Advisor-Overlay: 1`（内嵌层）或 `X-Advisor-Bridge: 1`（扩展）→ 否则 `403 OVERLAY_HANDSHAKE_FORBIDDEN`。
   - 返回 `local_token`、`local_port`、`remote_port`、`ws_url_overlay` / `ws_url_bridge`、`protocol_version`、`boot_id`、`tunnel_status`、`bridge_connected`、`overlay_connected`、`auto_start_tunnel_on_push` 等。该端点仅存在于 28799 本地端口，28800 上不存在。
 - `GET /overlay/loader.js | bundle.js | manifest.json`：公开只读静态资源（不含 token），缺失返回 404 `OVERLAY_ASSET_NOT_FOUND`。
@@ -190,8 +190,8 @@ npm run build
 
 ## 5. 安全边界与验证
 
-- 28799 的 UI 端点不改变原有防线：`/api/*` 仍需 Bearer + 严格 `Host: 127.0.0.1:<local_port>`；`/overlay/handshake` 只对本机回环/`chrome-extension`/`vscode-file` Origin 且带自定义头返回 token，外部网页无法静默读取。28799 绝不由隧道暴露。
-- 28800 仍由 `RemoteGuardMiddleware` 严格限制为 `/mcp` + OAuth 公开端点；所有其它路径 404；工具集合严格 6 个；影子预审、内嵌 UI、握手与本地管理接口都不存在于 28800。
+- 28799 的 UI 端点不改变原有防线：`/api/*` 仍需 Bearer + 严格 `Host: 127.0.0.1:<local_port>`；`/overlay/handshake` 只对经 `OriginGuard` 验证的悬浮层/固定扩展 ID 且带自定义头返回 token，外部网页与本机任意 dev server 无法静默读取。28799 绝不由隧道暴露。
+- 28800 仍由 `RemoteGuardMiddleware` 严格限制为 `/mcp` + OAuth 公开端点；所有其它路径 404；远程工具集合为 23 个；影子预审、内嵌 UI、握手与本地管理接口都不存在于 28800。
 - 内嵌 bundle/loader 不包含 token、不访问磁盘/SQLite、不打开外网连接（只连 `127.0.0.1:28799`）；气泡与流式状态只保存在 Daemon 内存 `OverlayHub`，重启即清空，持久事实仍只来自 SQLite。
 - 补丁只写入选定 Antigravity 目录内的目标文件与其 `.advisor.bak`，状态文件写入 `~/.ag-advisor/antigravity_patch/state.json`；不触碰系统其它位置。
 - 测试覆盖：`tests/test_overlay_shadow.py`（握手/静态资源/WS 角色与流式/动作/影子预审/封存/远程限制/自动开隧道/扩展清单）、`tests/test_patch_ag_workbench.py`（合成/真实 asar 副本的补丁-幂等-状态-回滚、目录模式 HTML+CSP 引号回归、运行中保护与更新后备份刷新、CLI 退出码）。运行：`python -m pytest tests/test_overlay_shadow.py tests/test_patch_ag_workbench.py -q`。

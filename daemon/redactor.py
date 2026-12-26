@@ -30,6 +30,33 @@ _PRIVATE_KEY_RE = re.compile(
     r".*?^(?P=prefix)-----END [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*$"
 )
 
+# Keys embedded in JSON (escaped newlines) or cut off before their END line.
+_INLINE_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:(?:\\[nr]|[A-Za-z0-9+/=:,.\-\s]){0,20000}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?:(?:\\[nr]|[\s+\-])*[A-Za-z0-9+/=]{16,})*)"
+)
+
+_VENDOR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?:"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{16,}"  # Stripe
+    r"|xox[abeoprs]-[A-Za-z0-9\-]{10,}|xapp-[A-Za-z0-9\-]{10,}"  # Slack
+    r"|glpat-[A-Za-z0-9_\-]{20,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_\-]{40,}"
+    r"|hf_[A-Za-z0-9]{30,}|dop_v1_[a-f0-9]{40,}"
+    r"|GOCSPX-[A-Za-z0-9_\-]{20,}|ya29\.[A-Za-z0-9_\-]{20,}|1//0[A-Za-z0-9_\-]{20,}"  # Google OAuth
+    r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"  # SendGrid
+    r"|[0-9]{8,10}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"  # Telegram bot
+    r")"
+)
+
+_URL_PASSWORD_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^\s:/@\"']{0,100}:)[^\s@/\"']{1,200}(?=@)")
+
+_BASIC_AUTH_RE = re.compile(r"(?i)\b(Authorization[\"']?\s{0,4}[:=]\s{0,4}[\"']?Basic)[ \t]+[A-Za-z0-9+/]{8,}=*")
+
+_CONNECTION_KEY_RE = re.compile(
+    r"(?i)\b(AccountKey|SharedAccessKey|Password|Pwd)=([^;\s\"']{4,})(?=;|\"|'|\s|$)"
+)
+
 _JWT_RE = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
 )
@@ -66,12 +93,20 @@ _DOTENV_ASSIGN_RE = re.compile(
 # Quoted JSON/YAML/config/source assignments for common sensitive key names.
 _QUOTED_ASSIGN_RE = re.compile(
     r"""(?ix)(?P<lead>
-        (?P<keyquote>["']?)
+        (?<![\w.\-])(?P<keyquote>["']?)[\w.\-]{0,40}?
         (?:api[_-]?key|apikey|secret|token|password|passwd|access[_-]?key|
            private[_-]?key|client[_-]?secret|credential|auth[_-]?token)
         (?P=keyquote)\s*[:=]\s*
     )(?P<quote>["'])(?P<value>[^"'\r\n]{4,})(?P=quote)"""
 )
+
+# Unquoted lower-case assignments as found in YAML, INI and .properties files.
+_PLAIN_ASSIGN_RE = re.compile(
+    r"(?im)^(?P<lead>[+\- \t]{0,40}[\w.\-]{0,40}?(?:api[_-]?key|secret|token|password|passwd|"
+    r"access[_-]?key|private[_-]?key|credential)[ \t]{0,4}[:=][ \t]{0,4})"
+    r"(?P<value>[^\s\"'#(){}\[\]<>,;]{6,})[ \t]*(?:#[^\r\n]*)?$"
+)
+_DOTTED_NAME_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 _SENSITIVE_DICT_KEY_RE = re.compile(
     r"(?i)(?:^|[_-])(?:api[_-]?key|apikey|secret|token|password|passwd|"
@@ -97,6 +132,15 @@ def _replace_quoted_assign(match: re.Match[str]) -> str:
     return f"{match.group('lead')}{quote}[REDACTED:SECRET_VALUE]{quote}"
 
 
+def _replace_plain_assign(match: re.Match[str]) -> str:
+    value = match.group("value")
+    # Without quotes this may be code (``token = config.token2``, ``token: str``).
+    looks_secret = any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value)
+    if "[REDACTED:" in value or not looks_secret or _DOTTED_NAME_RE.fullmatch(value):
+        return match.group(0)
+    return f"{match.group('lead')}[REDACTED:SECRET_VALUE]"
+
+
 def redact_secrets(text: str) -> str:
     """Redact common API keys, JWTs, private keys and secret assignments."""
 
@@ -106,7 +150,12 @@ def redact_secrets(text: str) -> str:
         return text
 
     result = _PRIVATE_KEY_RE.sub("[REDACTED:PRIVATE_KEY]", text)
+    result = _INLINE_PRIVATE_KEY_RE.sub("[REDACTED:PRIVATE_KEY]", result)
     result = _JWT_RE.sub("[REDACTED:JWT]", result)
+    result = _VENDOR_TOKEN_RE.sub("[REDACTED:VENDOR_TOKEN]", result)
+    result = _URL_PASSWORD_RE.sub(r"\1[REDACTED:URL_PASSWORD]", result)
+    result = _BASIC_AUTH_RE.sub(r"\1 [REDACTED:BASIC_AUTH]", result)
+    result = _CONNECTION_KEY_RE.sub(r"\1=[REDACTED:CONNECTION_SECRET]", result)
     result = _GITHUB_TOKEN_RE.sub("[REDACTED:GITHUB_TOKEN]", result)
     result = _AWS_ACCESS_KEY_RE.sub("[REDACTED:AWS_ACCESS_KEY]", result)
     result = _GOOGLE_API_KEY_RE.sub("[REDACTED:GOOGLE_API_KEY]", result)
@@ -115,6 +164,7 @@ def redact_secrets(text: str) -> str:
     result = _BEARER_RE.sub(r"\1 [REDACTED:BEARER_TOKEN]", result)
     result = _DOTENV_ASSIGN_RE.sub(_replace_dotenv, result)
     result = _QUOTED_ASSIGN_RE.sub(_replace_quoted_assign, result)
+    result = _PLAIN_ASSIGN_RE.sub(_replace_plain_assign, result)
     return result
 
 

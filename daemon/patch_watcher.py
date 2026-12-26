@@ -260,7 +260,9 @@ class OverlayPatchWatcher:
 
         base_status = dict(self._cached_status or {})
         base_status["antigravity_running"] = running
-        if base_status.get("mode") == "asar":
+        removed_by_user = getattr(self.patcher, "removed_by_user", None)
+        removed = bool(callable(removed_by_user) and removed_by_user())
+        if base_status.get("mode") == "asar" and not removed:
             # Keep the shared mod registration current so whichever tool owns
             # app.asar can compose the overlay.  Cheap and idempotent.
             register = getattr(self.patcher, "ensure_overlay_registration", None)
@@ -353,9 +355,9 @@ class OverlayPatchWatcher:
             state = "pending_close"
             detail = "settle_window"
             last_error = None
-        elif not self.enabled:
-            state = "pending_close" if running else "unknown"
-            detail = "auto_patch_disabled"
+        elif removed or not self.enabled:
+            state = "unknown"
+            detail = "removed_by_user" if removed else "auto_patch_disabled"
             last_error = None
         elif float(backoff.get("remaining_s") or 0.0) > 0:
             state = "failed_backoff"

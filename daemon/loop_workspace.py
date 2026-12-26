@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from daemon.config import AdvisorConfig
+from daemon.path_policy import is_secret_path
 from daemon.proc_utils import hidden_subprocess_kwargs
 from daemon.redactor import redact_secrets
 from daemon.snapshot_manager import (
@@ -551,13 +552,9 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
 
 def _rel_is_sensitive(rel: str) -> bool:
     name = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if name == ".env" or name.startswith(".env."):
+    if name == "config.json" or any(tok in name for tok in ("credentials", "secret")):
         return True
-    if name == "config.json" or name.startswith("id_rsa"):
-        return True
-    if any(tok in name for tok in ("credentials", "secret")):
-        return True
-    return any(name.endswith(ext) for ext in (".pem", ".key", ".p12"))
+    return is_secret_path(rel)
 
 
 def _ignored_work_rel(rel: str) -> bool:

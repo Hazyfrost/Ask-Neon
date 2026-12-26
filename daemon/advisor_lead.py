@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import stat
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -325,11 +326,58 @@ def _exit_previous_payload(prev: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class AdvisorLeadManager:
+    META_FULL_AUTO_MODE = "req010.full_auto_mode"
+
     def __init__(self, daemon: Any, *, client: HubAdvisorClient | None = None) -> None:
         self.daemon = daemon
         self.store: DirectiveStore = daemon.directive_store
         self.client = client or HubAdvisorClient()
         self._lock = threading.RLock()
+        self._directive_cond = threading.Condition()
+        self._writer_directives: set[str] = set()  # claimed the desktop writer slot
+
+    def _notify_directive_ready(self) -> None:
+        with self._directive_cond:
+            self._directive_cond.notify_all()
+
+    def get_full_auto_mode(self) -> bool:
+        try:
+            return str(self.daemon.db.get_daemon_meta(self.META_FULL_AUTO_MODE) or "0").strip() == "1"
+        except Exception:
+            return False
+
+    def _full_auto_effective(self) -> bool:
+        return self.get_full_auto_mode() and not self._paused()
+
+    def set_full_auto_mode(self, enabled: bool) -> dict[str, Any]:
+        flag = bool(enabled)
+        try:
+            self.daemon.db.set_daemon_meta(self.META_FULL_AUTO_MODE, "1" if flag else "0")
+        except Exception:
+            pass
+        self._notify_directive_ready()
+        return {"ok": True, "full_auto_mode": flag}
+
+    def _sync_boss_state(
+        self,
+        *,
+        collab_mode: str,
+        advisor_session_id: str = "",
+        ag_session_id: str = "",
+        workspace_path: str = "",
+    ) -> None:
+        try:
+            from daemon.boss_state import sync_boss_state
+
+            sync_boss_state(
+                self.daemon.config,
+                collab_mode=collab_mode,
+                advisor_session_id=advisor_session_id,
+                ag_session_id=ag_session_id,
+                workspace_path=workspace_path,
+            )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Helpers
@@ -437,10 +485,9 @@ class AdvisorLeadManager:
         if str(binding.get("active_writer") or "none").strip().lower() != "none":
             return False
         try:
-            store.update_binding(str(binding["binding_id"]), active_writer="antigravity")
+            return store.swap_writer(str(binding["binding_id"]), "none", "antigravity")
         except sqlite3.OperationalError:
             return False
-        return True
 
     def _desktop_writer_release(self, workspace_path: str, advisor_session_id: str = "") -> None:
         if not workspace_path:
@@ -450,9 +497,7 @@ class AdvisorLeadManager:
             binding = self._desktop_writer_binding(store, workspace_path, advisor_session_id)
             if binding is None:
                 return
-            if str(binding.get("active_writer") or "none").strip().lower() != "antigravity":
-                return
-            store.update_binding(str(binding["binding_id"]), active_writer="none")
+            store.swap_writer(str(binding["binding_id"]), "antigravity", "none")
         except sqlite3.OperationalError:
             return
 
@@ -501,11 +546,13 @@ class AdvisorLeadManager:
     ) -> dict[str, Any]:
         adv_sid = str((session or {}).get("advisor_session_id") or "") or None
         ws_id = workspace_id or (str((session or {}).get("workspace_id") or "") or None)
-        return self.store.lead_status_summary(
+        summary = self.store.lead_status_summary(
             advisor_session_id=adv_sid,
             workspace_id=ws_id,
             kill_switch=self._paused(),
         )
+        summary["full_auto_mode"] = self.get_full_auto_mode()
+        return summary
 
     # ------------------------------------------------------------------
     # Lead enter / exit / fork / reconcile
@@ -542,6 +589,12 @@ class AdvisorLeadManager:
                 allowed_session_ids=allowed,
                 hub_connected=True,
             )
+            self._sync_boss_state(
+                collab_mode="gemini_lead",
+                advisor_session_id=adv_sid,
+                ag_session_id=ag_sid,
+                workspace_path=str(resolved),
+            )
             return {
                 "hub_boss": True,
                 "hub_connected": True,
@@ -550,6 +603,7 @@ class AdvisorLeadManager:
                 "facts_pushed": bool(resp.get("factsPushed")),
                 "facts_id": resp.get("factsId"),
                 "scope_session_ids": _load_scope_ids(row),
+                "full_auto_mode": self.get_full_auto_mode(),
             }
 
     def exit_lead(
@@ -590,6 +644,12 @@ class AdvisorLeadManager:
                     "workspace_id": row.get("workspace_id") or None,
                 }
             self.store.mark_lead_exited(scope_advisor_ids)
+            self._sync_boss_state(
+                collab_mode="daily",
+                advisor_session_id=adv_sid,
+                ag_session_id=hub_ag_sid,
+                workspace_path=hub_ws,
+            )
             return {
                 "had_lead": True,
                 "hub_exit_ok": True,
@@ -687,6 +747,7 @@ class AdvisorLeadManager:
     # ------------------------------------------------------------------
     def confirm_directive(self, directive_id: str) -> dict[str, Any]:
         row = self.store.confirm_directive(directive_id, paused=self._paused())
+        self._notify_directive_ready()
         wake_ok, wake_info = self.wake_hub(str(row["directive_id"]), str(row["workspace_path"]))
         return {
             "ok": True,
@@ -715,7 +776,7 @@ class AdvisorLeadManager:
             }
         return True, {"ok": True, "woke": True}
 
-    def next_directive(self, workspace_path: str) -> dict[str, Any] | None:
+    def next_directive(self, workspace_path: str, wait_ms: int | None = None) -> dict[str, Any] | None:
         if self._paused():
             raise DirectiveError(
                 "WRITE_PAUSED",
@@ -729,7 +790,34 @@ class AdvisorLeadManager:
         allowed = self._active_scope_ids(ws_id)
         if not allowed:
             return None
-        return self.store.next_released(workspace_id=ws_id, allowed_ag_session_ids=allowed)
+        found = self.store.next_released(workspace_id=ws_id, allowed_ag_session_ids=allowed)
+        if found is not None or wait_ms is None:
+            return found
+        try:
+            wait_clamped = max(0, min(int(wait_ms), 25000))
+        except (TypeError, ValueError):
+            wait_clamped = 0
+        if wait_clamped <= 0:
+            return None
+        deadline = time.monotonic() + (wait_clamped / 1000.0)
+        with self._directive_cond:
+            while True:
+                if self._paused():
+                    raise DirectiveError(
+                        "WRITE_PAUSED",
+                        "WRITE_PAUSED: kill switch is active; directive release is paused",
+                        status_code=403,
+                    )
+                allowed = self._active_scope_ids(ws_id)
+                if not allowed:
+                    return None
+                found = self.store.next_released(workspace_id=ws_id, allowed_ag_session_ids=allowed)
+                if found is not None:
+                    return found
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._directive_cond.wait(timeout=min(remaining, 1.0))
 
     def claim_directive(self, directive_id: str, *, workspace_path: str | None = None) -> dict[str, Any]:
         if self._paused():
@@ -761,10 +849,11 @@ class AdvisorLeadManager:
             allowed_ag_session_ids=allowed,
             paused=False,
         )
-        self._desktop_writer_acquire(
+        if self._desktop_writer_acquire(
             str(claimed.get("workspace_path") or directive_workspace_path),
             str(claimed.get("advisor_session_id") or directive_advisor_session_id),
-        )
+        ):
+            self._writer_directives.add(str(directive_id))
         return {"ok": True, "directive": self.store.to_public_directive(claimed)}
 
     def report_directive(
@@ -784,11 +873,62 @@ class AdvisorLeadManager:
             summary=summary,
             modified_paths=modified_paths,
         )
-        if row is not None:
+        if row is not None and str(directive_id) in self._writer_directives:
+            self._writer_directives.discard(str(directive_id))
             self._desktop_writer_release(
                 str(row.get("workspace_path") or ""),
                 str(row.get("advisor_session_id") or ""),
             )
+        try:
+            adv_sid = str((row or {}).get("advisor_session_id") or "")
+            clean_summary = redact_secrets(str(summary or "")).strip()[:800]
+            clean_paths = [str(p) for p in (modified_paths or []) if str(p).strip()][:30]
+            full_auto = self.get_full_auto_mode()
+            auto_submit = bool(full_auto and not self._paused())
+            paths_line = f"\n变更文件：{', '.join(clean_paths)}" if clean_paths else ""
+            code_part = f" ({code})" if code else ""
+            report_prompt = (
+                f"[Antigravity 执行回执 | directive={directive_id} | status={status}{code_part}]\n"
+                f"{clean_summary or '执行已结束。'}{paths_line}\n"
+                f"请基于以上回执决定下一步（可继续 propose_ag_directive / lead_command_op / workspace_edit_op 或收尾）。"
+            )
+            publish = getattr(self.daemon, "_overlay_publish", None)
+            if callable(publish):
+                inbox_data = None
+                try:
+                    inbox_data = self.list_inbox(
+                        workspace_id=str((row or {}).get("workspace_id") or "") or None,
+                        advisor_session_id=adv_sid or None,
+                        limit=20,
+                    )
+                except Exception:
+                    inbox_data = None
+                publish(
+                    {
+                        "type": "directive_reported",
+                        "step": "directive_reported",
+                        "directive_id": str(directive_id),
+                        "advisor_session_id": adv_sid,
+                        "status": str(status),
+                        "code": str(code or ""),
+                        "summary": clean_summary,
+                        "modified_paths": clean_paths,
+                        "full_auto_mode": full_auto,
+                        "auto_submit": auto_submit,
+                        "report_prompt": report_prompt,
+                        "directive": result.get("directive"),
+                        **({"directives": inbox_data.get("directives", [])} if isinstance(inbox_data, dict) else {}),
+                        "advisor_lead": self.get_status(
+                            {"advisor_session_id": adv_sid, "workspace_id": (row or {}).get("workspace_id")}
+                            if adv_sid
+                            else None,
+                            workspace_id=str((row or {}).get("workspace_id") or "") or None,
+                        ),
+                    },
+                    target_session_id=adv_sid or None,
+                )
+        except Exception:
+            pass
         return {"ok": True, **result}
 
     def ingest_facts(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1172,6 +1312,18 @@ class AdvisorLeadManager:
                 kind=payload.get("kind") or "task_packet",
                 target_driver=payload.get("target_driver") or payload.get("targetDriver") or "api_agent",
             )
+            if self._full_auto_effective():
+                confirmed = self.confirm_directive(str(row["directive_id"]))
+                return {
+                    "ok": True,
+                    "pending_local_confirmation": False,
+                    "released": True,
+                    "auto_released": True,
+                    "wake_sent": confirmed.get("wake_sent"),
+                    "wake": confirmed.get("wake"),
+                    "directive": confirmed.get("directive"),
+                    "message": "Directive auto-released by local Full-Auto mode.",
+                }
             return {
                 "ok": True,
                 "pending_local_confirmation": True,

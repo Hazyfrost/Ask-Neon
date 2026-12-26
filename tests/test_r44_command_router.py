@@ -185,7 +185,7 @@ def test_t2_requires_local_confirmation(env):
             allowed_files=["a.py", "b.py", "c.py", "d.py"],
         )),
         _body(env, "apply_atomic_ticket", client_cmd_id="t2_cfg", **_t1_payload(
-            allowed_files=["config.json"],
+            allowed_files=["package.json"],
         )),
         _body(env, "start_deep_loop", client_cmd_id="t2_loop", root_goal="do work"),
     ]

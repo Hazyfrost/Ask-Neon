@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from daemon.path_policy import is_secret_dir
+
 
 DEFAULT_GEM_URL_PLACEHOLDER = "【粘贴你的固定 Gem 链接】"
 GEMINI_APP_PREFIX = "https://gemini.google.com/"
@@ -109,6 +111,9 @@ class AdvisorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     allowed_workspaces: list[str] = Field(min_length=1)
+    # Extra origins allowed to act as an Advisor UI; see daemon/origin_guard.py.
+    trusted_extension_ids: list[str] = Field(default_factory=list, max_length=16)
+    trusted_overlay_exe_dirs: list[str] = Field(default_factory=list, max_length=16)
     db_path: str = "~/.ag-advisor/advisor.sqlite3"
     local_port: int = Field(default=28799, ge=1, le=65535)
     remote_port: int = Field(default=28800, ge=1, le=65535)
@@ -508,10 +513,13 @@ class AdvisorConfig(BaseModel):
         for allowed in self.allowed_workspaces:
             allowed_norm = os.path.normcase(allowed)
             try:
-                if os.path.commonpath([resolved_norm, allowed_norm]) == allowed_norm:
-                    return resolved
+                if os.path.commonpath([resolved_norm, allowed_norm]) != allowed_norm:
+                    continue
             except ValueError:
                 continue
+            if is_secret_dir(os.path.relpath(resolved_norm, allowed_norm)):
+                raise WorkspaceNotAllowedError("repository metadata and credential directories are not workspaces")
+            return resolved
         raise WorkspaceNotAllowedError(f"workspace is not in allowed_workspaces: {resolved}")
 
     def workspace_id_for(self, workspace_path: str | os.PathLike[str]) -> str:

@@ -1224,26 +1224,13 @@ def _http_json(
 
 
 def _obtain_local_token(base_url: str, timeout: float = 2.0) -> str | None:
+    runtime = _load_runtime_json()
     try:
-        parsed = urlparse(base_url)
-    except Exception:
-        parsed = None
-    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed and parsed.scheme and parsed.netloc else "http://127.0.0.1:28799"
-    resp = _http_json(
-        base_url.rstrip("/") + "/overlay/handshake",
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Advisor-Overlay": "1",
-            "Origin": origin,
-        },
-        body=b"{}",
-        timeout=timeout,
-    )
-    payload = resp.get("payload")
-    if isinstance(payload, dict) and payload.get("ok") and payload.get("local_token"):
-        return str(payload["local_token"])
-    return None
+        if int(runtime["local_port"]) != (urlparse(base_url).port or 28799):
+            return None
+        return str(runtime["local_token"]) or None
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def _http_headers(token: str | None = None) -> dict[str, str]:

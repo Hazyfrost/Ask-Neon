@@ -53,6 +53,8 @@ TERMINAL_STATES: tuple[str, ...] = (
     HandoffState.DELIVERED_TO_AG.value,
 )
 
+SUBMIT_UNCONFIRMED_REASON = "submit_unconfirmed"
+
 
 def handoff_summary(row: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return a JSON-safe handoff view without the large package cache body."""
@@ -1273,17 +1275,25 @@ class AutoHandoffManager:
         max_attempts = max(1, int(row.get("max_attempts") or self._cfg_int("auto_handoff_max_retries", 3)))
         with self._lock:
             self._metrics["failures"] += 1
-        if attempts >= max_attempts:
+        # The prompt was sent but Gemini's page did not show it in time. It may
+        # well have arrived, and trying again would ask the question twice.
+        unconfirmed = code == "SUBMIT_UNCONFIRMED"
+        if unconfirmed or attempts >= max_attempts:
             updated = db.update_handoff(
                 handoff_id,
                 state=HandoffState.NEEDS_MANUAL,
                 dispatch_attempts=attempts,
-                reason="max_retries_exceeded",
+                reason=SUBMIT_UNCONFIRMED_REASON if unconfirmed else "max_retries_exceeded",
                 last_error=f"{code}: {error}"[:1000],
                 completed_at=utc_now_iso(),
             )
             self._emit(updated)
-            self._log(updated, "handoff retries exhausted; needs manual")
+            self._log(
+                updated,
+                "handoff submission unconfirmed; needs manual"
+                if unconfirmed
+                else "handoff retries exhausted; needs manual",
+            )
             return updated
         backoff_base = max(10, self._cfg_int("auto_handoff_retry_backoff_ms", 500))
         delay_ms = min(10000, backoff_base * (2 ** max(0, attempts - 1)))
@@ -1561,7 +1571,9 @@ class AutoHandoffManager:
         if not accepted:
             return row
         state = str(row.get("state") or "")
-        if state in (
+        # A verdict proves that an unconfirmed submission did arrive.
+        arrived = row.get("reason") == SUBMIT_UNCONFIRMED_REASON
+        if not arrived and state in (
             HandoffState.DELIVERED_TO_AG.value,
             HandoffState.SUPERSEDED.value,
             HandoffState.NEEDS_MANUAL.value,

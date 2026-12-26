@@ -205,6 +205,13 @@ from daemon.loop_store import LoopStore
 from daemon.loop_workspace import LoopWorkspace
 from daemon.memory_store import MemoryNotFoundError, MemoryStore, MemoryValidationError
 from daemon.model_policy import build_model_policy
+from daemon.origin_guard import (
+    SURFACE_BRIDGE,
+    SURFACE_CONSOLE,
+    SURFACE_OVERLAY,
+    UI_SURFACES,
+    origin_guard_for,
+)
 from daemon.overlay_hub import OverlayHub, now_iso as overlay_now_iso
 from daemon import panel_console
 from daemon.project_context import (
@@ -230,6 +237,7 @@ from daemon.turn_scheduler import (
     session_identity,
     validate_bridge_tuple,
 )
+from daemon.path_policy import is_secret_path
 from daemon.perf_trace import PerfTracer
 from daemon.workspace_diff import collect_redacted_workdir_diff
 from daemon.redactor import (
@@ -388,7 +396,7 @@ def _is_sensitive_data_path(rel_path: str) -> bool:
     parts = [part.lower() for part in rel_path.replace("\\", "/").strip("/").split("/") if part]
     if not parts:
         return True
-    if any(part in _DATA_REQUEST_SENSITIVE_DIR_PARTS for part in parts):
+    if is_secret_path(rel_path) or any(part in _DATA_REQUEST_SENSITIVE_DIR_PARTS for part in parts):
         return True
     base = parts[-1]
     if base in _DATA_REQUEST_SENSITIVE_BASENAMES:
@@ -1608,8 +1616,7 @@ class AdvisorDaemon:
             return self._active_session_id
 
     def _latest_journal_seq(self) -> int:
-        rows = self.db.list_events(boot_id=self.boot_id, after_seq=0, limit=10000)
-        return int(rows[-1]["seq"]) if rows else 0
+        return self.db.latest_event_seq(self.boot_id)
 
     def _advisor_lead_status_for(
         self,
@@ -7504,8 +7511,33 @@ class AdvisorDaemon:
                     workspace_strategy=payload.get("workspace_strategy"),
                     client_action_id=payload.get("client_action_id"),
                 )
-            elif action in ("list_directives", "get_advisor_lead", "confirm_directive", "reject_directive"):
-                if action in ("list_directives", "get_advisor_lead"):
+            elif action in ("list_directives", "get_advisor_lead", "confirm_directive", "reject_directive", "set_full_auto_mode"):
+                if action == "set_full_auto_mode":
+                    enabled = bool(payload.get("enabled"))
+                    self.advisor_lead.set_full_auto_mode(enabled)
+                    inbox = self.advisor_lead.list_inbox(
+                        workspace_id=session.get("workspace_id"),
+                        advisor_session_id=str(sid),
+                        limit=20,
+                    )
+                    lead_st = self._advisor_lead_status_for(session)
+                    self._overlay_publish(
+                        {
+                            "type": "advisor_lead_updated",
+                            "step": "advisor_lead_updated",
+                            "advisor_session_id": str(sid),
+                            "advisor_lead": lead_st,
+                            "directives": inbox.get("directives", []),
+                        },
+                        target_session_id=str(sid),
+                    )
+                    res = {
+                        "ok": True,
+                        "full_auto_mode": enabled,
+                        "directives": inbox.get("directives", []),
+                        "advisor_lead": lead_st,
+                    }
+                elif action in ("list_directives", "get_advisor_lead"):
                     inbox = self.advisor_lead.list_inbox(
                         workspace_id=session.get("workspace_id"),
                         advisor_session_id=str(sid),
@@ -13286,6 +13318,24 @@ class AdvisorDaemon:
                 except Exception:
                     pass
 
+    def _reconcile_leftover_tunnels(self) -> None:
+        reconcile = getattr(self.tunnel_manager, "reconcile_leftovers", None)
+        if not callable(reconcile):
+            return
+        self.tunnel_manager.status()  # so that status() can answer while this runs
+
+        def run() -> None:
+            try:
+                status = reconcile()
+                if status.get("running"):
+                    self._audit_auth("tunnel_adopted", {"provider": status.get("provider")})
+                    self._on_tunnel_auto_state(status)
+            except Exception:
+                logging.getLogger("advisor.daemon").exception("could not check for leftover tunnels")
+
+        # The provider's CLI can take seconds; startup must not wait for it.
+        threading.Thread(target=run, name="advisor-tunnel-reconcile", daemon=True).start()
+
     def _start_tunnel_idle_watcher(self) -> None:
         timeout_minutes = int(getattr(self.config, "tunnel_idle_timeout_minutes", 0) or 0)
         if timeout_minutes <= 0:
@@ -13510,6 +13560,12 @@ class AdvisorDaemon:
                     )
                 self.recover_hanging_tasks()
                 try:
+                    from daemon.desktop_store import DesktopStore
+
+                    DesktopStore(self.db).release_stale_writers()
+                except Exception:
+                    logging.getLogger("advisor.daemon").exception("could not free stale writers")
+                try:
                     self.auto_handoff.recover_pending()
                 except Exception:
                     pass
@@ -13523,6 +13579,7 @@ class AdvisorDaemon:
                     pass
                 self._start_ttl_cleanup_thread()
                 self._start_tunnel_idle_watcher()
+                self._reconcile_leftover_tunnels()
                 try:
                     from daemon.patch_watcher import OverlayPatchWatcher
 
@@ -16498,6 +16555,21 @@ class AdvisorDaemon:
         except ProjectContextError as exc:
             raise ApiError(400, exc.code, exc.message) from exc
 
+        task_key = {
+            "workspace_id": workspace_id,
+            "ag_session_id": ag_session_id,
+            "execution_id": execution_id,
+            "event_id": event_id,
+        }
+        # git can take seconds on a large repository, and everything else in the
+        # daemon needs op_lock, so take the snapshot before the lock.
+        snapshot = None
+        if self.db.get_task_by_unique(**task_key) is None:
+            try:
+                snapshot = self.snapshot_manager.capture_snapshot(resolved)
+            except Exception as exc:
+                raise ApiError(422, "SNAPSHOT_FAILED", str(exc)) from exc
+
         with self.op_lock:
             try:
                 session = self.fork_engine.ensure_session(resolved, ag_session_id)
@@ -16506,12 +16578,7 @@ class AdvisorDaemon:
             except WorkspaceNotAllowedError as exc:
                 raise ApiError(403, "WORKSPACE_NOT_ALLOWED", str(exc)) from exc
 
-            existing = self.db.get_task_by_unique(
-                workspace_id=workspace_id,
-                ag_session_id=ag_session_id,
-                execution_id=execution_id,
-                event_id=event_id,
-            )
+            existing = self.db.get_task_by_unique(**task_key)
             if existing is not None:
                 cached_doc = None
                 if existing.get("review_state") == ReviewState.READY.value and existing.get("verdict") in (
@@ -16541,10 +16608,6 @@ class AdvisorDaemon:
             session = self.db.get_session(session["advisor_session_id"]) or session
             existing_tasks = self.db.list_tasks(advisor_session_id=session["advisor_session_id"], limit=1000)
 
-            try:
-                snapshot = self.snapshot_manager.capture_snapshot(resolved)
-            except Exception as exc:
-                raise ApiError(422, "SNAPSHOT_FAILED", str(exc)) from exc
             try:
                 memories = self.memory_store.list(workspace_id, active_only=True)
                 package = self.git_context.build(
@@ -17782,6 +17845,26 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
             },
         )
 
+    # Decisions that only the person at the screen may take. The Bearer token is
+    # not enough: the stdio MCP bridge holds it too, on behalf of the model.
+    _UI_ONLY_ROUTES = re.compile(
+        r"/api/(?:desktop/approvals/[^/]+/decide"
+        r"|desktop/bindings(?:/[^/]+/(?:takeover|release|t1-grant|handshake))?"
+        r"|lead/(?:resume|handback)|lead/commands/[^/]+/confirm"
+        r"|harness/turbo/grant)"
+    )
+
+    def _ui_surface_required() -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "ok": False,
+                "error": "UI_SURFACE_REQUIRED",
+                "error_code": "UI_SURFACE_REQUIRED",
+                "message": "this decision must be made in the Advisor overlay or local console",
+            },
+        )
+
     @app.middleware("http")
     async def local_security_middleware(request: Request, call_next):
         host_header = request.headers.get("host")
@@ -17795,18 +17878,18 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                 },
             )
         path = request.url.path
+        cors_headers: dict[str, str] = {}
         if path == "/api" or path.startswith("/api/"):
-            origin = request.headers.get("origin")
-            if origin is not None and str(origin).strip():
-                origin_value = str(origin).strip()
-                console_origin = f"http://127.0.0.1:{int(daemon.config.local_port)}"
-                origin_ok = origin_value == console_origin
-                if not origin_ok and path == "/api/shell/workdir_diff":
+            origin = str(request.headers.get("origin") or "").strip()
+            surface: str | None = None
+            if origin:
+                surface = await asyncio.to_thread(origin_guard_for(daemon).classify, origin)
+                origin_ok = surface == SURFACE_CONSOLE
+                if surface == SURFACE_OVERLAY:
+                    origin_ok = path.startswith("/api/desktop/") or path == "/api/shell/workdir_diff"
+                elif surface == SURFACE_BRIDGE:
                     # Browser-extension bridge keeps using its own origin for workdir diff only.
-                    origin_ok = origin_value.startswith("chrome-extension://") or origin_value in (
-                        "vscode-file://vscode-app",
-                        "vscode-file://vscode-app/",
-                    )
+                    origin_ok = path == "/api/shell/workdir_diff"
                 if not origin_ok:
                     return JSONResponse(
                         status_code=403,
@@ -17816,6 +17899,17 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                             "message": "Origin is not allowed for local admin API",
                         },
                     )
+                if surface != SURFACE_CONSOLE:
+                    cors_headers = _overlay_cors_headers(origin)
+                    if request.method == "OPTIONS":
+                        return Response(status_code=204, headers=cors_headers)
+            request.state.ui_surface = surface
+            if (
+                request.method == "POST"
+                and surface not in UI_SURFACES
+                and _UI_ONLY_ROUTES.fullmatch(path)
+            ):
+                return _ui_surface_required()
             if not daemon.local_auth.verify_bearer_header(request.headers.get("authorization")):
                 return JSONResponse(
                     status_code=401,
@@ -17824,13 +17918,16 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                         "error": "UNAUTHORIZED",
                         "message": "missing or invalid local Bearer token",
                     },
-                    headers={"WWW-Authenticate": "Bearer"},
+                    headers={"WWW-Authenticate": "Bearer", **cors_headers},
                 )
         tracer = getattr(daemon, "perf_tracer", None)
         if not bool(tracer is not None and getattr(tracer, "enabled", False)):
-            return await call_next(request)
+            response = await call_next(request)
+            response.headers.update(cors_headers)
+            return response
         started = time.perf_counter()
         response = await call_next(request)
+        response.headers.update(cors_headers)
         try:
             tracer.record(
                 "http",
@@ -17845,31 +17942,14 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     overlay_dir = Path(__file__).resolve().parent / "static" / "overlay"
 
     def _overlay_origin_allowed(origin: str | None) -> bool:
-        if not isinstance(origin, str) or not origin.strip():
-            return False
-        value = origin.strip()
-        if value in ("vscode-file://vscode-app", "vscode-file://vscode-app/"):
-            return True
-        if value.startswith("chrome-extension://"):
-            return True
-        try:
-            parsed = urlparse(value)
-        except Exception:
-            return False
-        if parsed.scheme in ("http", "https") and parsed.hostname in (
-            "127.0.0.1",
-            "localhost",
-            "::1",
-        ):
-            return True
-        return False
+        return origin_guard_for(daemon).classify(origin) is not None
 
     def _overlay_cors_headers(origin: str) -> dict[str, str]:
         return {
             "Access-Control-Allow-Origin": origin,
             "Vary": "Origin",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, X-Advisor-Overlay, X-Advisor-Bridge",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Advisor-Overlay, X-Advisor-Bridge",
             "Access-Control-Max-Age": "600",
             "Cache-Control": "no-store",
         }
@@ -17899,7 +17979,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.options("/overlay/handshake")
     async def overlay_handshake_options(request: Request) -> Response:
         origin = request.headers.get("origin")
-        if not _overlay_origin_allowed(origin):
+        if not await asyncio.to_thread(_overlay_origin_allowed, origin):
             return JSONResponse(
                 status_code=403,
                 content={
@@ -17914,7 +17994,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/overlay/handshake")
     async def overlay_handshake(request: Request) -> Response:
         origin = request.headers.get("origin")
-        if not _overlay_origin_allowed(origin):
+        if not await asyncio.to_thread(_overlay_origin_allowed, origin):
             return JSONResponse(
                 status_code=403,
                 content={
@@ -18094,10 +18174,12 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         return {"ok": True, "paused_writes": daemon.kill_switch.is_paused()}
 
     @app.post("/api/paused-writes")
-    def api_set_paused(body: PausedBody) -> dict[str, Any]:
+    def api_set_paused(body: PausedBody, request: Request) -> Any:
         value = body.paused if body.paused is not None else body.paused_writes
         if value is None:
             raise ApiError(400, "INVALID_REQUEST", "paused or paused_writes is required")
+        if not value and getattr(request.state, "ui_surface", None) not in UI_SURFACES:
+            return _ui_surface_required()
         paused = daemon.set_paused_writes(bool(value))
         return {"ok": True, "paused_writes": paused}
 
@@ -18889,7 +18971,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.get("/api/v1/directives/next")
     def api_directives_next(workspace_path: str = "", wait_ms: int | None = None) -> Any:
         row = _directive_http(
-            lambda: daemon.advisor_lead.next_directive(workspace_path)
+            lambda: daemon.advisor_lead.next_directive(workspace_path, wait_ms=wait_ms)
         )
         if row is None:
             return Response(status_code=204)
@@ -18960,6 +19042,24 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                 modified_paths=body.modifiedPaths,
             )
         )
+
+    @app.post("/api/v1/lead/full-auto")
+    def api_lead_full_auto(body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(status_code=400, detail={"ok": False, "code": "INVALID_REQUEST", "message": "enabled (boolean) is required"})
+        res = daemon.advisor_lead.set_full_auto_mode(bool(body["enabled"]))
+        lead_st = daemon._advisor_lead_status_for(None)
+        try:
+            daemon._overlay_publish(
+                {
+                    "type": "advisor_lead_updated",
+                    "step": "advisor_lead_updated",
+                    "advisor_lead": lead_st,
+                }
+            )
+        except Exception:
+            pass
+        return {**res, "advisor_lead": lead_st}
 
     @app.post("/api/v1/directives/{directive_id}/confirm")
     def api_directives_confirm(directive_id: str) -> dict[str, Any]:
@@ -19213,7 +19313,15 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         return _lead_call({**(body or {}), "action": "stop"}, local_ui=True)
 
     @app.post("/api/lead/control")
-    def api_lead_control(body: dict[str, Any]) -> Any:
+    def api_lead_control(body: dict[str, Any], request: Request) -> Any:
+        requested = {
+            str(body.get(key) or "").strip().lower().removeprefix("lead_")
+            for key in ("action", "control_action", "op")
+        }
+        if requested & {"confirm", "resume", "handback"} and (
+            getattr(request.state, "ui_surface", None) not in UI_SURFACES
+        ):
+            return _ui_surface_required()
         return _lead_call({**body, "action": body.get("action") or "control"}, local_ui=True)
 
     @app.post("/api/mcp/lead_command_op")
@@ -19560,7 +19668,8 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         except Exception as exc:
             raise ApiError(400, "INVALID_HOOK_PAYLOAD", f"invalid JSON payload: {exc}") from exc
         try:
-            return daemon.hook_filter.handle_event(payload)
+            # Takes op_lock; on the event loop it would stall every other request.
+            return await asyncio.to_thread(daemon.hook_filter.handle_event, payload)
         except HookFilterError as exc:
             raise ApiError(exc.status_code, exc.code, exc.message) from exc
 
@@ -19575,7 +19684,14 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                 pass
             return
         role = (websocket.query_params.get("role") or "legacy").strip().lower()
-        if role not in ("legacy", "ag_overlay", "pwa_bridge"):
+        ws_origin = (websocket.headers.get("origin") or "").strip()
+        origin_ok = True
+        if ws_origin:  # native clients send none; browsers always do
+            ws_surface = await asyncio.to_thread(origin_guard_for(daemon).classify, ws_origin)
+            origin_ok = (
+                ws_surface == SURFACE_BRIDGE if role == "pwa_bridge" else ws_surface in UI_SURFACES
+            )
+        if not origin_ok or role not in ("legacy", "ag_overlay", "pwa_bridge"):
             try:
                 await websocket.accept()
                 await websocket.close(code=4001)

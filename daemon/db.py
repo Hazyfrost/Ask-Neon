@@ -2167,6 +2167,13 @@ class Database:
             (bid, after, limit_val),
         )
 
+    def latest_event_seq(self, boot_id: str) -> int:
+        row = self._fetchone(
+            "SELECT MAX(seq) AS seq FROM event_journal WHERE boot_id = ?",
+            (_require_nonempty_str(boot_id, "boot_id"),),
+        )
+        return int(row["seq"] or 0) if row is not None else 0
+
     # ------------------------------------------------------------------
     # R16: daemon metadata, persisted session messages, durable turn queue
     # ------------------------------------------------------------------

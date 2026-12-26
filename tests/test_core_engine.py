@@ -393,7 +393,7 @@ def test_frozen_contracts_enums_and_models():
 def test_config_example_and_loader_errors(tmp_path: Path):
     example = load_config(PROJECT_ROOT / "config.example.json")
     assert example.allowed_workspaces == [
-        normalize_workspace_path("C:/Users/YourName/Projects/your-app")
+        normalize_workspace_path("~/Projects/your-app")
     ]
     assert example.local_port == 28799
     assert example.remote_port == 28800

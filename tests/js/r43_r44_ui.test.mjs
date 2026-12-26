@@ -337,14 +337,16 @@ test("ui: r43 r44 source markers present", () => {
     "r44-memory-body",
     "btn-r44-refresh",
     "btn-r44-pause",
-    "btn-r44-resume",
     "btn-r44-takeover",
-    "btn-r44-handback",
     "btn-r44-stop",
     "btn-r44-memory-refresh",
     "advisor_lead_command",
   ]) {
     assert.ok(html.includes(marker), `advisor_app.html missing ${marker}`);
+  }
+  // The panel calls tools the model can call too, so it must not offer these.
+  for (const decision of ["lead_confirm", "lead_resume", "lead_handback", "user_confirmed: true"]) {
+    assert.ok(!html.includes(decision), `advisor_app.html still offers ${decision}`);
   }
 
   const serverPy = fs.readFileSync(path.join(root, "mcp_bridge/server.py"), "utf8");

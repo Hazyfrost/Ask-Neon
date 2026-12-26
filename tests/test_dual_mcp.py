@@ -1002,7 +1002,7 @@ def test_streamable_http_six_tools_review_workflow(tmp_path: Path):
         access_token = flow["access_token"]
 
         tool_names = mcp_list_tools(rd, access_token)
-        assert len(tool_names) == 20
+        assert len(tool_names) == len(REMOTE_TOOL_NAMES)
         assert set(tool_names) == set(REMOTE_TOOL_NAMES)
 
         push = local_push(rd)
@@ -1667,7 +1667,9 @@ def test_kill_switch_blocks_remote_writes_and_allows_reads(tmp_path: Path):
         assert inbox["inbox"][0]["task_id"] == task_id
 
         # Unpause via alternate accepted body field; writes resume.
-        unpaused = api_post(rd, "/api/paused-writes", {"paused_writes": False})
+        console = {"Origin": rd.local_url}
+        assert api_post(rd, "/api/paused-writes", {"paused_writes": False}).status_code == 403
+        unpaused = api_post(rd, "/api/paused-writes", {"paused_writes": False}, headers=console)
         assert unpaused.status_code == 200
         assert unpaused.json() == {"ok": True, "paused_writes": False}
         assert json.loads(rd.config_path.read_text(encoding="utf-8"))["paused_writes"] is False
@@ -2412,7 +2414,7 @@ def test_tunnel_manager_port_guards_and_fake_providers():
     assert any("funnel --bg" in call for call in flattened_calls)
     stopped = tailscale_tm.stop()
     assert stopped["running"] is False
-    assert tailscale_calls[-1][1:] == ["funnel", "off"]
+    assert ["funnel", "off"] in [call[1:] for call in tailscale_calls]
 
     # Fake cloudflared provider: reports trycloudflare URL and stops cleanly.
     class FakeProcess:
@@ -3054,7 +3056,9 @@ def test_admin_console_endpoints_workspaces_tunnel_logs_and_bind(tmp_path: Path)
         pause_on = api_post(rd, "/api/paused-writes", {"paused": True})
         assert pause_on.status_code == 200 and pause_on.json()["paused_writes"] is True
         assert json.loads(rd.config_path.read_text(encoding="utf-8"))["paused_writes"] is True
-        pause_off = api_post(rd, "/api/paused-writes", {"paused_writes": False})
+        pause_off = api_post(
+            rd, "/api/paused-writes", {"paused_writes": False}, headers={"Origin": rd.local_url}
+        )
         assert pause_off.status_code == 200 and pause_off.json()["paused_writes"] is False
 
         # Workspace whitelist add/list/duplicate/remove/last-guard + config persistence.

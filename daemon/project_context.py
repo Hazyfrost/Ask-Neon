@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from daemon.config import is_path_within
+from daemon.path_policy import is_secret_path
 from daemon.redactor import redact_secrets, redact_value, wrap_untrusted_data
 from daemon.snapshot_manager import (
     BINARY_EXTENSIONS,
@@ -1283,7 +1284,7 @@ def is_sensitive_workspace_path(rel_path: str) -> bool:
     parts = [part for part in rel.split("/") if part]
     if not parts:
         return False
-    if any(part in SENSITIVE_DIR_NAMES for part in parts):
+    if is_secret_path(rel) or any(part in SENSITIVE_DIR_NAMES for part in parts):
         return True
     base = parts[-1]
     if base in SENSITIVE_BASENAMES or base.startswith(".env"):

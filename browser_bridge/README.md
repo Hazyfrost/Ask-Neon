@@ -57,7 +57,7 @@ PWA Shell 在 Gemini 页面内注入 **closed shadow DOM** 宿主 `#ag-advisor-s
 4. 用同一浏览器（建议使用专门的 Gemini PWA 窗口/Profile）打开 <https://gemini.google.com/app> 并登录。
 5. 点击工具栏中的扩展图标可查看连接状态、当前会话与最近错误；无需手动输入 token。
 
-> 扩展通过 `chrome-extension://` Origin 访问 `http://127.0.0.1:28799/overlay/handshake`，Daemon 只对本机回环地址与允许的 Origin 返回 token。请勿把 28799 暴露到局域网/公网。不改变 Gemini 登录方式，也不引入任何 Gemini API Key。
+> 扩展在 `manifest.json` 中通过固定公钥锁定扩展 ID（`fhpohfmfookedjmjobodjgbcjbphccmo`，可通过 `config.json` 的 `trusted_extension_ids` 追加自定义 ID），通过 `chrome-extension://<id>` Origin 访问 `http://127.0.0.1:28799/overlay/handshake`。Daemon 只对本机回环地址与已验证的 Origin 返回 token（更新到 v1.0.1 后需在 `chrome://extensions` 移除并重新加载一次扩展）。请勿把 28799 暴露到局域网/公网。不改变 Gemini 登录方式，也不引入任何 Gemini API Key。
 
 ## 更新与排障
 

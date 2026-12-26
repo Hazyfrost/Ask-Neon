@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -13,6 +14,11 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from daemon.db import utc_now_iso
+
+
+# Newest copies that stay regardless of age.
+DIRECT_EDIT_KEEP = 50
+MIGRATION_BACKUP_KEEP = 3
 
 
 class LoopGCError(RuntimeError):
@@ -286,6 +292,71 @@ class LoopGC:
             )
         return candidates
 
+    def _collect_direct_edit_candidates(
+        self, *, cutoff: datetime, skipped: dict[str, int]
+    ) -> list[dict[str, Any]]:
+        """Rollback copies of old desktop edits (R45)."""
+
+        root = self.savepoint_root / "direct_edits"
+        if not root.is_dir():
+            return []
+        entries = []
+        for entry in root.iterdir():
+            manifest = entry / "manifest.json"
+            if entry.is_symlink() or not manifest.is_file():
+                continue
+            entries.append((datetime.fromtimestamp(manifest.stat().st_mtime, timezone.utc), entry))
+        entries.sort(key=lambda item: item[0], reverse=True)
+        candidates = []
+        for rank, (modified, entry) in enumerate(entries):
+            if rank < DIRECT_EDIT_KEEP or modified >= cutoff:
+                skipped["direct_edit_kept"] = skipped.get("direct_edit_kept", 0) + 1
+                continue
+            candidates.append(
+                {
+                    "kind": "direct_edit",
+                    "id": entry.name,
+                    "path": str(entry),
+                    "bytes": sum(f.stat().st_size for f in entry.rglob("*") if f.is_file()),
+                    "modified_at": modified.isoformat(),
+                }
+            )
+        return candidates
+
+    def _collect_migration_backup_candidates(
+        self, *, cutoff: datetime, skipped: dict[str, int]
+    ) -> list[dict[str, Any]]:
+        """Database copies that were taken before old schema upgrades."""
+
+        db_path = getattr(getattr(self.store, "db", None), "db_path", None)
+        if db_path is None:
+            return []
+        db_path = Path(db_path)
+        entries = sorted(
+            (
+                (datetime.fromtimestamp(entry.stat().st_mtime, timezone.utc), entry)
+                for entry in db_path.parent.glob(f"{glob.escape(db_path.name)}.pre-migration-*.bak")
+                if entry.is_file() and not entry.is_symlink()
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        candidates = []
+        for rank, (modified, entry) in enumerate(entries):
+            if rank < MIGRATION_BACKUP_KEEP or modified >= cutoff:
+                skipped["migration_backup_kept"] = skipped.get("migration_backup_kept", 0) + 1
+                continue
+            candidates.append(
+                {
+                    "kind": "migration_backup",
+                    "id": entry.name,
+                    "path": str(entry),
+                    "bytes": entry.stat().st_size,
+                    "modified_at": modified.isoformat(),
+                }
+            )
+        return candidates
+
     def _collect_context_archive_candidates(
         self,
         *,
@@ -450,6 +521,8 @@ class LoopGC:
             )
             candidates = (
                 shadow_candidates + savepoint_candidates + archive_candidates + memory_candidates
+                + self._collect_direct_edit_candidates(cutoff=cutoff, skipped=skipped)
+                + self._collect_migration_backup_candidates(cutoff=cutoff, skipped=skipped)
             )
             public_candidates = [
                 {k: v for k, v in c.items() if k != "record"} for c in candidates
@@ -479,7 +552,7 @@ class LoopGC:
                                     (archive_id,),
                                 )
                                 removed = bool(changed_rows) or removed
-                        elif cand["kind"] == "memory_archive":
+                        elif cand["kind"] in ("memory_archive", "migration_backup"):
                             raw_path = str(cand.get("path") or "")
                             removed = False
                             if raw_path:

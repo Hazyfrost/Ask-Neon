@@ -3279,6 +3279,7 @@ function OverlayApp() {
   const [advisorLead, setAdvisorLead] = useState(null);
   const [advisorDirectives, setAdvisorDirectives] = useState([]);
   const [advisorDirectiveBusy, setAdvisorDirectiveBusy] = useState("");
+  const [geminiLeadLastReportPrompt, setGeminiLeadLastReportPrompt] = useState("");
   const [desktopApprovals, setDesktopApprovals] = useState([]);
   const [desktopBindings, setDesktopBindings] = useState([]);
   const [desktopApprovalBusy, setDesktopApprovalBusy] = useState("");
@@ -4069,6 +4070,33 @@ function OverlayApp() {
         }
         return;
       }
+      if (type === "advisor_lead_updated" || type === "directive_reported") {
+        if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
+          setAdvisorLead(msg.advisor_lead);
+        }
+        if (Array.isArray(msg.directives)) {
+          setAdvisorDirectives(msg.directives);
+        }
+        if (type === "directive_reported") {
+          const promptText = String(msg.report_prompt || "").trim();
+          if (promptText) setGeminiLeadLastReportPrompt(promptText);
+          if (msg.auto_submit === true && promptText) {
+            const cur = boundSessionRef.current || sessionRef.current || {};
+            send({
+              type: "user_send_to_gemini",
+              text: promptText,
+              request_id: makeRequestId("dirrep"),
+              advisor_session_id: msg.advisor_session_id || cur.advisor_session_id,
+              ag_session_id: cur.ag_session_id,
+              session_nonce: cur.session_nonce || undefined,
+            });
+            showToast("全自动模式：已将执行回执自动发回 Web Gemini");
+          } else {
+            showToast("执行回执已到达，可点击「发回 Gemini」继续");
+          }
+        }
+        return;
+      }
       if (
         type === "loop_state_changed" ||
         type === "loop_order_staged" ||
@@ -4796,6 +4824,7 @@ function OverlayApp() {
             set_policy: "已切换半自动策略",
             confirm_directive: "已在本地确认放行指令",
             reject_directive: "已在本地拒绝指令",
+            set_full_auto_mode: "已切换全自动授权模式",
             set_auto_policy: "已更新半自动策略（本地二次确认）",
             get_metrics: "已刷新阶段指标",
             get_events: "已刷新时间线事件",
@@ -8480,6 +8509,20 @@ function OverlayApp() {
                 <span className="collab-bar-spacer" />
                 <button
                   type="button"
+                  className={`r24-btn r28-btn r32-compact-btn ${advisorLead?.full_auto_mode ? "r24-btn-danger" : ""}`}
+                  data-gemini-lead-full-auto="true"
+                  data-full-auto-enabled={advisorLead?.full_auto_mode ? "true" : "false"}
+                  onClick={() =>
+                    sendLoopCommand("set_full_auto_mode", {
+                      enabled: !Boolean(advisorLead?.full_auto_mode),
+                    })
+                  }
+                  title="默认需要人工确认放行；开启全自动模式后，在 Kill Switch 未激活时将免本地授权自动放行指令与回执回传"
+                >
+                  {advisorLead?.full_auto_mode ? "全自动（免授权）" : "人工确认（默认）"}
+                </button>
+                <button
+                  type="button"
                   className="r24-btn r28-btn r32-compact-btn"
                   data-gemini-lead-refresh="true"
                   onClick={() => sendLoopCommand("get_advisor_lead")}
@@ -8490,8 +8533,24 @@ function OverlayApp() {
               </div>
               {geminiLeadLatestReport && (
                 <div className="r32-gemini-lead-report" data-gemini-lead-last-report="true">
-                  最近汇报：{String(geminiLeadLatestReport.summary || geminiLeadLatestReport.status || "已更新")}
-                  {geminiLeadLatestReport.code ? `（${geminiLeadLatestReport.code}）` : ""}
+                  <span>
+                    最近汇报：{String(geminiLeadLatestReport.summary || geminiLeadLatestReport.status || "已更新")}
+                    {geminiLeadLatestReport.code ? `（${geminiLeadLatestReport.code}）` : ""}
+                  </span>
+                  {geminiLeadLastReportPrompt && (
+                    <button
+                      type="button"
+                      className="r24-btn r28-btn r32-compact-btn"
+                      data-gemini-lead-send-report="true"
+                      style={{ marginLeft: 8 }}
+                      onClick={() => {
+                        submitComposer(geminiLeadLastReportPrompt, "gemini");
+                        setGeminiLeadLastReportPrompt("");
+                      }}
+                    >
+                      发回 Gemini
+                    </button>
+                  )}
                 </div>
               )}
               <div className="r32-gemini-lead-list">

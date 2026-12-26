@@ -1263,9 +1263,10 @@ def advisor_memory_doc(
     title="Gemini Advisor Lead Control",
     description=(
         "Local L1 panel control for R44 Gemini-lead commands and R43 memory browsing: "
-        "action=lead_status|lead_commands|lead_pause|lead_resume|lead_takeover|lead_handback|lead_stop|"
-        "lead_confirm|lead_reject|lead_memory_index|lead_memory_list|lead_memory_read. "
-        "Local panel only; writes are blocked by Kill Switch."
+        "action=lead_status|lead_commands|lead_pause|lead_takeover|lead_stop|lead_reject|"
+        "lead_memory_index|lead_memory_list|lead_memory_read. "
+        "Confirming a command, resuming and handing control back are decisions for the user and "
+        "are only available in the Advisor overlay."
     ),
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -1283,7 +1284,6 @@ def advisor_lead_command(
     doc_id: str | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
-    user_confirmed: bool | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "action": action,
@@ -1295,8 +1295,6 @@ def advisor_lead_command(
         "start_line": start_line,
         "end_line": end_line,
     }
-    if user_confirmed is True:
-        payload["user_confirmed"] = True
     clean = {key: value for key, value in payload.items() if value is not None}
     return _strip_app_secrets(_safe_call_path("/api/lead/control", clean))
 

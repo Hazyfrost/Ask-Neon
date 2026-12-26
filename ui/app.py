@@ -80,6 +80,8 @@ def local_api_request(
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
         "Connection": "close",
+        # The orb is a UI surface: decisions made in it count as the user's.
+        "Origin": f"http://127.0.0.1:{port}",
     }
     if isinstance(extra_headers, dict):
         for key, value in extra_headers.items():

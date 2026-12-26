@@ -30,6 +30,12 @@ test("BOSS strict hook blocks main-agent implementation tools", () => {
   }
 });
 
+test("BOSS strict hook reads Antigravity's nested toolCall", () => {
+  const call = (name) => ({ event: "PreToolUse", toolCall: { name, args: {} } });
+  assert.equal(evaluateHookPayload(call("edit_file"), ACTIVE_STATE).allowed, false);
+  assert.equal(evaluateHookPayload(call("read_file"), ACTIVE_STATE).allowed, true);
+});
+
 test("BOSS strict hook allows read, reporting, scheduling and dispatch tools", () => {
   for (const tool of [
     "read_file",

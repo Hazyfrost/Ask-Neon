@@ -10,11 +10,14 @@ import os
 import re
 import stat as stat_mod
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
+from daemon.path_policy import is_ambiguous_path, is_forbidden_write, is_secret_path, policy_views
+from daemon.proc_utils import hidden_subprocess_kwargs
 from daemon.redactor import redact_secrets, wrap_untrusted_data
 
 
@@ -34,25 +37,15 @@ EXCLUDED_DIRS = {
     ".git", "node_modules", "dist", ".venv", "__pycache__", ".next",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage",
 }
-SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".git"}
-SENSITIVE_BASENAMES = {
-    ".env", "runtime.json", "credentials.json", ".npmrc", ".pypirc",
-    "id_rsa", "id_ed25519", "id_dsa",
-}
+# On top of path_policy: databases and binaries are never useful as text, and
+# this surface also hides source files named after secrets.
 SENSITIVE_GLOBS = (
-    ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.p8", "*.db",
-    "*.sqlite", "*.sqlite3", "*.asar", "*.exe", "*.dll", "*.so",
-    "*.dylib", "*secret*", "*credential*", "id_rsa*", "id_ed25519*",
+    "*.db", "*.sqlite", "*.sqlite3", "*.asar", "*.exe", "*.dll", "*.so",
+    "*.dylib", "*secret*", "*credential*",
 )
-FORBIDDEN_WRITE_PREFIXES = (
-    "daemon/redactor.py",
-    "daemon/remote_auth.py",
-    "daemon/verdict_validator.py",
-    "daemon/migrations/",
-    "hooks/",
-    "config.json",
-    "config.example.json",
-)
+
+
+REGEX_SEARCH_TIMEOUT_S = 5.0
 
 
 def _sha256(data: bytes) -> str:
@@ -71,28 +64,8 @@ def _is_link_or_junction(path: Path) -> bool:
 
 
 def _is_sensitive_rel(normalized: str) -> bool:
-    parts = [p.lower() for p in normalized.split("/") if p]
-    if any(p in SENSITIVE_DIRS for p in parts):
-        return True
-    lower = normalized.lower()
-    base = parts[-1] if parts else ""
-    if base in SENSITIVE_BASENAMES:
-        return True
-    for pattern in SENSITIVE_GLOBS:
-        if fnmatch.fnmatch(base, pattern) or fnmatch.fnmatch(lower, pattern):
-            return True
-    return False
-
-
-def _is_forbidden_write(normalized: str) -> bool:
-    lower = normalized.lower()
-    for prefix in FORBIDDEN_WRITE_PREFIXES:
-        if prefix.endswith("/"):
-            if lower.startswith(prefix):
-                return True
-        elif lower == prefix or lower.startswith(prefix + "/"):
-            return True
-    return False
+    base = normalized.rsplit("/", 1)[-1].lower()
+    return is_secret_path(normalized) or any(fnmatch.fnmatch(base, p) for p in SENSITIVE_GLOBS)
 
 
 def default_savepoint_root() -> Path:
@@ -108,6 +81,7 @@ def validate_safe_path(
     *,
     for_write: bool = False,
     must_be_dir: bool = False,
+    allowed_roots: Iterable[str] = (),
 ) -> tuple[Path, str]:
     raw = str(rel_path or "").replace("\\", "/").strip()
     if not raw or "\x00" in raw:
@@ -119,14 +93,14 @@ def validate_safe_path(
         if ".." in parts:
             raise FileOpError("PATH_ESCAPE", "path traversal is not allowed", 403)
         raise FileOpError("INVALID_PATH", "invalid path segments", 400)
+    if is_ambiguous_path(raw):
+        raise FileOpError("INVALID_PATH", "names with ':' or a trailing dot or space are not allowed", 400)
     normalized = "/".join(parts)
     root_path = Path(os.path.realpath(os.path.abspath(os.path.expanduser(str(root)))))
     if not root_path.is_dir():
         raise FileOpError("WORKSPACE_NOT_FOUND", "workspace root does not exist or is not a directory", 404)
     if _is_sensitive_rel(normalized):
         raise FileOpError("SENSITIVE_FILE", "sensitive files are blocked", 403)
-    if for_write and _is_forbidden_write(normalized):
-        raise FileOpError("WRITE_FORBIDDEN", "path is on the hard write-forbidden list", 403)
     current = root_path
     for part in parts:
         current = current / part
@@ -140,6 +114,17 @@ def validate_safe_path(
         raise FileOpError("PATH_ESCAPE", "path escapes workspace", 403) from exc
     if common != os.path.normcase(str(root_path)):
         raise FileOpError("PATH_ESCAPE", "path escapes workspace", 403)
+    # realpath expands 8.3 short names (GIT~1), so judge what will really be opened.
+    real_rel = Path(os.path.relpath(real_target, root_path)).as_posix()
+    names = {normalized, real_rel}
+    if any(_is_sensitive_rel(name) for name in names):
+        raise FileOpError("SENSITIVE_FILE", "sensitive files are blocked", 403)
+    if for_write and any(
+        is_forbidden_write(view)
+        for name in names
+        for view in policy_views(root_path, name, allowed_roots)
+    ):
+        raise FileOpError("WRITE_FORBIDDEN", "path is on the hard write-forbidden list", 403)
     if must_be_dir and target.exists() and not target.is_dir():
         raise FileOpError("NOT_A_DIRECTORY", "path is not a directory", 400)
     return target, normalized
@@ -158,6 +143,10 @@ class WorkspaceFileOps:
         self.config = config
         self.savepoint_root = Path(savepoint_root) if savepoint_root is not None else default_savepoint_root()
         self.kill_switch = kill_switch
+
+    def _writable_path(self, rel_path: str) -> tuple[Path, str]:
+        allowed = getattr(self.config, "allowed_workspaces", None) or ()
+        return validate_safe_path(self.root, rel_path, for_write=True, allowed_roots=allowed)
 
     def _max_read_bytes(self) -> int:
         return int(getattr(self.config, "r45_max_read_bytes", 8192) or 8192)
@@ -299,16 +288,35 @@ class WorkspaceFileOps:
         needle = str(query or "")
         if not needle or len(needle) > 200:
             raise FileOpError("INVALID_QUERY", "query must be 1-200 chars", 400)
-        try:
-            pattern = re.compile(needle) if regex else None
-        except re.error as exc:
-            raise FileOpError("INVALID_REGEX", str(exc), 400) from exc
+        if regex:
+            try:
+                re.compile(needle)
+            except re.error as exc:
+                raise FileOpError("INVALID_REGEX", str(exc), 400) from exc
         start_dir, prefix = (self.root, "") if not path_prefix.strip() else validate_safe_path(self.root, path_prefix)
         if not start_dir.exists() or not start_dir.is_dir():
             raise FileOpError("DIRECTORY_NOT_FOUND", f"search path not found: {prefix}", 404)
         hit_cap = max(1, min(int(max_hits or 20), 20))
-        hits: list[dict[str, Any]] = []
-        truncated = False
+        files = self._searchable_files(start_dir, prefix, glob)
+        if regex:
+            found = self._regex_matches(needle, files, hit_cap)
+        else:
+            found = self._plain_matches(needle, files, hit_cap, case_sensitive=case_sensitive)
+        truncated = len(found) > hit_cap
+        hits = [
+            {"rel_path": rel, "line": number, "text": redact_secrets(text)}
+            for rel, number, text in found[:hit_cap]
+        ]
+        body = "\n".join(f"{h['rel_path']}:{h['line']}: {h['text']}" for h in hits)
+        return {
+            "ok": True,
+            "query": redact_secrets(needle),
+            "hits": hits,
+            "truncated": truncated,
+            "content": wrap_untrusted_data(redact_secrets(body), source="workspace_search"),
+        }
+
+    def _searchable_files(self, start_dir: Path, prefix: str, glob: str) -> Iterable[tuple[str, Path]]:
         for dirpath, dirnames, filenames in os.walk(start_dir):
             dirnames[:] = [d for d in dirnames if d.lower() not in EXCLUDED_DIRS and not _is_link_or_junction(Path(dirpath) / d)]
             for filename in sorted(filenames):
@@ -328,44 +336,59 @@ class WorkspaceFileOps:
                 try:
                     if full.stat().st_size > 524288:
                         continue
-                    raw = full.read_bytes()
-                    if b"\x00" in raw[:4096]:
-                        continue
-                    text = raw.decode("utf-8", errors="ignore")
                 except OSError:
                     continue
-                for idx, line in enumerate(text.splitlines(), start=1):
-                    matched = bool(pattern.search(line)) if pattern else (
-                        needle in line if case_sensitive else needle.lower() in line.lower()
-                    )
-                    if not matched:
-                        continue
-                    if len(hits) >= hit_cap:
-                        truncated = True
-                        break
-                    snippet = redact_secrets(line[:200])
-                    hits.append({"rel_path": rel, "line": idx, "text": snippet})
-                if truncated:
-                    break
-            if truncated:
-                break
-        body = "\n".join(f"{h['rel_path']}:{h['line']}: {h['text']}" for h in hits)
-        return {
-            "ok": True,
-            "query": redact_secrets(needle),
-            "hits": hits,
-            "truncated": truncated,
-            "content": wrap_untrusted_data(redact_secrets(body), source="workspace_search"),
-        }
+                yield rel, full
+
+    @staticmethod
+    def _plain_matches(
+        needle: str, files: Iterable[tuple[str, Path]], cap: int, *, case_sensitive: bool
+    ) -> list[tuple[str, int, str]]:
+        """Up to ``cap + 1`` matches; the extra one tells the caller there are more."""
+
+        wanted = needle if case_sensitive else needle.lower()
+        found: list[tuple[str, int, str]] = []
+        for rel, full in files:
+            try:
+                raw = full.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            for number, line in enumerate(raw.decode("utf-8", errors="ignore").splitlines(), start=1):
+                if wanted in (line if case_sensitive else line.lower()):
+                    found.append((rel, number, line[:200]))
+                    if len(found) > cap:
+                        return found
+        return found
+
+    @staticmethod
+    def _regex_matches(
+        pattern: str, files: Iterable[tuple[str, Path]], cap: int
+    ) -> list[tuple[str, int, str]]:
+        request = {"pattern": pattern, "cap": cap, "files": [[rel, str(full)] for rel, full in files]}
+        worker = Path(__file__).with_name("regex_search_worker.py")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", str(worker)],
+                input=json.dumps(request).encode("utf-8"),
+                capture_output=True,
+                timeout=REGEX_SEARCH_TIMEOUT_S,
+                **hidden_subprocess_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise FileOpError(
+                "REGEX_TIMEOUT", "the regular expression took too long; simplify it or narrow path_prefix", 408
+            ) from exc
+        if proc.returncode != 0:
+            raise FileOpError("SEARCH_FAILED", "regex search process failed", 500)
+        return [(str(rel), int(number), str(text)) for rel, number, text in json.loads(proc.stdout)]
 
     def git_status(self) -> dict[str, Any]:
         try:
-            kwargs: dict[str, Any] = {}
-            if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
                 ["git", "status", "--porcelain=v1", "-b"],
-                cwd=str(self.root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6, **kwargs
+                cwd=str(self.root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6, **hidden_subprocess_kwargs()
             )
         except FileNotFoundError as exc:
             raise FileOpError("GIT_NOT_AVAILABLE", "git executable not found", 503) from exc
@@ -394,7 +417,7 @@ class WorkspaceFileOps:
             if not isinstance(item, dict):
                 raise FileOpError("INVALID_CHANGES", "each change must be an object", 400)
             rel_raw = str(item.get("rel_path") or item.get("path") or "")
-            target, normalized = validate_safe_path(self.root, rel_raw, for_write=True)
+            target, normalized = self._writable_path(rel_raw)
             if normalized in seen:
                 raise FileOpError("DUPLICATE_PATH", f"duplicate file in patch: {normalized}", 400)
             seen.add(normalized)
@@ -648,21 +671,48 @@ class WorkspaceFileOps:
         if not manifest_path.is_file():
             raise FileOpError("SAVEPOINT_NOT_FOUND", f"savepoint not found: {safe_op}", 404)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        restored: list[str] = []
+        # Look at every file before touching any, so a refusal changes nothing.
+        plan: list[tuple[Path, str, bytes | None, bytes | None]] = []
         for entry in manifest.get("files") or []:
-            rel = str(entry.get("rel_path") or "")
-            target, normalized = validate_safe_path(self.root, rel, for_write=True)
+            target, normalized = self._writable_path(str(entry.get("rel_path") or ""))
+            before: bytes | None = None
             if entry.get("existed"):
                 backup = savepoint_dir / "backup" / normalized
                 if not backup.is_file():
                     raise FileOpError("SAVEPOINT_CORRUPT", f"backup missing for {normalized}", 500)
-                self._atomic_write(target, backup.read_bytes())
-            else:
-                target.unlink(missing_ok=True)
-            restored.append(normalized)
+                before = backup.read_bytes()
+            current = target.read_bytes() if target.is_file() else None
+            if current != before and (current is None or _sha256(current) != entry.get("after_sha256")):
+                raise FileOpError(
+                    "ROLLBACK_CONFLICT",
+                    f"{normalized} was changed after this edit; rolling back would discard those changes",
+                    409,
+                    {"rel_path": normalized},
+                )
+            plan.append((target, normalized, current, before))
+        done: list[tuple[Path, bytes | None]] = []
+        try:
+            for target, _normalized, current, before in plan:
+                if current != before:
+                    self._restore_bytes(target, before)
+                    done.append((target, current))
+        except Exception as exc:
+            for target, current in reversed(done):
+                try:
+                    self._restore_bytes(target, current)
+                except OSError:
+                    pass
+            raise FileOpError("ROLLBACK_FAILED", f"rollback failed; files were left as they were: {exc}", 500) from exc
+        restored = [normalized for _target, normalized, _current, _before in plan]
         manifest["status"] = "rolled_back"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return {"ok": True, "op_id": safe_op, "restored": restored}
+
+    def _restore_bytes(self, target: Path, data: bytes | None) -> None:
+        if data is None:
+            target.unlink(missing_ok=True)
+        else:
+            self._atomic_write(target, data)
 
 
 def changed_ok(end: int, total: int) -> bool:

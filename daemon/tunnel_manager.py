@@ -457,6 +457,7 @@ class TunnelManager:
         self._reader_threads: list[threading.Thread] = []
         self._stderr_tail: list[str] = []
         self._last_error: str | None = None
+        self._last_status: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
     # Target safety guards
@@ -523,6 +524,18 @@ class TunnelManager:
             pass
 
     def status(self) -> dict[str, Any]:
+        # start() keeps the lock while it waits for the provider (up to
+        # start_timeout + verify_timeout). Callers include the event loop, so
+        # answer with the last known state instead of waiting that long.
+        if not self._lock.acquire(timeout=0.25 if self._last_status else -1):
+            return {**(self._last_status or {}), "transitioning": True}
+        try:
+            self._last_status = self._status_locked()
+            return dict(self._last_status)
+        finally:
+            self._lock.release()
+
+    def _status_locked(self) -> dict[str, Any]:
         with self._lock:
             running = self._is_running_locked()
             if running and self._provider == "cloudflared" and self._active_proxy is not None:
@@ -667,7 +680,7 @@ class TunnelManager:
         if not path:
             raise TunnelError("cloudflared binary not found", code="TUNNEL_NOT_INSTALLED")
         self.validate_tunnel_port(self.remote_port)
-        cmd = [path, "tunnel", "--url", self.target_url, "--no-autoupdate", "--protocol", "http2"]
+        cmd = [path, *self._cloudflared_args()]
         proxy_config = self._detect_proxy()
         child_env = proxy_config.child_env(os.environ)
         self._stderr_tail = []
@@ -908,6 +921,73 @@ class TunnelManager:
                 return
 
     # ------------------------------------------------------------------
+    # Tunnels left behind by an earlier daemon process
+    # ------------------------------------------------------------------
+    def _query_funnel(self) -> tuple[bool, str | None]:
+        """Return (known, public_url) for a funnel that targets our remote port."""
+
+        if not self._tailscale_bin:
+            return True, None
+        try:
+            proc = self._runner(
+                [self._tailscale_bin, "funnel", "status", "--json"], timeout=min(10.0, self.start_timeout)
+            )
+            config = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout else None
+            if not isinstance(config, Mapping):
+                return False, None
+            public = config.get("AllowFunnel") or {}
+            for host, web in (config.get("Web") or {}).items():
+                for handler in (web.get("Handlers") or {}).values():
+                    target = str(handler.get("Proxy") or "").rstrip("/")
+                    if public.get(host) and target.rsplit(":", 1)[-1] == str(self.remote_port):
+                        return True, f"https://{host.removesuffix(':443')}"
+            return True, None
+        except Exception:
+            return False, None
+
+    def _orphaned_cloudflared(self) -> list[Any]:
+        """cloudflared processes with exactly the arguments this class uses."""
+
+        try:
+            import psutil
+
+            found = []
+            for proc in psutil.process_iter(["name", "cmdline"]):
+                name = str(proc.info.get("name") or "").lower()
+                args = list(proc.info.get("cmdline") or [])[1:]
+                if name.startswith("cloudflared") and args == self._cloudflared_args():
+                    found.append(proc)
+            return found
+        except Exception:
+            return []
+
+    def _cloudflared_args(self) -> list[str]:
+        return ["tunnel", "--url", self.target_url, "--no-autoupdate", "--protocol", "http2"]
+
+    def reconcile_leftovers(self) -> dict[str, Any]:
+        """Take account of tunnels that outlived the previous daemon process.
+
+        ``tailscale funnel --bg`` keeps running after a crash or hard restart.
+        Adopting it makes the reported state true again and puts it back under
+        the stop button and the idle timeout. An orphaned cloudflared has a
+        random URL nobody can look up any more, so it is ended.
+        """
+
+        with self._lock:
+            if not self._is_running_locked():
+                for proc in self._orphaned_cloudflared():
+                    self._terminate_process(proc)
+                _known, public_url = self._query_funnel()
+                if public_url:
+                    self._running = True
+                    self._provider = "tailscale"
+                    self._public_url = public_url
+                    self._process = None
+                    self._last_error = None
+                    self._touch_remote_activity_locked()
+            return self.status()
+
+    # ------------------------------------------------------------------
     # Stop
     # ------------------------------------------------------------------
     @staticmethod
@@ -948,6 +1028,8 @@ class TunnelManager:
     def stop(self) -> dict[str, Any]:
         with self._lock:
             self._stop_proxy_watcher_locked()
+            if not self._running and self._provider is None:
+                self.reconcile_leftovers()
             provider = self._provider
             running = self._running
             if not running and provider is None:
@@ -964,6 +1046,25 @@ class TunnelManager:
                         error = TunnelError(
                             f"tailscale funnel off exited with {proc.returncode}: {detail}",
                             code="TUNNEL_STOP_FAILED",
+                        )
+                    # The accepted "off" syntax differs between CLI versions, and
+                    # reporting a public tunnel as closed must never be a guess.
+                    known, still_public = self._query_funnel()
+                    if known and still_public:
+                        self._runner(
+                            [self._tailscale_bin, "funnel", "--https=443", "off"],
+                            timeout=self.stop_timeout,
+                        )
+                        known, still_public = self._query_funnel()
+                    if known:
+                        error = (
+                            TunnelError(
+                                f"tailscale funnel is still public at {still_public}; "
+                                "run: tailscale funnel reset",
+                                code="TUNNEL_STOP_FAILED",
+                            )
+                            if still_public
+                            else None
                         )
                 except Exception as exc:
                     error = TunnelError(f"failed to stop tailscale funnel: {exc}", code="TUNNEL_STOP_FAILED")

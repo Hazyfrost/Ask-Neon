@@ -608,6 +608,12 @@ def _write_state(update: Mapping[str, Any]) -> None:
         pass
 
 
+def removed_by_user() -> bool:
+    """True after ``--restore``, until ``--apply``: nothing may re-patch by itself."""
+
+    return bool(_read_state().get("removed_by_user"))
+
+
 def record_patch_failure(
     asar_sha256: str,
     *,
@@ -2301,6 +2307,8 @@ def auto_patch_if_closed(
     if not status.get("ok", True):
         payload = {**status, **summary, "action": "error", "ok": False}
         return payload, 1
+    if removed_by_user() and not force:
+        return {**status, **summary, "action": "removed_by_user", "ok": True}, 0
     registration = ensure_overlay_registration() if status.get("mode") == "asar" else None
     if status.get("managed_by"):
         # Another tool owns app.asar; it composes our registered fragment.
@@ -2483,9 +2491,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         action = "apply"
         payload, code = apply_patch(args.root, force=args.force)
+        if code == 0:
+            _write_state({"removed_by_user": False})
     elif args.restore:
         action = "restore"
         payload, code = restore_patch(args.root, force=args.force)
+        if code == 0:
+            _write_state({"removed_by_user": True})
     elif args.auto_if_closed:
         action = "auto_if_closed"
         payload, code = auto_patch_if_closed(

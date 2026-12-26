@@ -25,6 +25,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
+from daemon.origin_guard import bundled_extension_id
 from daemon.main import create_local_app, create_remote_app  # noqa: E402
 from daemon.panel_console import MAX_PLANNING_DOC_BYTES  # noqa: E402
 from daemon.remote_mcp import REMOTE_TOOL_NAMES  # noqa: E402
@@ -241,7 +242,7 @@ def test_r38_local_token_origin_and_remote_surface_isolation(tmp_path: Path) -> 
         res = client.get("/api/paused-writes", headers=ok_headers)
         assert res.status_code == 200 and res.json()["ok"] is True
 
-        ext_headers = {**good, "Origin": "chrome-extension://abcdefghijklmnop"}
+        ext_headers = {**good, "Origin": f"chrome-extension://{bundled_extension_id()}"}
         res = client.get(f"/api/sessions/{env.adv_id}/detail", headers=ext_headers)
         assert res.status_code == 403 and res.json()["error"] == "INVALID_ORIGIN"
         res = client.post("/api/shell/workdir_diff", json={}, headers=ext_headers)

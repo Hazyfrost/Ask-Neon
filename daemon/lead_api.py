@@ -241,9 +241,31 @@ def handle_lead_request(
             source = "local_ui" if local_ui else "remote_mcp"
             actor = "local_ui" if local_ui else "gemini"
             view = router.submit_command(dispatch_body, source=source, actor=actor)
+            row = daemon.db.get_lead_command(view["command_id"])
+            if (
+                row is not None
+                and row.get("status") == "QUEUED"
+                and row.get("command_kind") in ("list_harness_workers", "abort_subagent", "dispatch_subagent")
+                and not bridge.is_paused()
+            ):
+                if row.get("command_kind") in ("list_harness_workers", "abort_subagent"):
+                    try:
+                        bridge.execute_command(view["command_id"])
+                        row = daemon.db.get_lead_command(view["command_id"]) or row
+                    except Exception:
+                        pass
+                else:
+                    import threading as _threading
+
+                    def _bg_exec(cid: str = str(view["command_id"])) -> None:
+                        try:
+                            bridge.execute_command(cid)
+                        except Exception:
+                            pass
+
+                    _threading.Thread(target=_bg_exec, daemon=True, name=f"r44-hub-{view['command_id'][:8]}").start()
             if local_ui:
                 return view
-            row = daemon.db.get_lead_command(view["command_id"])
             out = router.build_receipt(row)
             out.update(
                 {

@@ -29,8 +29,9 @@ from r27_r30_support import daemon_env  # noqa: E402
 
 def _local_client(env):
     app = create_local_app(env.daemon)
-    client = TestClient(app, base_url=f"http://127.0.0.1:{env.cfg.local_port}")
-    headers = {"Authorization": f"Bearer {env.daemon.local_auth.local_token}"}
+    origin = f"http://127.0.0.1:{env.cfg.local_port}"
+    client = TestClient(app, base_url=origin)
+    headers = {"Authorization": f"Bearer {env.daemon.local_auth.local_token}", "Origin": origin}
     return client, headers
 
 
