@@ -18060,6 +18060,13 @@ class AdvisorDaemon:
                                 "UPDATE advisor_lead_sessions SET status='exited', exited_at=?, updated_at=? WHERE status='active' AND ag_session_id LIKE 'ag_%'",
                                 (now_iso, now_iso),
                             )
+                        lead_mgr = getattr(self, "advisor_lead", None)
+                        if lead_mgr is not None:
+                            for z_adv, z_ag, _ in z_leads:
+                                try:
+                                    lead_mgr.exit_lead(str(z_adv), str(z_ag))
+                                except Exception:
+                                    pass
                         healed.append(f"exited {len(z_leads)} zombie synthetic advisor_lead_sessions")
 
                 # 2. Stale CLAIMED directives belonging to synthetic or exited sessions
@@ -18117,6 +18124,14 @@ class AdvisorDaemon:
                                     (now_iso, adv_id),
                                 )
                             healed.append(f"reactivated advisor_lead_sessions for real host {adv_id}")
+                    if active_owner == "gemini" and do_fix:
+                        lead_mgr = getattr(self, "advisor_lead", None)
+                        if lead_mgr is not None:
+                            try:
+                                lead_mgr.enter_lead(str(adv_id), str(ag_id), str(wsp))
+                                healed.append(f"synced Hub leadScopes for real host {ag_id}")
+                            except Exception:
+                                pass
 
                 # 4. R44 control_owner vs R45 desktop_bindings active_writer drift
                 drift_binds = cur.execute(
