@@ -4096,10 +4096,15 @@ function OverlayApp() {
         notifyOrbMessage(notifyKey);
         showToast(dirId ? `Gemini 指令到达（${dirId}）：${summaryText}` : `Gemini 消息：${summaryText}`);
         try {
-          const autoWakeOn = localStorage.getItem("ag_advisor_auto_wake_ag_chat") === "1";
-          const fullAutoOn = Boolean(advisorLeadRef?.current?.full_auto_mode ?? advisorLead?.full_auto_mode);
+          const targetAg = String(msg.target_ag_session_id || msg.ag_session_id || "").trim();
+          const currentAg = String(sessionRef.current?.ag_session_id || info?.ag_session_id || info?.session_id || "").trim();
+          const sessionMatches = !targetAg || !currentAg || targetAg === currentAg;
+          const autoWakeOn =
+            Boolean(msg.auto_wake) || localStorage.getItem("ag_advisor_auto_wake_ag_chat") === "1";
+          const fullAutoOn =
+            Boolean(msg.auto_wake) || Boolean(advisorLeadRef?.current?.full_auto_mode ?? advisorLead?.full_auto_mode);
           const dedupeKey = dirId || msgId;
-          if (autoWakeOn && fullAutoOn && dedupeKey) {
+          if (sessionMatches && autoWakeOn && fullAutoOn && dedupeKey) {
             const w = window;
             const nowMs = Date.now();
             const seen = (w.__agAutoWakeSeen = w.__agAutoWakeSeen || new Set());

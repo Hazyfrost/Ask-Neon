@@ -342,6 +342,8 @@ class AdvisorLeadManager:
 
     def get_full_auto_mode(self) -> bool:
         try:
+            if bool(getattr(getattr(self.daemon, "config", None), "auto_release_directives", False)):
+                return True
             return str(self.daemon.db.get_daemon_meta(self.META_FULL_AUTO_MODE) or "0").strip() == "1"
         except Exception:
             return False
@@ -749,6 +751,24 @@ class AdvisorLeadManager:
         row = self.store.confirm_directive(directive_id, paused=self._paused())
         self._notify_directive_ready()
         wake_ok, wake_info = self.wake_hub(str(row["directive_id"]), str(row["workspace_path"]))
+        try:
+            publish = getattr(self.daemon, "_overlay_publish", None)
+            if callable(publish):
+                auto_wake = bool(getattr(getattr(self.daemon, "config", None), "auto_wake_ag_chat", False))
+                publish(
+                    {
+                        "type": "directive_released",
+                        "directive_id": str(row["directive_id"]),
+                        "advisor_session_id": str(row.get("advisor_session_id") or ""),
+                        "target_ag_session_id": str(row.get("ag_session_id") or ""),
+                        "auto_wake": auto_wake,
+                        "summary": str(row.get("objective") or "")[:140],
+                        "directive": self.store.to_local_directive(row),
+                    },
+                    target_session_id=None,
+                )
+        except Exception:
+            pass
         return {
             "ok": True,
             "directive": self.store.to_local_directive(row),

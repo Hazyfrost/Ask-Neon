@@ -2559,10 +2559,12 @@ class RemoteToolService:
             action_norm = "set_model"
         elif action_norm in ("claim_control", "take_control", "request_control"):
             action_norm = "claim_control"
-        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status", "create_session", "set_model", "claim_control"):
+        elif action_norm in ("launch_ag_session", "new_ag_session", "start_ag_conversation"):
+            action_norm = "launch_ag_session"
+        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status", "create_session", "set_model", "claim_control", "launch_ag_session"):
             return _err(
                 "INVALID_ACTION",
-                "action must be bootstrap_project, bind, switch, archive, list, status, create_session, set_model, or claim_control",
+                "action must be bootstrap_project, bind, switch, archive, list, status, create_session, set_model, claim_control, or launch_ag_session",
                 status_code=400,
             )
         svc = self._desktop_service()
@@ -2686,6 +2688,81 @@ class RemoteToolService:
                 "workspace_path": ws_str,
                 "synced_bindings": synced_bindings,
                 "lead": lead_info,
+            }
+        if action_norm == "launch_ag_session":
+            if self.daemon.kill_switch.is_paused():
+                return self._paused_payload()
+            if not bool(getattr(self.daemon.config, "allow_remote_gemini_claim_control", False)):
+                return _err(
+                    "REMOTE_LAUNCH_DISABLED",
+                    "Set allow_remote_gemini_claim_control=true in local config.json to allow Gemini to launch Antigravity sessions.",
+                    status_code=403,
+                )
+            import urllib.request as _urlreq
+            ls_addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+            csrf_tok = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+            proj_id = str(os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+            if not ls_addr or not csrf_tok:
+                ls_file = Path.home() / ".ag-advisor" / "ag_ls_runtime.json"
+                if ls_file.is_file():
+                    try:
+                        ls_info = json.loads(ls_file.read_text(encoding="utf-8"))
+                        ls_addr = ls_addr or str(ls_info.get("ls_address") or "").strip()
+                        csrf_tok = csrf_tok or str(ls_info.get("csrf_token") or "").strip()
+                        proj_id = proj_id or str(ls_info.get("project_id") or "").strip()
+                    except Exception:
+                        pass
+            if not ls_addr or not csrf_tok:
+                return _err(
+                    "ANTIGRAVITY_LS_UNAVAILABLE",
+                    "Local Antigravity ConversationService credentials not found (~/.ag-advisor/ag_ls_runtime.json).",
+                    status_code=503,
+                )
+            prompt_text = str(summary or project_name or "").strip()
+            req_body: dict[str, Any] = {"tags": ["gemini-lead"]}
+            if proj_id and proj_id != "outside-of-project":
+                req_body["projectId"] = proj_id
+            if project_name and str(project_name).strip():
+                req_body["title"] = str(project_name).strip()[:120]
+            if prompt_text:
+                req_body["prompt"] = [{"text": prompt_text}]
+            try:
+                http_req = _urlreq.Request(
+                    f"http://{ls_addr}/product.v1.ConversationService/CreateConversation",
+                    data=json.dumps(req_body).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Connect-Protocol-Version": "1",
+                        "x-antigravity-csrf-token": csrf_tok,
+                    },
+                    method="POST",
+                )
+                with _urlreq.urlopen(http_req, timeout=15) as resp:
+                    conv_resp = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                return _err("CREATE_CONVERSATION_FAILED", f"ConversationService/CreateConversation failed: {exc}", status_code=502)
+            conv_obj = conv_resp.get("conversation") if isinstance(conv_resp, dict) else None
+            new_ag_sid = str((conv_obj or {}).get("id") or "").strip()
+            if not new_ag_sid:
+                return _err("CREATE_CONVERSATION_INVALID", "CreateConversation did not return a conversation id", status_code=502)
+            created = self.project_session_op(
+                action="create_session",
+                workspace_path=workspace_path or (self.daemon.config.allowed_workspaces[0] if self.daemon.config.allowed_workspaces else None),
+                ag_session_id=new_ag_sid,
+                model=model,
+                thinking_level=thinking_level,
+            )
+            return {
+                "ok": bool(created.get("ok")),
+                "action": "launch_ag_session",
+                "ag_session_id": new_ag_sid,
+                "advisor_session_id": created.get("advisor_session_id"),
+                "gemini_chat_id": created.get("gemini_chat_id"),
+                "session_nonce": created.get("session_nonce"),
+                "workspace_id": created.get("workspace_id"),
+                "workspace_path": created.get("workspace_path"),
+                "lead": created.get("lead"),
+                "prompt_dispatched": bool(prompt_text),
             }
         if action_norm != "bootstrap_project" and self.daemon.kill_switch.is_paused():
             return self._paused_payload()
@@ -4442,7 +4519,7 @@ _LEAN_TOOL_DESCRIPTIONS: dict[str, str] = {
     "ag_channel_op": "Bidirectional message bus with local Antigravity (send/poll/wait/ack). Use for concise directives, questions, and status reports.",
     "propose_ag_directive": "Propose a structured task_packet directive for local Antigravity & Subject Harness execution.",
     "get_boss_facts": "Read compact redacted Hub/workspace status facts (read-only).",
-    "project_session_op": "Manage workspace session binding, claim session control for Gemini, and switch Gemini model/thinking (create_session/claim_control/list/bind/switch/set_model).",
+    "project_session_op": "Manage workspace session binding, claim control, launch a new Antigravity session (launch_ag_session with summary=prompt), or switch Gemini model (create_session/claim_control/launch_ag_session/list/bind/switch/set_model).",
     "get_project_context": "Read concise project brief, current phase, and index under docs/planning/ (read-only).",
     "write_planning_doc": "Create or update concise Markdown roadmaps/phase plans under docs/planning/.",
     "memory_read_op": "Read concise session memory docs (index/session_list/read_doc/search).",
