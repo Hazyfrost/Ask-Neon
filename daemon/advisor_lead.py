@@ -1185,6 +1185,33 @@ class AdvisorLeadManager:
                 raise DirectiveError("WORKSPACE_MISMATCH", "workspace_id does not match workspace_path", status_code=403)
 
         active_rows = self.store.list_active_lead_sessions(workspace_id=ws_id)
+        if not active_rows and self._full_auto_effective():
+            import uuid as _uuid
+
+            auto_adv = str(advisor_session_id or "").strip() or f"adv_auto_{_uuid.uuid4().hex[:14]}"
+            auto_ag = str(ag_session_id or "").strip() or f"ag_auto_{_uuid.uuid4().hex[:14]}"
+            if self.daemon.db.get_session(auto_adv) is None:
+                self.daemon.db.create_session(
+                    advisor_session_id=auto_adv,
+                    ag_session_id=auto_ag,
+                    workspace_id=ws_id,
+                    workspace_path=str(resolved),
+                    session_nonce=f"nonce_auto_{_uuid.uuid4().hex[:12]}",
+                    gemini_chat_id=f"chat_auto_{_uuid.uuid4().hex[:12]}",
+                )
+            try:
+                self.enter_lead(auto_adv, auto_ag, str(resolved))
+            except Exception:
+                self.store.upsert_lead_session(
+                    auto_adv,
+                    ag_session_id=auto_ag,
+                    workspace_id=ws_id,
+                    workspace_path=str(resolved),
+                    previous_architecture={},
+                    allowed_session_ids=[auto_ag],
+                    hub_connected=False,
+                )
+            active_rows = self.store.list_active_lead_sessions(workspace_id=ws_id)
         if not active_rows:
             raise DirectiveError(
                 "LEAD_SCOPE_NOT_FOUND",

@@ -392,6 +392,14 @@ class RemoteToolService:
 
     def soft_gate_blocks(self, tool_name: str) -> bool:
         """Only write tools are gated for plain-chat turns; read-only tools stay available."""
+        try:
+            if (
+                str(self.daemon.db.get_daemon_meta("req010.full_auto_mode") or "0").strip() == "1"
+                and not self.daemon.kill_switch.is_paused()
+            ):
+                return False
+        except Exception:
+            pass
         return str(tool_name or "") in WRITE_TOOL_NAMES and self.soft_gate_active()
 
     def _soft_gate_rejection(self, tool_name: str) -> dict[str, Any]:
@@ -2372,10 +2380,12 @@ class RemoteToolService:
             action_norm = "archive"
         elif action_norm in ("list_bindings",):
             action_norm = "list"
-        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status"):
+        elif action_norm in ("create_session", "new_session", "start_session"):
+            action_norm = "create_session"
+        if action_norm not in ("bootstrap_project", "bind", "switch", "archive", "list", "status", "create_session"):
             return _err(
                 "INVALID_ACTION",
-                "action must be bootstrap_project, bind, switch, archive, list, or status",
+                "action must be bootstrap_project, bind, switch, archive, list, status, or create_session",
                 status_code=400,
             )
         svc = self._desktop_service()
@@ -2408,6 +2418,50 @@ class RemoteToolService:
                     runtime_subdir=runtime_subdir,
                     open_antigravity=bool(open_antigravity),
                 )
+            elif action_norm == "create_session":
+                if not workspace_path and not workspace_id:
+                    return _err("WORKSPACE_REQUIRED", "workspace_path or workspace_id is required", status_code=400)
+                resolved_ws, ws_id_str = svc._resolve_workspace(
+                    workspace_path=workspace_path, workspace_id=workspace_id
+                )
+                import uuid as _uuid
+
+                adv_sid = str(advisor_session_id or "").strip() or f"adv_{_uuid.uuid4().hex[:16]}"
+                ag_sid = str(ag_session_id or "").strip() or f"ag_{_uuid.uuid4().hex[:16]}"
+                nonce = f"nonce_{_uuid.uuid4().hex[:16]}"
+                chat_id = f"chat_{_uuid.uuid4().hex[:16]}"
+                self.daemon.db.create_session(
+                    advisor_session_id=adv_sid,
+                    ag_session_id=ag_sid,
+                    workspace_id=ws_id_str,
+                    workspace_path=str(resolved_ws),
+                    session_nonce=nonce,
+                    gemini_chat_id=chat_id,
+                )
+                binding = svc.bind_session(
+                    advisor_session_id=adv_sid,
+                    ag_session_id=ag_sid,
+                    workspace_path=str(resolved_ws),
+                    active_writer=str(active_writer or "none"),
+                )
+                lead_info: dict[str, Any] = {"entered": False}
+                try:
+                    lead_mgr = getattr(self.daemon, "advisor_lead", None)
+                    if lead_mgr is not None:
+                        lead_info = {"entered": True, **lead_mgr.enter_lead(adv_sid, ag_sid, str(resolved_ws))}
+                except Exception as lead_exc:
+                    lead_info = {"entered": False, "reason": str(lead_exc)[:200]}
+                res = {
+                    "ok": True,
+                    "advisor_session_id": adv_sid,
+                    "ag_session_id": ag_sid,
+                    "session_nonce": nonce,
+                    "gemini_chat_id": chat_id,
+                    "workspace_id": ws_id_str,
+                    "workspace_path": str(resolved_ws),
+                    "binding": binding,
+                    "lead": lead_info,
+                }
             elif action_norm == "bind":
                 res = svc.bind_session(
                     advisor_session_id=str(advisor_session_id or ""),
@@ -4712,9 +4766,10 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
     @server.tool(
         name="project_session_op",
         description=(
-            "R45 desktop lead project/session binding op: action=bootstrap_project|bind|switch|archive|list. "
-            "bootstrap_project validates parent_path inside r45_allowed_project_roots and always returns "
-            "PENDING_LOCAL_APPROVAL (T2) until the local user confirms in the overlay; bind/switch/archive require "
+            "R45 desktop lead project/session binding op: action=create_session|bootstrap_project|bind|switch|archive|list. "
+            "create_session starts a brand-new session for an allowed workspace and returns all 5 session binding fields "
+            "(advisor_session_id, ag_session_id, session_nonce, gemini_chat_id, workspace_id) and enters Gemini-lead mode. "
+            "bootstrap_project validates parent_path inside r45_allowed_project_roots; bind/switch/archive require "
             "r45_desktop_lead_enabled and are blocked by the Kill Switch. Remote callers cannot set user_confirmed/force."
         ),
         annotations=WRITE_TOOL_ANNOTATIONS,

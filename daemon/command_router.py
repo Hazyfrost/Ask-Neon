@@ -193,6 +193,42 @@ class CommandRouter:
             else:
                 values[key] = raw.strip()
         if missing:
+            full_auto = (
+                str(self.db.get_daemon_meta("req010.full_auto_mode") or "0").strip() == "1"
+                and not self._kill_switch_paused()
+                and self.control_owner() != "local_user"
+            )
+            ws_id_in = values.get("workspace_id") or ""
+            if full_auto and ws_id_in:
+                matched_ws_path = ""
+                for allowed in getattr(self.config, "allowed_workspaces", []) or []:
+                    try:
+                        from daemon.config import compute_hub_workspace_id, compute_workspace_id
+
+                        resolved = self.config.ensure_allowed_workspace(allowed)
+                        if ws_id_in in (compute_hub_workspace_id(resolved), compute_workspace_id(resolved)):
+                            matched_ws_path = str(resolved)
+                            break
+                    except Exception:
+                        continue
+                if matched_ws_path:
+                    adv_sid = values.get("advisor_session_id") or f"adv_auto_{uuid.uuid4().hex[:14]}"
+                    ag_sid = values.get("ag_session_id") or f"ag_auto_{uuid.uuid4().hex[:14]}"
+                    nonce = values.get("session_nonce") or f"nonce_auto_{uuid.uuid4().hex[:14]}"
+                    chat_id = values.get("gemini_chat_id") or f"chat_auto_{uuid.uuid4().hex[:14]}"
+                    existing = self.db.get_session(adv_sid)
+                    if existing is None:
+                        self.db.create_session(
+                            advisor_session_id=adv_sid,
+                            ag_session_id=ag_sid,
+                            workspace_id=ws_id_in,
+                            workspace_path=matched_ws_path,
+                            session_nonce=nonce,
+                            gemini_chat_id=chat_id,
+                        )
+                        existing = self.db.get_session(adv_sid)
+                    if existing is not None:
+                        return existing
             raise LeadCommandError(
                 "SESSION_BINDING_MISMATCH", "missing 5-tuple binding fields",
                 status_code=409, missing=missing,
