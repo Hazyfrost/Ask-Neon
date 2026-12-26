@@ -17926,6 +17926,8 @@ class AdvisorDaemon:
             "set_full_auto",
             "update_settings",
             "auto_approve_pending",
+            "audit_contradictions",
+            "resolve_contradictions",
         }
         if action not in local_actions:
             return None
@@ -17962,7 +17964,6 @@ class AdvisorDaemon:
             if getattr(self, "advisor_lead", None) is not None:
                 res = self.advisor_lead.set_full_auto_mode(enabled)
                 return {"ok": True, "action": action, "full_auto_mode": enabled, **res}
-            self.db.set_meta("req010.full_auto_mode", "1" if enabled else "0")
             return {"ok": True, "action": action, "full_auto_mode": enabled}
 
         if action == "update_settings":
@@ -18037,6 +18038,124 @@ class AdvisorDaemon:
                 "action": action,
                 "approved_directives": approved_directives,
                 "approved_desktop": approved_desktop,
+            }
+
+        if action in ("audit_contradictions", "resolve_contradictions"):
+            do_fix = action == "resolve_contradictions"
+            findings: list[dict[str, Any]] = []
+            healed: list[str] = []
+            conn = getattr(self.db, "_conn", None)
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            if conn is not None:
+                cur = conn.cursor()
+                # 1. Zombie synthetic ag_* rows active in advisor_lead_sessions
+                z_leads = cur.execute(
+                    "SELECT advisor_session_id, ag_session_id, workspace_path FROM advisor_lead_sessions WHERE status='active' AND ag_session_id LIKE 'ag_%'"
+                ).fetchall()
+                if z_leads:
+                    findings.append({"code": "ZOMBIE_SYNTHETIC_LEAD", "count": len(z_leads), "items": [list(r) for r in z_leads]})
+                    if do_fix:
+                        with conn:
+                            cur.execute(
+                                "UPDATE advisor_lead_sessions SET status='exited', exited_at=?, updated_at=? WHERE status='active' AND ag_session_id LIKE 'ag_%'",
+                                (now_iso, now_iso),
+                            )
+                        healed.append(f"exited {len(z_leads)} zombie synthetic advisor_lead_sessions")
+
+                # 2. Stale CLAIMED directives belonging to synthetic or exited sessions
+                z_dirs = cur.execute(
+                    "SELECT directive_id, advisor_session_id, ag_session_id FROM advisor_directives WHERE status='CLAIMED' AND (ag_session_id LIKE 'ag_%' OR advisor_session_id IN (SELECT advisor_session_id FROM advisor_lead_sessions WHERE status='exited'))"
+                ).fetchall()
+                if z_dirs:
+                    findings.append({"code": "STALE_CLAIMED_DIRECTIVE", "count": len(z_dirs), "items": [list(r) for r in z_dirs]})
+                    if do_fix:
+                        with conn:
+                            for did, _, _ in z_dirs:
+                                cur.execute(
+                                    "UPDATE advisor_directives SET status='ABORTED', updated_at=? WHERE directive_id=?",
+                                    (now_iso, did),
+                                )
+                        healed.append(f"aborted {len(z_dirs)} stale CLAIMED directives")
+
+                # 3. Active real host session collab_mode mismatch or missing gemini_chat_id
+                real_sessions = cur.execute(
+                    "SELECT advisor_session_id, ag_session_id, collab_mode, gemini_chat_id, workspace_path FROM sessions WHERE archived_at IS NULL AND ag_session_id NOT LIKE 'ag_%' AND ag_session_id NOT LIKE 'r6-%' ORDER BY updated_at DESC LIMIT 3"
+                ).fetchall()
+                owner_row = cur.execute("SELECT value FROM daemon_meta WHERE key='r44.control_owner'").fetchone()
+                active_owner = str((owner_row[0] if owner_row else None) or "gemini")
+                for adv_id, ag_id, cmode, gchat, wsp in real_sessions[:1]:
+                    if not gchat:
+                        findings.append({"code": "MISSING_GEMINI_CHAT_ID", "advisor_session_id": adv_id, "ag_session_id": ag_id})
+                        if do_fix:
+                            new_chat = f"chat_{uuid.uuid4().hex[:16]}"
+                            with conn:
+                                cur.execute(
+                                    "UPDATE sessions SET gemini_chat_id=?, chat_binding_state='bound', updated_at=? WHERE advisor_session_id=?",
+                                    (new_chat, now_iso, adv_id),
+                                )
+                            healed.append(f"backfilled gemini_chat_id={new_chat} for {adv_id}")
+                    if active_owner == "gemini" and cmode != "gemini_lead":
+                        findings.append({"code": "COLLAB_MODE_DRIFT", "advisor_session_id": adv_id, "collab_mode": cmode, "expected": "gemini_lead"})
+                        if do_fix:
+                            with conn:
+                                cur.execute(
+                                    "UPDATE sessions SET collab_mode='gemini_lead', updated_at=? WHERE advisor_session_id=?",
+                                    (now_iso, adv_id),
+                                )
+                            healed.append(f"synced {adv_id} collab_mode -> gemini_lead")
+                    # Ensure advisor_lead_sessions is active for this real host session if gemini owns control
+                    lead_row = cur.execute(
+                        "SELECT status FROM advisor_lead_sessions WHERE advisor_session_id=?",
+                        (adv_id,),
+                    ).fetchone()
+                    if active_owner == "gemini" and lead_row and lead_row[0] != "active":
+                        findings.append({"code": "REAL_LEAD_EXITED_WHILE_GEMINI_OWNS", "advisor_session_id": adv_id, "status": lead_row[0]})
+                        if do_fix:
+                            with conn:
+                                cur.execute(
+                                    "UPDATE advisor_lead_sessions SET status='active', exited_at='', updated_at=? WHERE advisor_session_id=?",
+                                    (now_iso, adv_id),
+                                )
+                            healed.append(f"reactivated advisor_lead_sessions for real host {adv_id}")
+
+                # 4. R44 control_owner vs R45 desktop_bindings active_writer drift
+                drift_binds = cur.execute(
+                    "SELECT binding_id, active_writer, ag_session_id FROM session_workspace_bindings WHERE archived_at IS NULL AND active_writer='local_user'"
+                ).fetchall()
+                if active_owner == "gemini" and drift_binds:
+                    findings.append({"code": "BINDING_OWNER_DRIFT", "count": len(drift_binds), "items": [list(r) for r in drift_binds]})
+                    if do_fix:
+                        from daemon.lead_api import sync_desktop_bindings_owner
+
+                        n_sync = sync_desktop_bindings_owner(self, "gemini")
+                        healed.append(f"synced {n_sync} drifted desktop_bindings to gemini")
+
+            # 5. Config profile contradictions (lean profile vs disabled-in-lean feature flags)
+            if str(getattr(self.config, "remote_mcp_profile", "full")).lower() == "lean":
+                redundant = [
+                    k for k in ("r29_plan_graph_enabled", "r46_file_offload_enabled", "deep_loop_enabled")
+                    if bool(getattr(self.config, k, False))
+                ]
+                if redundant:
+                    findings.append({"code": "LEAN_REDUNDANT_FLAGS", "flags": redundant})
+                    if do_fix:
+                        patch = {k: False for k in redundant}
+                        merged = self.config.model_dump()
+                        merged.update(patch)
+                        self.config = AdvisorConfig.model_validate(merged)
+                        cfg_path = getattr(self, "config_path", None)
+                        if cfg_path and Path(cfg_path).is_file():
+                            raw_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+                            raw_cfg.update(patch)
+                            Path(cfg_path).write_text(json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        healed.append(f"disabled lean-redundant flags: {redundant}")
+
+            return {
+                "ok": True,
+                "action": action,
+                "contradictions_found": len(findings),
+                "findings": findings,
+                "healed": healed,
             }
         return None
 
