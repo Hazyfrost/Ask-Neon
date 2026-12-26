@@ -13338,7 +13338,8 @@ class AdvisorDaemon:
 
     def _start_tunnel_idle_watcher(self) -> None:
         timeout_minutes = int(getattr(self.config, "tunnel_idle_timeout_minutes", 0) or 0)
-        if timeout_minutes <= 0:
+        keep_with_ag = bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False))
+        if timeout_minutes <= 0 and not keep_with_ag:
             return
         if self._tunnel_idle_thread is not None and self._tunnel_idle_thread.is_alive():
             return
@@ -13357,7 +13358,87 @@ class AdvisorDaemon:
             thread.join(timeout=5.0)
         self._tunnel_idle_thread = None
 
+    @staticmethod
+    def _is_antigravity_running() -> bool:
+        try:
+            import psutil
+
+            for proc in psutil.process_iter(["name"]):
+                name = str((proc.info or {}).get("name") or "").lower()
+                if name in {"antigravity.exe", "antigravity"}:
+                    return True
+            return False
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                out = subprocess.check_output(
+                    ["tasklist", "/FI", "IMAGENAME eq Antigravity.exe", "/NH"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                return "antigravity.exe" in out.lower()
+            except Exception:
+                return False
+        return False
+
+    def run_tunnel_antigravity_check(
+        self,
+        *,
+        now: float | None = None,
+        ag_running: bool | None = None,
+    ) -> str:
+        if not bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False)):
+            return "disabled"
+        now_ts = time.monotonic() if now is None else float(now)
+        running_ag = self._is_antigravity_running() if ag_running is None else bool(ag_running)
+        grace_s = max(0.0, float(getattr(self.config, "tunnel_antigravity_grace_seconds", 30) or 0))
+        with self.op_lock:
+            try:
+                st = self.tunnel_manager.status()
+            except Exception:
+                return "error"
+            tunnel_up = bool(st.get("running"))
+            if running_ag:
+                self._tunnel_ag_absent_since = None
+                if tunnel_up:
+                    return "alive"
+                if getattr(self, "_tunnel_manual_stopped", False):
+                    return "manual_stopped"
+                last_try = float(getattr(self, "_tunnel_ag_last_attempt", 0.0) or 0.0)
+                if last_try > 0.0 and (now_ts - last_try) < 15.0:
+                    return "backoff"
+                self._tunnel_ag_last_attempt = now_ts
+                try:
+                    self.start_tunnel()
+                    return "started"
+                except Exception:
+                    return "start_failed"
+            # Antigravity not running
+            absent_since = getattr(self, "_tunnel_ag_absent_since", None)
+            if absent_since is None:
+                self._tunnel_ag_absent_since = now_ts
+                return "grace" if grace_s > 0 else "idle"
+            if (now_ts - float(absent_since)) < grace_s:
+                return "grace"
+            self._tunnel_manual_stopped = False
+            if tunnel_up:
+                try:
+                    self.tunnel_manager.stop()
+                    self._broadcast_tunnel_state()
+                    return "stopped"
+                except Exception:
+                    return "stop_failed"
+            return "idle"
+
     def _tunnel_idle_loop(self) -> None:
+        keep_with_ag = bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False))
+        if keep_with_ag and not self._tunnel_idle_stop_event.wait(1.5):
+            try:
+                self.run_tunnel_antigravity_check()
+            except Exception:
+                pass
         while not self._tunnel_idle_stop_event.is_set():
             raw_interval = self.tunnel_idle_check_interval_seconds
             if isinstance(raw_interval, bool):
@@ -13366,9 +13447,13 @@ class AdvisorDaemon:
                 interval = max(0.01, float(raw_interval))
             except (TypeError, ValueError):
                 interval = DEFAULT_TUNNEL_IDLE_CHECK_INTERVAL_SECONDS
+            if keep_with_ag:
+                interval = min(interval, 10.0)
             if self._tunnel_idle_stop_event.wait(interval):
                 break
             try:
+                if keep_with_ag:
+                    self.run_tunnel_antigravity_check()
                 self.run_tunnel_idle_check()
             except Exception:
                 pass
@@ -13422,6 +13507,8 @@ class AdvisorDaemon:
 
     def run_tunnel_idle_check(self, *, now: float | None = None) -> bool:
         with self.op_lock:
+            if bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False)) and self._is_antigravity_running():
+                return False
             timeout_minutes = int(getattr(self.config, "tunnel_idle_timeout_minutes", 0) or 0)
             if timeout_minutes <= 0:
                 return False
@@ -16299,6 +16386,7 @@ class AdvisorDaemon:
 
     def start_tunnel(self) -> dict[str, Any]:
         with self.op_lock:
+            self._tunnel_manual_stopped = False
             try:
                 status = self.tunnel_manager.start()
             except TunnelNotInstalledError as exc:
@@ -16335,6 +16423,7 @@ class AdvisorDaemon:
 
     def stop_tunnel(self) -> dict[str, Any]:
         with self.op_lock:
+            self._tunnel_manual_stopped = True
             try:
                 status = self.tunnel_manager.stop()
             except TunnelError as exc:

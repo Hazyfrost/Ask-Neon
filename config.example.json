@@ -9,6 +9,8 @@
   "remote_port": 28800,
   "default_gem_url": "https://gemini.google.com/app",
   "tunnel_idle_timeout_minutes": 30,
+  "tunnel_keep_alive_while_antigravity_running": false,
+  "tunnel_antigravity_grace_seconds": 30,
   "auto_start_tunnel_on_push": false,
   "ephemeral_chat_mode": true,
   "paused_writes": false,

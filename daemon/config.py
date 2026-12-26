@@ -120,6 +120,8 @@ class AdvisorConfig(BaseModel):
     tunnel_provider: Literal["tailscale", "cloudflared"] = "tailscale"
     default_gem_url: str = ""
     tunnel_idle_timeout_minutes: int = Field(default=30, ge=0)
+    tunnel_keep_alive_while_antigravity_running: bool = False
+    tunnel_antigravity_grace_seconds: int = Field(default=30, ge=0, le=600)
     auto_start_tunnel_on_push: bool = False
     ephemeral_chat_mode: bool = True
     paused_writes: bool = False
