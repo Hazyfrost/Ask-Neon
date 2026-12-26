@@ -1,53 +1,130 @@
 # Ask-Neon / Antigravity Advisor
 
-> **把 Gemini 客户端（网页 / 桌面 / 手机）直接当作主 Agent（BOSS 模式），指挥本地 Antigravity，并与 [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects)（Subject Harness）深度联动，直接命令底层 Subagents 完成开发、测试与维护。**
+> **把 Gemini 客户端（网页 / 桌面 / 手机）直接当作主 Agent（BOSS 模式），指挥本地 Antigravity，并与 [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects)（Subject Harness）联动，直接命令底层 Subagents 完成开发、测试与维护。**
 
-## 核心定位：Gemini 主导 × Antigravity × Subject Harness
+```mermaid
+flowchart LR
+  G["Gemini 客户端<br/>(Web / Desktop / Mobile)<br/>主 Agent · 审方案/发指令"] <-->|"Remote MCP (OAuth 2.1)<br/>127.0.0.1:28800 + Tailscale"| D["Ask-Neon Daemon<br/>SQLite · ag_channel · Kill Switch<br/>127.0.0.1:28799"]
+  D <-->|"Stdio MCP + BOSS 桥接"| A["Antigravity<br/>中间管理者 · 拆单/验收"]
+  A <-->|"Contract v1 TaskPacket"| Q["Queengravity's Subjects<br/>Subject Harness"]
+  Q --> S["底层 Subagents<br/>(WorkBuddy / Trae / Qoder / Gemini / OpenRouter)"]
+```
 
-本项目不仅是一个代码审阅桥接，更是一套**跨端主从多 Agent 指挥体系**：
+## 30 秒看懂核心能力
 
-1. **Gemini 客户端即主 Agent（BOSS / Gemini-Lead 模式）**
-   - 直接在 Gemini 官方网页版、桌面客户端或手机端，通过 Remote MCP（OAuth 2.1 + Tailscale/公网隧道）下达高层方案、阶段任务与验收标准，**无需 Gemini API Key**，也支持多账号无缝切换接力。
-   - **精简架构师模式（`remote_mcp_profile: "lean"`）**：仅向 Gemini 暴露 8 个核心高层工具（`ag_channel_op`、`propose_ag_directive`、`get_boss_facts`、`project_session_op`、`get_project_context`、`write_planning_doc`、`memory_read_op`、`memory_write_op`），Schema 底噪直降 **72.9%**。Gemini 只负责审阅大方案、阶段性方案、需求与简短实现汇报，避免亲自翻源码消耗 5 小时额度。
-2. **与 Queengravity's Subjects（Subject Harness）联动，直接指挥 Subagents**
-   - Gemini 通过 `propose_ag_directive` / `ag_channel_op` 下发任务后，本地 Antigravity 作为中间管理者（Middle Manager）接管指令，将其拆解为隔离写域的 Contract v1 TaskPacket，交由 **[Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects)** 调度底层多源 Subagents（WorkBuddy、Trae、Qoder、Google Gemini、OpenRouter 等）执行编码、单测与回归校验。
-   - 执行结果与验证报告通过 `boss_manager_report` 和双向消息总线 `ag_channel` 自动回传给 Gemini，形成「**Gemini 决策/审阅 → Antigravity 编排/把关 → Subject Harness 调度 Subagents 落地**」的完整闭环。
-3. **双向通道 & 安全边界**
-   - **双向 `ag_channel`**：支持任意 Gemini 账号在网页/手机端与本机 Antigravity 实时收发消息，不依赖本地浏览器登录状态。
-   - **双端口物理隔离**：`127.0.0.1:28799` 仅本机（UI、伴生扩展、Stdio MCP、Hooks、管理接口）；`127.0.0.1:28800` 仅暴露 `/mcp` 与 OAuth 2.1 端点，供隧道转发。
-   - **强安全门禁**：支持本地 Kill Switch（`paused_writes` 一键熔断所有远程写操作）、本地人工接管锁（`423 USER_TAKEN_OVER`）、工作区白名单以及 SQLite 单写者一致性保护。
+- **Gemini 客户端即主 Agent（零 API Key）**：直接在 Gemini 网页/桌面/手机端发号施令，支持**多 Google 账号同时连接与无缝接力**（本机状态统一持久在 SQLite，互不顶号）。
+- **与 Queengravity's Subjects 联动指挥 Subagents**：Gemini 下达任务后，Antigravity 自动接单拆解并交由 [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects) 调度多源 Subagents 并发写代码、跑单测，再通过 `boss_manager_report` 和双向通道 `ag_channel` 回传精简结果。
+- **精简架构师模式（`remote_mcp_profile: "lean"`，强烈推荐）**：仅向 Gemini 暴露 **8 个高层工具**（`ag_channel_op`、`propose_ag_directive`、`get_boss_facts`、`project_session_op`、`get_project_context`、`write_planning_doc`、`memory_read_op`、`memory_write_op`），Schema 底噪直降 **72.9%**。Gemini 只审大方案/阶段方案/需求与简短汇报，把源码读写交给 Antigravity，大幅节省 5 小时额度。
+- **强安全边界**：双端口隔离（`28799` 仅本机、`28800` 仅 `/mcp`+OAuth）、Kill Switch 一键熔断写操作、本地接管锁（`423 USER_TAKEN_OVER`）、工作区白名单。
+
+---
+
+## Agent / 人类通用：5 步零歧义部署指南
+
+> **给 AI Agent 的执行说明**：按以下 Step 1–5 顺序执行即可完成完整部署；每步均给出精确命令与验收标准。请勿把本机 `config.json`、令牌或绝对路径提交到 Git。
+
+### 前置条件
+
+| 组件 | 要求 | 用途 |
+| --- | --- | --- |
+| Python | `>= 3.11` | 运行 FastAPI Daemon 与 Stdio MCP |
+| Tailscale（或 HTTPS 反向代理） | 已登录并开启 Funnel | 将本机 `127.0.0.1:28800` 暴露为 `https://<host>.ts.net` |
+| Antigravity + [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects) | 已安装并运行 | 承接 Gemini 指令并调度底层 Subagents |
+| Node.js（可选） | `>= 18` | 仅修改 `ui/overlay/src/` 重新构建悬浮层时需要 |
+
+### Step 1：克隆仓库并安装 Python 依赖
+
+```powershell
+git clone https://github.com/Hazyfrost/Ask-Neon.git
+cd Ask-Neon
+pip install -r requirements.txt
+```
+
+### Step 2：创建本机配置文件 `config.json`
+
+复制 `config.example.json` 为 `config.json`（已写入 `.gitignore`，不会上传），至少配置以下字段（将 `<YOUR_WORKSPACE_PATH>` 替换为你的项目绝对路径）：
+
+```json
+{
+  "allowed_workspaces": [
+    "<YOUR_WORKSPACE_PATH>"
+  ],
+  "local_port": 28799,
+  "remote_port": 28800,
+  "remote_mcp_profile": "lean",
+  "r43_session_memory_enabled": true,
+  "r29_plan_graph_enabled": true,
+  "r45_desktop_lead_enabled": true,
+  "r45_max_edit_bytes": 262144
+}
+```
+
+> 如需开放全部 24 个工具（含 Gemini 直接读/搜源码），可将 `"remote_mcp_profile"` 改为 `"full"` 后重启 Daemon。
+
+### Step 3：启动本机 Daemon 并校验健康
+
+```powershell
+# 推荐：仅启动/复用 Daemon（不改动 Antigravity 客户端文件）
+python scripts/start_advisor.py --config config.json --no-ui
+
+# 或直接后台常驻启动（Windows）
+pythonw -m daemon.main --config config.json
+```
+
+验证 Daemon 健康（预期返回 JSON 中 `"ok": true`）：
+
+```powershell
+curl http://127.0.0.1:28799/healthz
+```
+
+### Step 4：暴露 28800 端口并在 Gemini 客户端挂载 MCP
+
+1. 开启公网 HTTPS 隧道（以 Tailscale Funnel 为例）：
+   ```powershell
+   tailscale funnel --bg 28800
+   ```
+   得到远程地址：`https://<your-machine>.<your-tailnet>.ts.net/mcp`
+2. 打开 **Gemini 网页端**（<https://gemini.google.com>）→ **Settings → Connected Apps（或 Connectors）** → 添加上述 MCP URL。
+3. 浏览器弹出 OAuth 授权页时，输入本机 Daemon 生成的 PIN 完成授权（成功后会自动跳转返回）。
+4. 在应用详情页将 8 个工具的权限设为 **Allow**，即可在网页、桌面端和手机端免频繁弹窗使用。（第二个 Google 账号重复第 2–4 步即可同时在线接力。）
+
+### Step 5：连接 Antigravity 与 Queengravity's Subjects（开启 BOSS 闭环）
+
+1. 将本仓库 `plugins/gemini-advisor/` 接入 Antigravity 插件目录（或在 Antigravity MCP 配置中挂载 `python mcp_bridge/server.py`）。
+2. 在 Antigravity 的 Subject Harness HUD 中将架构模式切至 **BOSS（Gemini 主导）**。
+3. 在 Gemini 客户端新开一个对话，发送以下接续指令即可开始指挥：
+
+```text
+请接管当前项目工作：
+1. 调用 project_session_op(action="create_session", workspace_path="<YOUR_WORKSPACE_PATH>") 绑定本机 Antigravity 会话；
+2. 调用 get_project_context 与 ag_channel_op(action="poll") 读取最新进展；
+3. 仅审阅高层方案与简短汇报，具体代码读写与测试交由 Antigravity 和 Subject Harness 执行。
+```
+
+### 部署验收自检表（Agent 自动核对）
+
+- [ ] `GET http://127.0.0.1:28799/healthz` 返回 `200` 且 `"ok": true`
+- [ ] `https://<your-host>.ts.net/mcp` 外网可达且 OAuth 授权通过
+- [ ] Gemini Connected Apps 中可见 8 个精简工具（`lean` 模式）且状态为 Connected
+- [ ] Gemini 调用 `ag_channel_op(action="send")` 后，Antigravity 调用 `advisor_message_op(action="read")` 可立即收到消息
+
+> **可选**：如需在本地浏览器中启用伴生扩展，打开 `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选择 `browser_bridge/`。
+
+---
 
 ## 目录结构
 
 | 路径 | 说明 |
 | --- | --- |
-| `daemon/` | FastAPI Daemon、配置、SQLite、OverlayHub、窗口壳与工具服务 |
-| `ui/overlay/` | Antigravity 渲染进程内嵌悬浮层前端（React，构建到 `daemon/static/overlay/`） |
-| `ui/` | 已弃用旧版 PySide6 悬浮球源码（不再启动、无回退参数；仅使用 ui/overlay/ 新版内嵌悬浮层） |
-| `browser_bridge/` | Gemini PWA 伴生扩展（MV3，含 PWA Shell 页内工具栏与动作卡） |
-| `mcp_bridge/` | Stdio MCP 桥接服务（`advisor_app.html` 为自包含 L1 MCP App 面板） |
-| `plugins/gemini-advisor/` | L1 Antigravity 插件包与 MCP App 入口（不依赖 `app.asar` 补丁） |
-| `scripts/` | 启动器 `start_advisor.py`、Daemon 控制 `daemon_ctl.py`、状态快照 `status_snapshot.py`、性能探针 `perf_probe.py`、Antigravity 补丁器 `patch_ag_workbench.py`、兼容探针 `ag_compat_probe.py` 等 |
+| `daemon/` | FastAPI Daemon、配置、SQLite、OverlayHub、Remote MCP 与窗口壳 |
+| `ui/overlay/` | Antigravity 内嵌悬浮层前端（React，构建产物位于 `daemon/static/overlay/`） |
+| `browser_bridge/` | Gemini PWA 伴生扩展（MV3，可选） |
+| `mcp_bridge/` | Antigravity 本地 Stdio MCP 桥接服务与 L1 面板 |
+| `plugins/gemini-advisor/` | Antigravity 插件包与 Skill 定义 |
+| `scripts/` | 启动器 `start_advisor.py`、Daemon 控制 `daemon_ctl.py`、状态快照 `status_snapshot.py` 等 |
+| `release-whitelist.txt` | 显式运行时发布白名单（经隔离冒烟校验，零密钥/零测试文件） |
 | `tests/` | 单元/集成测试 |
-| `docs/` | 实施与运维文档（见下） |
-
-## 快速开始
-
-```powershell
-# 启动/复用 Daemon，并执行 Antigravity 内嵌悬浮层补丁 preflight
-python scripts/start_advisor.py --config config.json
-
-# 仅管理 Daemon（不触碰 Antigravity、不启动 UI）
-python scripts/start_advisor.py --config config.json --no-ui
-```
-
-旧版 PySide6 悬浮球已弃用并禁用，启动器不再提供任何回退参数，仅使用新版内嵌 React 悬浮层。
-
-1. 安装伴生扩展：`chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选择 `browser_bridge/`。
-2. 打开并登录 Gemini PWA 页面 <https://gemini.google.com/app>。
-3. 默认模式为 `dialog_shell_mode: "overlay_proxy"`：隔离浏览器在后台静默运行，由 Antigravity 内嵌悬浮层承载主交互与网页代理；如需在 Gemini 页内注入工具栏（状态/标题、置顶、交付 AG、菜单），设为 `"pwa_shell"`；也可设为 `"embedded_legacy"` 使用旧版内嵌承载。
-
-配置项示例见 `config.example.json`，其中壳相关键包括 `dialog_shell_mode`、`shell_dock_mode`、`shell_topmost`、`shell_focus_css`、`shell_inactive_opacity`（80..255，默认 192）、`shell_width`（380..900，默认 450）、`shell_height`（420..1400，默认 680）、`shell_hide_taskbar`（默认 false）。
+| `docs/` | 实施与运维文档 |
 
 ## 新增能力与运维速查
 
