@@ -408,10 +408,11 @@ class WorkspaceWriteLock:
                     self._thread_locks[self._key] = tlock
             got_thread = tlock.acquire(blocking=False)
             if got_thread:
+                f = None
                 try:
-                    self.lock_root.mkdir(parents=True, exist_ok=True)
-                    f = open(self._file_lock_path(), "a+b")
                     try:
+                        self.lock_root.mkdir(parents=True, exist_ok=True)
+                        f = open(self._file_lock_path(), "a+b")
                         f.seek(0, os.SEEK_END)
                         if f.tell() == 0:
                             f.write(b"\0")
@@ -427,7 +428,8 @@ class WorkspaceWriteLock:
                             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except OSError:
                         try:
-                            f.close()
+                            if f is not None:
+                                f.close()
                         except OSError:
                             pass
                         tlock.release()
@@ -910,6 +912,15 @@ class LoopExecutor:
 
             apply_result = apply_mode_a_order(self.workspace, workspace_path, canonical_order)
             if not apply_result.get("ok"):
+                restored = False
+                restore_error = None
+                if apply_result.get("stage") == "commit":
+                    # Some files may be written already; an order applies as a whole.
+                    try:
+                        self.workspace.restore_savepoint(savepoint_ref)
+                        restored = True
+                    except Exception as exc:
+                        restore_error = f"{type(exc).__name__}: {exc}"
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 l3 = run_l3_checks()
                 l1 = {
@@ -922,9 +933,10 @@ class LoopExecutor:
                     "status": "failed",
                     "stage": str(apply_result.get("stage") or "preflight"),
                     "mode_used": "A",
-                    "restored_from_savepoint": False,
-                    "zero_write": bool(apply_result.get("zero_write")),
-                    "partial_write": bool(apply_result.get("partial_write")),
+                    "restored_from_savepoint": restored,
+                    "restore_error": restore_error,
+                    "zero_write": restored or bool(apply_result.get("zero_write")),
+                    "partial_write": not restored and bool(apply_result.get("partial_write")),
                     "failure_reason": str(apply_result.get("message") or "Mode A edit failed"),
                     "error_sig": apply_result.get("error_sig"),
                     "error_detail": apply_result.get("error"),

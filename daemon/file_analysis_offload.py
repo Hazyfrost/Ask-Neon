@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from daemon.path_policy import is_secret_path
 from daemon.redactor import generate_nonce, redact_secrets
 
 PROMPT_VERSION = "r47-v1"
@@ -178,6 +179,8 @@ def _is_denied_name(name: str) -> str | None:
         return "secret_name_blocked"
     if low.endswith(".key") or low.endswith(".pem"):
         return "key_file_blocked"
+    if is_secret_path(name):
+        return "secret_name_blocked"
     return None
 
 

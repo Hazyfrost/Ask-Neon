@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from daemon.config import AdvisorConfig, compute_workspace_id
+from daemon.path_policy import is_secret_path
 from daemon.proc_utils import git_hidden_env, hidden_subprocess_kwargs
 from daemon.contracts import PROTOCOL_VERSION, ReviewPackage
 from daemon.project_context import (
@@ -438,8 +439,9 @@ class GitContextBuilder:
             record.tokens_estimated = 0
             return record
 
-        if category in ("binary", "generated", "symlink", "submodule"):
-            block = self._metadata_block(entry, category)
+        secret = is_secret_path(entry.path)
+        if secret or category in ("binary", "generated", "symlink", "submodule"):
+            block = self._metadata_block(entry, "sensitive" if secret else category)
             record.diff_text = block
             record.diff_lines_total = len(block.splitlines())
             record.tokens_estimated = estimate_tokens(block)

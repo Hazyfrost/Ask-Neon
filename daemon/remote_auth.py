@@ -18,6 +18,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,11 @@ WRITE_PAUSED_CODE = "WRITE_PAUSED"
 PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 REDIRECT_FORBIDDEN_SCHEMES = {"javascript", "data", "vbscript", "file"}
+# A six-digit PIN is only safe while guesses are scarce: 5 per lockout, and
+# lockouts double from one minute up to an hour.
+PIN_MAX_FAILURES = 5
+PIN_LOCK_BASE_SECONDS = 60
+PIN_LOCK_MAX_SECONDS = 3600
 
 OAUTH_PUBLIC_PATHS = frozenset(
     {
@@ -351,6 +357,9 @@ class RemoteAuthManager:
         self.kill_switch = KillSwitch(initial_paused)
 
         self._pin = self._new_pin_code()
+        self._pin_failures = 0
+        self._pin_lockouts = 0
+        self._pin_locked_until = 0.0
         self._clients: dict[str, OAuthClient] = {}
         self._codes: dict[str, AuthCodeRecord] = {}
         self._access_tokens: dict[str, AccessTokenRecord] = {}
@@ -579,6 +588,7 @@ class RemoteAuthManager:
         with self._lock:
             old_pin = self._pin
             self._pin = self._new_pin_code()
+            self._clear_pin_failures_locked()
             self._codes.clear()
             revoked_access = 0
             revoked_refresh = 0
@@ -597,15 +607,43 @@ class RemoteAuthManager:
         self._audit("pin_reset", {"revoke_tokens": bool(revoke_tokens), **{k: result[k] for k in ("revoked_access_tokens", "revoked_refresh_tokens")}})
         return result
 
+    def _clear_pin_failures_locked(self) -> None:
+        self._pin_failures = 0
+        self._pin_lockouts = 0
+        self._pin_locked_until = 0.0
+
+    def _record_pin_failure_locked(self) -> None:
+        # Counted across all clients: behind the tunnel every caller has the
+        # same address, and registering new clients is free.
+        self._pin_failures += 1
+        if self._pin_failures < PIN_MAX_FAILURES:
+            return
+        delay = min(PIN_LOCK_MAX_SECONDS, PIN_LOCK_BASE_SECONDS * 2**self._pin_lockouts)
+        self._pin_failures = 0
+        self._pin_lockouts += 1
+        self._pin_locked_until = self._clock() + delay
+        self._audit("pin_locked", {"seconds": delay, "lockouts": self._pin_lockouts})
+
+    def pin_lock_remaining(self) -> int:
+        """Seconds until another PIN attempt is accepted, 0 when not locked."""
+
+        with self._lock:
+            return max(0, math.ceil(self._pin_locked_until - self._clock()))
+
     def consume_pin(self, pin: Any) -> bool:
         with self._lock:
+            if self.pin_lock_remaining() > 0:
+                self._audit("pin_rejected", {"reason": "locked"})
+                return False
             if not self._valid_pin_format(pin):
                 self._audit("pin_rejected", {"reason": "invalid_format"})
                 return False
             ok = hmac.compare_digest(str(pin), self._pin)
             if not ok:
                 self._audit("pin_rejected", {"reason": "mismatch"})
+                self._record_pin_failure_locked()
                 return False
+            self._clear_pin_failures_locked()
             # One-time PIN: rotate immediately after successful consumption.
             self._pin = self._new_pin_code()
         self._audit("pin_accepted", {})
@@ -862,6 +900,53 @@ class RemoteAuthManager:
 </html>
 """
 
+    @staticmethod
+    def _render_authorize_success_html(redirect_url: str | None = None) -> str:
+        if redirect_url:
+            escaped_url = html.escape(redirect_url, quote=True)
+            meta_refresh = f'<meta http-equiv="refresh" content="1;url={escaped_url}">'
+            action_html = (
+                f'<p>正在自动返回之前的页面…</p>'
+                f'<a class="btn" href="{escaped_url}">立即返回</a>'
+            )
+        else:
+            meta_refresh = ""
+            action_html = (
+                '<p>授权已经完成，请切回 Gemini 页面继续使用。</p>'
+                '<p><small>如需重新授权，请回到 Gemini 的 MCP 连接器设置中重新点击连接。</small></p>'
+            )
+        return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{meta_refresh}
+<title>Antigravity Advisor - 授权成功</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }}
+  main {{ width: min(440px, calc(100vw - 32px)); padding: 28px; border-radius: 16px;
+         background: #1e293b; border: 1px solid #334155; box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+         text-align: center; }}
+  h1 {{ margin: 0 0 12px; font-size: 20px; color: #4ade80; }}
+  p {{ margin: 0 0 14px; font-size: 14px; color: #cbd5e1; line-height: 1.6; }}
+  .btn {{ display: inline-block; width: 100%; box-sizing: border-box; margin-top: 8px; padding: 12px;
+          border-radius: 10px; background: #0ea5e9; color: #082f49; font-weight: 700; font-size: 15px;
+          text-decoration: none; }}
+  .btn:hover {{ background: #38bdf8; }}
+  small {{ display: block; margin-top: 10px; color: #64748b; line-height: 1.5; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>✓ 授权成功</h1>
+  {action_html}
+</main>
+</body>
+</html>
+"""
+
     # ------------------------------------------------------------------
     # Token issuance / validation
     # ------------------------------------------------------------------
@@ -1075,6 +1160,14 @@ class RemoteAuthManager:
     async def handle_authorize_get(self, request: Request) -> Response:
         try:
             data = {key: request.query_params.get(key) for key in request.query_params.keys()}
+            accept = (request.headers.get("accept") or "").lower()
+            if (
+                not data
+                and "text/html" in accept
+                and request.cookies.get("ag_oauth_done") == "1"
+            ):
+                page = self._render_authorize_success_html(None)
+                return HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
             validated = self._validate_authorize_data(data)
             page = self._render_authorize_html(validated)
             return HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
@@ -1089,6 +1182,13 @@ class RemoteAuthManager:
             if isinstance(pin, list):
                 pin = pin[0] if pin else None
             if not self.consume_pin(pin):
+                wait = self.pin_lock_remaining()
+                if wait > 0:
+                    raise OAuthError(
+                        "pin_locked",
+                        f"too many incorrect PINs; retry in {wait}s or reset the PIN in the local console",
+                        status_code=429,
+                    )
                 raise OAuthError("invalid_pin", "one-time PIN is incorrect", status_code=401)
             code = secrets.token_urlsafe(32)
             now = self._clock()
@@ -1133,7 +1233,21 @@ class RemoteAuthManager:
                     "has_state": has_state,
                 },
             )
-            return RedirectResponse(location, status_code=303, headers=SECURITY_HEADERS)
+            accept = (request.headers.get("accept") or "").lower()
+            if "text/html" in accept:
+                page = self._render_authorize_success_html(location)
+                resp: Response = HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
+            else:
+                resp = RedirectResponse(location, status_code=303, headers=SECURITY_HEADERS)
+            resp.set_cookie(
+                "ag_oauth_done",
+                "1",
+                max_age=120,
+                path="/oauth/authorize",
+                httponly=True,
+                samesite="lax",
+            )
+            return resp
         except OAuthError as exc:
             return JSONResponse(exc.to_dict(), status_code=exc.status_code, headers=NO_STORE_HEADERS)
 

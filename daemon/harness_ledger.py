@@ -3,11 +3,174 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
+import secrets
 import sqlite3
+import stat
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+# ---------------------------------------------------------------------------
+# Worker receipts (shared with Queengravity's Subjects Hub)
+#
+# A receipt is HMAC-SHA256 over the execution facts, keyed by a secret that
+# this daemon owns. The Hub signs with the same secret, so either side can
+# verify a receipt on its own. Contract (keep both sides identical):
+#   key     = UTF-8 bytes of the secret string (trimmed)
+#   message = netstrings ("<utf8 byte length>:<utf8 bytes>,") of
+#             "agy-receipt-v2", task_id, worker_id, billing_domain,
+#             post_snapshot_hash, str(int(verify_exit_code))
+#   receipt = lowercase hex digest
+# Secret source: env AG_ADVISOR_DAEMON_SECRET, else <advisor home>/receipt.key
+# (64 hex chars, created once by the daemon, owner-only). The Hub reads the same
+# file (src/hub/receiptKey.ts); its own SUBJECT_HARNESS_RECEIPT_SECRET env wins
+# there, so only set that when it equals this daemon's secret.
+# Cross-language vectors: tests/test_receipt_signing.py and the Hub's
+# src/__tests__/receipt-signing.test.ts.
+# ---------------------------------------------------------------------------
+
+RECEIPT_VERSION = "v2"
+RECEIPT_TAG = "agy-receipt-v2"
+RECEIPT_SECRET_ENV = "AG_ADVISOR_DAEMON_SECRET"
+RECEIPT_KEY_FILENAME = "receipt.key"
+_MAX_RECEIPT_KEY_BYTES = 256
+
+
+def _netstring(value: str) -> bytes:
+    data = value.encode("utf-8")
+    return str(len(data)).encode("ascii") + b":" + data + b","
+
+
+def receipt_message(
+    *,
+    task_id: str,
+    worker_id: str,
+    billing_domain: str,
+    post_snapshot_hash: str = "",
+    verify_exit_code: int = 0,
+) -> bytes:
+    fields = (
+        RECEIPT_TAG,
+        str(task_id or ""),
+        str(worker_id or ""),
+        str(billing_domain or ""),
+        str(post_snapshot_hash or ""),
+        str(int(verify_exit_code)),
+    )
+    return b"".join(_netstring(field) for field in fields)
+
+
+def _is_receipt_key(raw: str) -> bool:
+    return len(raw) == 64 and all(c in "0123456789abcdef" for c in raw)
+
+
+def receipt_key_path(home: str | os.PathLike[str] | None = None) -> Path:
+    if home is not None:
+        return Path(home).expanduser() / RECEIPT_KEY_FILENAME
+    from daemon.auth import default_advisor_home
+
+    return default_advisor_home() / RECEIPT_KEY_FILENAME
+
+
+def _read_receipt_key_file(path: Path) -> str:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RECEIPT_KEY_BYTES:
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return raw if _is_receipt_key(raw) else ""
+
+
+def load_receipt_secret(home: str | os.PathLike[str] | None = None) -> str:
+    """Return the receipt secret, or "" when none is configured yet."""
+
+    env_secret = os.environ.get(RECEIPT_SECRET_ENV, "").strip()
+    if env_secret:
+        return env_secret
+    return _read_receipt_key_file(receipt_key_path(home))
+
+
+def ensure_receipt_key(
+    home: str | os.PathLike[str] | None = None,
+    *,
+    icacls_runner: Callable[..., Any] | None = None,
+) -> str:
+    """Create ``<home>/receipt.key`` once (owner-only) and return the active secret."""
+
+    existing = load_receipt_secret(home)
+    if existing:
+        return existing
+    from daemon.auth import secure_runtime_file
+
+    path = receipt_key_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_hex(32)
+    fd, tmp_name = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=str(path.parent))
+    tmp_path: Path | None = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, key.encode("ascii"))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        secure_runtime_file(tmp_path, icacls_runner=icacls_runner)
+        concurrent = _read_receipt_key_file(path)
+        if concurrent:
+            return concurrent
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return key
+
+
+def verify_signed_receipt(
+    receipt_sha256: str | None,
+    *,
+    task_id: str,
+    worker_id: str,
+    billing_domain: str,
+    post_snapshot_hash: str = "",
+    verify_exit_code: int = 0,
+    daemon_secret: str,
+) -> dict[str, Any]:
+    """Check a receipt by recomputing its HMAC with the shared secret."""
+
+    got = str(receipt_sha256 or "").strip().lower()
+    if len(got) != 64 or any(c not in "0123456789abcdef" for c in got):
+        return {"ok": False, "code": "RECEIPT_MISSING", "reason": "receipt_sha256 missing or malformed"}
+    if not str(daemon_secret or "").strip():
+        return {"ok": False, "code": "RECEIPT_KEY_MISSING", "reason": "no receipt secret is configured"}
+    if not task_id or not worker_id or not billing_domain:
+        return {"ok": False, "code": "RECEIPT_MISMATCH", "reason": "receipt fields incomplete"}
+    expected = compute_receipt_sha256(
+        task_id=task_id,
+        worker_id=worker_id,
+        billing_domain=billing_domain,
+        post_snapshot_hash=post_snapshot_hash,
+        verify_exit_code=verify_exit_code,
+        daemon_secret=daemon_secret,
+    )
+    if not hmac.compare_digest(expected, got):
+        return {"ok": False, "code": "RECEIPT_MISMATCH", "reason": "receipt signature mismatch"}
+    return {"ok": True, "code": "RECEIPT_VERIFIED_SIGNED"}
 
 
 def _utc_now() -> datetime:
@@ -29,19 +192,21 @@ def compute_receipt_sha256(
     billing_domain: str,
     post_snapshot_hash: str = "",
     verify_exit_code: int = 0,
-    daemon_secret: str = "",
+    daemon_secret: str,
 ) -> str:
-    payload = "|".join(
-        [
-            str(task_id or ""),
-            str(worker_id or ""),
-            str(billing_domain or ""),
-            str(post_snapshot_hash or ""),
-            str(int(verify_exit_code or 0)),
-            str(daemon_secret or ""),
-        ]
+    """HMAC-SHA256 receipt (contract above). Raises ValueError without a secret."""
+
+    secret = str(daemon_secret or "").strip()
+    if not secret:
+        raise ValueError("RECEIPT_KEY_MISSING: a receipt secret is required to sign receipts")
+    message = receipt_message(
+        task_id=task_id,
+        worker_id=worker_id,
+        billing_domain=billing_domain,
+        post_snapshot_hash=post_snapshot_hash,
+        verify_exit_code=verify_exit_code,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 class HarnessLedger:

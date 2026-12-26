@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from daemon.config import WorkspaceNotAllowedError, compute_workspace_id, normalize_workspace_path
 from daemon.desktop_store import DesktopStore
 from daemon.file_ops import _is_link_or_junction
+from daemon.proc_utils import hidden_subprocess_kwargs
 
 
 PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -343,9 +344,6 @@ class ProjectBootstrapService:
 
         init_git = bool(request.get("init_git", True))
         if init_git:
-            kwargs: dict[str, Any] = {}
-            if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
                 proc = subprocess.run(
                     ["git", "init"],
@@ -355,7 +353,7 @@ class ProjectBootstrapService:
                     encoding="utf-8",
                     errors="replace",
                     timeout=15,
-                    **kwargs,
+                    **hidden_subprocess_kwargs(),
                 )
             except Exception as exc:
                 try:
@@ -422,17 +420,15 @@ class ProjectBootstrapService:
                     exe = _find_antigravity_exe()
                     if exe is not None:
                         try:
-                            kwargs_gui: dict[str, Any] = {}
-                            if os.name == "nt":
-                                kwargs_gui["creationflags"] = (
-                                    getattr(subprocess, "DETACHED_PROCESS", 0)
-                                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                                )
+                            gui_creationflags = (
+                                getattr(subprocess, "DETACHED_PROCESS", 0)
+                                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            ) if os.name == "nt" else 0
                             subprocess.Popen(
                                 [str(exe), target_str],
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
-                                **kwargs_gui,
+                                creationflags=gui_creationflags,
                             )
                             launched_gui = True
                         except Exception as exc:

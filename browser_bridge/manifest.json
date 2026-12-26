@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Antigravity Advisor - Gemini PWA Bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0hjt0ZVRMW6Xpm5YRIDobGWJ25aq1lMNvSB9uN9EkF2J4PLWxghUH2x6/m6N4EsRFIiviG4/NM9MEhxOKixTkJNUw7oTiKjzXIEj+ksi4tuW4EBCIf5rSXcs2WOqZyhZnuABeQjIlTcMOBQpr2BTCL9GqrZ7RFn0pF+d4MgOaZe/Ps3tAN0UtTvJr7svC92r6XxUkUPfFPkxS3JukMzqShCBZ1dpEOjmLKZwsxsB/DS9meFDREh8TrCvlrGWzsnm1mp6S1lsytqTrsbn9F4Fh452rLVLTJfBn8QfGrq3fKVd/+RkD0V2W6aV6hX5rp1dHJOJtKnWPgCG8+rgLDcFswIDAQAB",
   "description": "Companion bridge between the local Advisor daemon (127.0.0.1:28799) and the Gemini PWA tab: auto-fill/send prompts, stream thinking/answers, and bind/fork chats.",
   "permissions": ["tabs", "storage", "alarms", "scripting"],
   "host_permissions": [

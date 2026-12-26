@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from daemon.config import AdvisorConfig, WorkspaceNotAllowedError, compute_workspace_id, is_path_within
+from daemon.path_policy import is_ambiguous_path, is_secret_path
 from daemon.proc_utils import git_hidden_env, hidden_subprocess_kwargs
 
 
@@ -36,6 +37,10 @@ class PathEscapeError(SnapshotError):
 
 class SymlinkEscapeError(PathEscapeError):
     """Raised when a symlink points outside the allowed workspace."""
+
+
+class SensitivePathError(SnapshotError):
+    """Raised for files that hold credentials or repository metadata."""
 
 
 class BinaryFileError(SnapshotError):
@@ -638,6 +643,9 @@ class SnapshotManager:
     ) -> str:
         root = self.validate_workspace(workspace_path)
         resolved = resolve_inside_workspace(root, relative_path)
+        real_rel = os.path.relpath(resolved, os.path.realpath(str(root)))
+        if is_ambiguous_path(relative_path) or is_secret_path(relative_path) or is_secret_path(real_rel):
+            raise SensitivePathError(f"sensitive files are not readable: {relative_path}")
         if not resolved.is_file():
             raise SnapshotError(f"not a regular workspace file: {relative_path}")
         if _is_binary_file(resolved):

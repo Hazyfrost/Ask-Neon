@@ -1,16 +1,4 @@
-# Secrets and local runtime configuration
-.env
-.env.*
-config.json
-runtime.json
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
-*.db
-*.log
-ag_env_report.json
-
-# Python caches and virtual environments
+# Python / test caches
 __pycache__/
 *.py[cod]
 *.pyo
@@ -18,12 +6,21 @@ __pycache__/
 .venv/
 venv/
 
-# Node dependencies and build caches
+# Local runtime / generated artifacts
 node_modules/
-npm-debug.log*
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+ag_env_report.json
+.env
+.env.*
 
-# OS / editor files
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+# Local agent runtime state (R34 backups, R36 plans/tasks/progress)
+.agent/
+
+# Machine-specific configuration (use config.example.json as the template)
+config.json
+.claude/settings.local.json
+
+# Local Claude-Cage import archives
+.claude-cage-imports/

@@ -299,9 +299,6 @@ _NON_LOOP_ACTIONS = tuple(
             "list_audit_logs",
             "audit_logs_cleanup",
             "cleanup_logs",
-            "remote_pin_get",
-            "get_remote_pin",
-            "pin_get",
             "pin_reset",
             "remote_pin_reset",
             "reset_remote_pin",
@@ -342,6 +339,11 @@ _AGENT_LOCAL_ONLY_OTHER_ACTIONS = frozenset(
         "add_workspace",
         "workspace_add_current",
         "add_current_workspace",
+        "remote_pin_get",
+        "get_remote_pin",
+        "pin_get",
+        "lead_resume",
+        "lead_handback",
     }
 )
 
@@ -1205,7 +1207,14 @@ class AgentControl:
                 else:
                     raise AgentControlError(400, "INVALID_REQUEST", "paused must be a bool")
             if target_paused is False:
-                self._require_auth(ctx, action, paused_writes=False)
+                raise AgentControlError(
+                    403,
+                    "ACTION_NOT_ALLOWED",
+                    "an agent can engage the Kill Switch but only the user can release it, "
+                    "in the overlay or local console",
+                    local_only=True,
+                    requested_action=action,
+                )
             session = self._resolve_session(ctx, required=False)
             sid = (session or {}).get("advisor_session_id") or ctx.get("advisor_session_id")
             paused_out = daemon.set_paused_writes(bool(target_paused))
@@ -1329,15 +1338,15 @@ class AgentControl:
             res = daemon.cleanup_logs()
             self._audit(action)
             return res if isinstance(res, dict) else {"ok": True, "result": res}
-        if action in ("remote_pin_get", "get_remote_pin", "pin_get"):
-            return {"ok": True, "pin": daemon.remote_auth.get_pin()}
         if action in ("pin_reset", "remote_pin_reset", "reset_remote_pin"):
             self._require_auth(ctx, "remote_pin_reset")
-            result = daemon.remote_auth.reset_pin(revoke_tokens=bool(ctx.get("revoke_tokens", False)))
+            result = dict(daemon.remote_auth.reset_pin(revoke_tokens=bool(ctx.get("revoke_tokens", False))))
+            result.pop("pin", None)
             self._audit("remote_pin_reset", detail={"revoke_tokens": bool(ctx.get("revoke_tokens", False))})
             return {"ok": True, **result}
         if action in ("revoke_remote_tokens", "remote_tokens_revoke"):
-            result = daemon.remote_auth.revoke_all_tokens(rotate_pin=bool(ctx.get("rotate_pin", False)))
+            result = dict(daemon.remote_auth.revoke_all_tokens(rotate_pin=bool(ctx.get("rotate_pin", False))))
+            result.pop("pin", None)
             self._audit("revoke_remote_tokens", detail={"rotate_pin": bool(ctx.get("rotate_pin", False))})
             return {"ok": True, **result}
         if action in ("open_login_window", "show_browser_window"):
@@ -1348,18 +1357,16 @@ class AgentControl:
             return res if isinstance(res, dict) else {"ok": bool(res)}
 
         if action in (
-            "lead_status", "lead_pause", "lead_resume", "lead_stop",
-            "lead_takeover", "lead_handback", "lead_commands",
+            "lead_status", "lead_pause", "lead_stop",
+            "lead_takeover", "lead_commands",
         ):
             from daemon.lead_api import LeadApiError, handle_lead_request
 
             mapping = {
                 "lead_status": "control_status",
                 "lead_pause": "pause",
-                "lead_resume": "resume",
                 "lead_stop": "stop",
                 "lead_takeover": "takeover",
-                "lead_handback": "handback",
                 "lead_commands": "list",
             }
             payload = dict(ctx)

@@ -260,6 +260,17 @@ class OverlayPatchWatcher:
 
         base_status = dict(self._cached_status or {})
         base_status["antigravity_running"] = running
+        removed_by_user = getattr(self.patcher, "removed_by_user", None)
+        removed = bool(callable(removed_by_user) and removed_by_user())
+        if base_status.get("mode") == "asar" and not removed:
+            # Keep the shared mod registration current so whichever tool owns
+            # app.asar can compose the overlay.  Cheap and idempotent.
+            register = getattr(self.patcher, "ensure_overlay_registration", None)
+            if callable(register):
+                try:
+                    register()
+                except Exception:
+                    pass
         build = getattr(self.patcher, "build_patch_status", None)
         if callable(build):
             summary = build(base_status, watcher_owner=self.watcher_owner)
@@ -319,6 +330,14 @@ class OverlayPatchWatcher:
             next_retry_at = None
             fail_count = 0
             self._exit_since = None
+        elif base_status.get("managed_by"):
+            # Another tool owns app.asar: never write it; it composes our
+            # registered fragment the next time it deploys.
+            state = "pending_owner"
+            detail = f"managed_by_owner:{base_status.get('managed_by')}"
+            last_error = None
+            next_retry_at = None
+            fail_count = 0
         elif backoff.get("locked"):
             state = "failed_backoff"
             next_retry_at = None
@@ -336,9 +355,9 @@ class OverlayPatchWatcher:
             state = "pending_close"
             detail = "settle_window"
             last_error = None
-        elif not self.enabled:
-            state = "pending_close" if running else "unknown"
-            detail = "auto_patch_disabled"
+        elif removed or not self.enabled:
+            state = "unknown"
+            detail = "removed_by_user" if removed else "auto_patch_disabled"
             last_error = None
         elif float(backoff.get("remaining_s") or 0.0) > 0:
             state = "failed_backoff"
@@ -347,7 +366,18 @@ class OverlayPatchWatcher:
             state = "patching"
             detail = "applying_patch"
             payload, code = self._apply_patch(resolved)
-            if code == 0 and payload.get("ok"):
+            if code == 0 and payload.get("action") == "deferred_to_owner":
+                state = "pending_owner"
+                detail = f"managed_by_owner:{payload.get('managed_by')}"
+                last_error = None
+                next_retry_at = None
+                fail_count = 0
+                self._cached_status = {
+                    **base_status,
+                    **{k: v for k, v in payload.items() if not k.startswith("_")},
+                    "antigravity_running": running,
+                }
+            elif code == 0 and payload.get("ok"):
                 clear = getattr(self.patcher, "clear_patch_failures", None)
                 if callable(clear):
                     try:

@@ -205,6 +205,13 @@ from daemon.loop_store import LoopStore
 from daemon.loop_workspace import LoopWorkspace
 from daemon.memory_store import MemoryNotFoundError, MemoryStore, MemoryValidationError
 from daemon.model_policy import build_model_policy
+from daemon.origin_guard import (
+    SURFACE_BRIDGE,
+    SURFACE_CONSOLE,
+    SURFACE_OVERLAY,
+    UI_SURFACES,
+    origin_guard_for,
+)
 from daemon.overlay_hub import OverlayHub, now_iso as overlay_now_iso
 from daemon import panel_console
 from daemon.project_context import (
@@ -230,6 +237,7 @@ from daemon.turn_scheduler import (
     session_identity,
     validate_bridge_tuple,
 )
+from daemon.path_policy import is_secret_path
 from daemon.perf_trace import PerfTracer
 from daemon.workspace_diff import collect_redacted_workdir_diff
 from daemon.redactor import (
@@ -388,7 +396,7 @@ def _is_sensitive_data_path(rel_path: str) -> bool:
     parts = [part.lower() for part in rel_path.replace("\\", "/").strip("/").split("/") if part]
     if not parts:
         return True
-    if any(part in _DATA_REQUEST_SENSITIVE_DIR_PARTS for part in parts):
+    if is_secret_path(rel_path) or any(part in _DATA_REQUEST_SENSITIVE_DIR_PARTS for part in parts):
         return True
     base = parts[-1]
     if base in _DATA_REQUEST_SENSITIVE_BASENAMES:
@@ -1456,6 +1464,9 @@ class AdvisorDaemon:
         )
         self.kill_switch = self.remote_auth.kill_switch
         self.directive_store = DirectiveStore(self.db)
+        from daemon.relay_bus import RelayBus
+
+        self.relay_bus = RelayBus(self.db, publish_cb=self._overlay_publish)
         self.advisor_lead = AdvisorLeadManager(self)
         self.tunnel_manager = tunnel_manager or TunnelManager(
             local_port=config.local_port,
@@ -1608,8 +1619,7 @@ class AdvisorDaemon:
             return self._active_session_id
 
     def _latest_journal_seq(self) -> int:
-        rows = self.db.list_events(boot_id=self.boot_id, after_seq=0, limit=10000)
-        return int(rows[-1]["seq"]) if rows else 0
+        return self.db.latest_event_seq(self.boot_id)
 
     def _advisor_lead_status_for(
         self,
@@ -1730,6 +1740,75 @@ class AdvisorDaemon:
             return res if isinstance(res, dict) else {"registered": False}
         except Exception:
             return {"registered": False, "reason": "exception"}
+
+    def handle_advisor_relay_op(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        default_sender: str = "antigravity",
+        default_recipient: str = "gemini",
+    ) -> dict[str, Any]:
+        from daemon.config import compute_hub_workspace_id
+        from daemon.relay_bus import RelayBusError
+
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "error": "INVALID_REQUEST", "message": "payload must be an object"}
+        action = str(payload.get("action") or "poll").strip().lower()
+        ws_id = str(payload.get("workspace_id") or payload.get("workspaceId") or "").strip()
+        ws_path = str(payload.get("workspace_path") or payload.get("workspacePath") or "").strip()
+        if ws_path and not ws_id:
+            try:
+                resolved = self.config.ensure_allowed_workspace(ws_path)
+                ws_id = compute_hub_workspace_id(resolved)
+            except Exception:
+                ws_id = compute_hub_workspace_id(ws_path)
+        adv_sid = str(payload.get("advisor_session_id") or payload.get("advisorSessionId") or "").strip()
+        channel = str(payload.get("channel") or "").strip()
+        try:
+            if action in ("send", "post", "upload"):
+                msg = self.relay_bus.post(
+                    sender=str(payload.get("sender") or default_sender),
+                    recipient=str(payload.get("recipient") or default_recipient),
+                    body=str(payload.get("body") or payload.get("message") or payload.get("text") or ""),
+                    title=str(payload.get("title") or ""),
+                    kind=str(payload.get("kind") or "message"),
+                    workspace_id=ws_id,
+                    advisor_session_id=adv_sid,
+                    channel=channel or "default",
+                    reply_to=str(payload.get("reply_to") or ""),
+                    attachments=payload.get("attachments") if isinstance(payload.get("attachments"), list) else None,
+                )
+                return {"ok": True, "message": msg}
+            if action in ("poll", "read", "inbox", "list", "wait"):
+                default_wait = 25000 if action == "wait" else 0
+                raw_wait = payload.get("wait_ms")
+                wait_ms = int(raw_wait) if raw_wait is not None else default_wait
+                target_recipient = payload.get("recipient")
+                if target_recipient is None:
+                    # Readers default to messages addressed to themselves (i.e. default_sender)
+                    target_recipient = default_sender
+                return self.relay_bus.poll(
+                    since_seq=int(payload.get("since_seq") or 0),
+                    recipient=str(target_recipient) if target_recipient else None,
+                    sender=str(payload.get("sender") or "") or None,
+                    workspace_id=ws_id or None,
+                    advisor_session_id=adv_sid or None,
+                    channel=channel or None,
+                    unacked_only=bool(payload.get("unacked_only")),
+                    limit=int(payload.get("limit") or 50),
+                    wait_ms=wait_ms,
+                )
+            if action == "ack":
+                mids = payload.get("message_ids")
+                if isinstance(mids, str):
+                    mids = [mids]
+                if not isinstance(mids, list):
+                    mid_single = payload.get("message_id")
+                    mids = [str(mid_single)] if mid_single else []
+                return self.relay_bus.ack(mids)
+            return {"ok": False, "error": "INVALID_ACTION", "message": f"unsupported relay action: {action}"}
+        except RelayBusError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message, "status": exc.status_code}
 
     def handle_advisor_directive_op(
         self,
@@ -2975,6 +3054,96 @@ class AdvisorDaemon:
                 inactive_opacity=int(state.get("inactive_opacity") or 192)
             )
         return True, None, None
+
+    def request_gemini_ui_switch(
+        self,
+        advisor_session_id: str,
+        *,
+        model: str | None = None,
+        thinking: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist and push a merged silent set_gemini_ui command to pwa_bridge (zero focus steal)."""
+        from daemon.model_policy import normalize_model_name, normalize_thinking_level
+
+        sid = str(advisor_session_id or "").strip()
+        if not sid:
+            return {"ok": False, "code": "SESSION_REQUIRED", "message": "advisor_session_id is required"}
+        session = self.db.get_session(sid)
+        if session is None:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": f"unknown advisor_session_id: {sid}"}
+        req_model: str | None = None
+        if isinstance(model, str) and model.strip():
+            norm_m = normalize_model_name(model.strip())
+            req_model = (norm_m or model.strip())[:80]
+        req_thinking: str | None = None
+        if isinstance(thinking, str) and thinking.strip():
+            norm_t = normalize_thinking_level(thinking.strip())
+            req_thinking = (norm_t or thinking.strip())[:40]
+        if not req_model and not req_thinking:
+            return {"ok": False, "code": "INVALID_REQUEST", "message": "model or thinking_level is required"}
+
+        with self._gemini_ui_lock:
+            prefs = dict(self._gemini_ui_prefs.get(sid) or {})
+            if req_model:
+                prefs["model"] = req_model
+            if req_thinking:
+                prefs["thinking"] = req_thinking
+            self._gemini_ui_prefs[sid] = prefs
+        try:
+            fresh = self.db.get_session(sid)
+            if fresh is not None:
+                upd: dict[str, Any] = {}
+                if req_model:
+                    upd["preferred_model"] = req_model
+                if req_thinking:
+                    upd["preferred_thinking"] = req_thinking
+                if upd:
+                    self.db.update_session_fields(sid, expected_version=int(fresh["version"]), **upd)
+        except Exception:
+            pass
+
+        ag_id = str(session.get("ag_session_id") or "")
+        gemini_url = session.get("gemini_chat_url")
+        cmd = {
+            "type": "set_gemini_ui",
+            "advisor_session_id": sid,
+            "ag_session_id": ag_id,
+            "gemini_chat_url": gemini_url,
+            "model": req_model,
+            "thinking": req_thinking,
+            "inspect": True,
+            "silent": True,
+            "created_at": overlay_now_iso(),
+        }
+        bridge_connected = bool(self.ws_hub.has_role("pwa_bridge"))
+        if bridge_connected:
+            try:
+                self.ws_hub.publish(cmd, roles={"pwa_bridge"})
+            except Exception:
+                bridge_connected = False
+        if not bridge_connected:
+            pending = getattr(self, "_pending_ui_switches", None)
+            if not isinstance(pending, dict):
+                pending = {}
+                setattr(self, "_pending_ui_switches", pending)
+            pending[sid] = cmd
+        current_ui_state = None
+        try:
+            with self._gemini_ui_lock:
+                current_ui_state = dict(self._gemini_ui_state.get(sid) or {})
+        except Exception:
+            current_ui_state = None
+        return {
+            "ok": True,
+            "advisor_session_id": sid,
+            "requested_model": req_model,
+            "requested_thinking": req_thinking,
+            "dispatched": bridge_connected,
+            "deferred": not bridge_connected,
+            "queued": not bridge_connected,
+            "bridge_connected": bridge_connected,
+            "current_ui_state": current_ui_state,
+        }
 
     def _update_shell_anchor(self, anchor: dict[str, Any]) -> dict[str, Any]:
         with self._shell_lock:
@@ -7504,8 +7673,33 @@ class AdvisorDaemon:
                     workspace_strategy=payload.get("workspace_strategy"),
                     client_action_id=payload.get("client_action_id"),
                 )
-            elif action in ("list_directives", "get_advisor_lead", "confirm_directive", "reject_directive"):
-                if action in ("list_directives", "get_advisor_lead"):
+            elif action in ("list_directives", "get_advisor_lead", "confirm_directive", "reject_directive", "set_full_auto_mode"):
+                if action == "set_full_auto_mode":
+                    enabled = bool(payload.get("enabled"))
+                    self.advisor_lead.set_full_auto_mode(enabled)
+                    inbox = self.advisor_lead.list_inbox(
+                        workspace_id=session.get("workspace_id"),
+                        advisor_session_id=str(sid),
+                        limit=20,
+                    )
+                    lead_st = self._advisor_lead_status_for(session)
+                    self._overlay_publish(
+                        {
+                            "type": "advisor_lead_updated",
+                            "step": "advisor_lead_updated",
+                            "advisor_session_id": str(sid),
+                            "advisor_lead": lead_st,
+                            "directives": inbox.get("directives", []),
+                        },
+                        target_session_id=str(sid),
+                    )
+                    res = {
+                        "ok": True,
+                        "full_auto_mode": enabled,
+                        "directives": inbox.get("directives", []),
+                        "advisor_lead": lead_st,
+                    }
+                elif action in ("list_directives", "get_advisor_lead"):
                     inbox = self.advisor_lead.list_inbox(
                         workspace_id=session.get("workspace_id"),
                         advisor_session_id=str(sid),
@@ -13286,9 +13480,28 @@ class AdvisorDaemon:
                 except Exception:
                     pass
 
+    def _reconcile_leftover_tunnels(self) -> None:
+        reconcile = getattr(self.tunnel_manager, "reconcile_leftovers", None)
+        if not callable(reconcile):
+            return
+        self.tunnel_manager.status()  # so that status() can answer while this runs
+
+        def run() -> None:
+            try:
+                status = reconcile()
+                if status.get("running"):
+                    self._audit_auth("tunnel_adopted", {"provider": status.get("provider")})
+                    self._on_tunnel_auto_state(status)
+            except Exception:
+                logging.getLogger("advisor.daemon").exception("could not check for leftover tunnels")
+
+        # The provider's CLI can take seconds; startup must not wait for it.
+        threading.Thread(target=run, name="advisor-tunnel-reconcile", daemon=True).start()
+
     def _start_tunnel_idle_watcher(self) -> None:
         timeout_minutes = int(getattr(self.config, "tunnel_idle_timeout_minutes", 0) or 0)
-        if timeout_minutes <= 0:
+        keep_with_ag = bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False))
+        if timeout_minutes <= 0 and not keep_with_ag:
             return
         if self._tunnel_idle_thread is not None and self._tunnel_idle_thread.is_alive():
             return
@@ -13307,7 +13520,87 @@ class AdvisorDaemon:
             thread.join(timeout=5.0)
         self._tunnel_idle_thread = None
 
+    @staticmethod
+    def _is_antigravity_running() -> bool:
+        try:
+            import psutil
+
+            for proc in psutil.process_iter(["name"]):
+                name = str((proc.info or {}).get("name") or "").lower()
+                if name in {"antigravity.exe", "antigravity"}:
+                    return True
+            return False
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                out = subprocess.check_output(
+                    ["tasklist", "/FI", "IMAGENAME eq Antigravity.exe", "/NH"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                return "antigravity.exe" in out.lower()
+            except Exception:
+                return False
+        return False
+
+    def run_tunnel_antigravity_check(
+        self,
+        *,
+        now: float | None = None,
+        ag_running: bool | None = None,
+    ) -> str:
+        if not bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False)):
+            return "disabled"
+        now_ts = time.monotonic() if now is None else float(now)
+        running_ag = self._is_antigravity_running() if ag_running is None else bool(ag_running)
+        grace_s = max(0.0, float(getattr(self.config, "tunnel_antigravity_grace_seconds", 30) or 0))
+        with self.op_lock:
+            try:
+                st = self.tunnel_manager.status()
+            except Exception:
+                return "error"
+            tunnel_up = bool(st.get("running"))
+            if running_ag:
+                self._tunnel_ag_absent_since = None
+                if tunnel_up:
+                    return "alive"
+                if getattr(self, "_tunnel_manual_stopped", False):
+                    return "manual_stopped"
+                last_try = float(getattr(self, "_tunnel_ag_last_attempt", 0.0) or 0.0)
+                if last_try > 0.0 and (now_ts - last_try) < 15.0:
+                    return "backoff"
+                self._tunnel_ag_last_attempt = now_ts
+                try:
+                    self.start_tunnel()
+                    return "started"
+                except Exception:
+                    return "start_failed"
+            # Antigravity not running
+            absent_since = getattr(self, "_tunnel_ag_absent_since", None)
+            if absent_since is None:
+                self._tunnel_ag_absent_since = now_ts
+                return "grace" if grace_s > 0 else "idle"
+            if (now_ts - float(absent_since)) < grace_s:
+                return "grace"
+            self._tunnel_manual_stopped = False
+            if tunnel_up:
+                try:
+                    self.tunnel_manager.stop()
+                    self._broadcast_tunnel_state()
+                    return "stopped"
+                except Exception:
+                    return "stop_failed"
+            return "idle"
+
     def _tunnel_idle_loop(self) -> None:
+        keep_with_ag = bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False))
+        if keep_with_ag and not self._tunnel_idle_stop_event.wait(1.5):
+            try:
+                self.run_tunnel_antigravity_check()
+            except Exception:
+                pass
         while not self._tunnel_idle_stop_event.is_set():
             raw_interval = self.tunnel_idle_check_interval_seconds
             if isinstance(raw_interval, bool):
@@ -13316,9 +13609,13 @@ class AdvisorDaemon:
                 interval = max(0.01, float(raw_interval))
             except (TypeError, ValueError):
                 interval = DEFAULT_TUNNEL_IDLE_CHECK_INTERVAL_SECONDS
+            if keep_with_ag:
+                interval = min(interval, 10.0)
             if self._tunnel_idle_stop_event.wait(interval):
                 break
             try:
+                if keep_with_ag:
+                    self.run_tunnel_antigravity_check()
                 self.run_tunnel_idle_check()
             except Exception:
                 pass
@@ -13372,6 +13669,8 @@ class AdvisorDaemon:
 
     def run_tunnel_idle_check(self, *, now: float | None = None) -> bool:
         with self.op_lock:
+            if bool(getattr(self.config, "tunnel_keep_alive_while_antigravity_running", False)) and self._is_antigravity_running():
+                return False
             timeout_minutes = int(getattr(self.config, "tunnel_idle_timeout_minutes", 0) or 0)
             if timeout_minutes <= 0:
                 return False
@@ -13493,7 +13792,28 @@ class AdvisorDaemon:
                         "remote_port": self.config.remote_port,
                     },
                 )
+                # Shared worker-receipt secret, read by the Hub as well. Without it
+                # Hub receipts fail closed (RECEIPT_KEY_MISSING), so report but go on.
+                try:
+                    from daemon.harness_ledger import ensure_receipt_key
+
+                    ensure_receipt_key(
+                        self.local_auth.home_dir,
+                        icacls_runner=getattr(self.local_auth, "_icacls_runner", None),
+                    )
+                except Exception as exc:
+                    self.db.append_event(
+                        boot_id=self.boot_id,
+                        event_type="receipt_key_unavailable",
+                        payload={"error": str(exc)[:300]},
+                    )
                 self.recover_hanging_tasks()
+                try:
+                    from daemon.desktop_store import DesktopStore
+
+                    DesktopStore(self.db).release_stale_writers()
+                except Exception:
+                    logging.getLogger("advisor.daemon").exception("could not free stale writers")
                 try:
                     self.auto_handoff.recover_pending()
                 except Exception:
@@ -13508,6 +13828,7 @@ class AdvisorDaemon:
                     pass
                 self._start_ttl_cleanup_thread()
                 self._start_tunnel_idle_watcher()
+                self._reconcile_leftover_tunnels()
                 try:
                     from daemon.patch_watcher import OverlayPatchWatcher
 
@@ -16227,6 +16548,7 @@ class AdvisorDaemon:
 
     def start_tunnel(self) -> dict[str, Any]:
         with self.op_lock:
+            self._tunnel_manual_stopped = False
             try:
                 status = self.tunnel_manager.start()
             except TunnelNotInstalledError as exc:
@@ -16263,6 +16585,7 @@ class AdvisorDaemon:
 
     def stop_tunnel(self) -> dict[str, Any]:
         with self.op_lock:
+            self._tunnel_manual_stopped = True
             try:
                 status = self.tunnel_manager.stop()
             except TunnelError as exc:
@@ -16483,6 +16806,21 @@ class AdvisorDaemon:
         except ProjectContextError as exc:
             raise ApiError(400, exc.code, exc.message) from exc
 
+        task_key = {
+            "workspace_id": workspace_id,
+            "ag_session_id": ag_session_id,
+            "execution_id": execution_id,
+            "event_id": event_id,
+        }
+        # git can take seconds on a large repository, and everything else in the
+        # daemon needs op_lock, so take the snapshot before the lock.
+        snapshot = None
+        if self.db.get_task_by_unique(**task_key) is None:
+            try:
+                snapshot = self.snapshot_manager.capture_snapshot(resolved)
+            except Exception as exc:
+                raise ApiError(422, "SNAPSHOT_FAILED", str(exc)) from exc
+
         with self.op_lock:
             try:
                 session = self.fork_engine.ensure_session(resolved, ag_session_id)
@@ -16491,12 +16829,7 @@ class AdvisorDaemon:
             except WorkspaceNotAllowedError as exc:
                 raise ApiError(403, "WORKSPACE_NOT_ALLOWED", str(exc)) from exc
 
-            existing = self.db.get_task_by_unique(
-                workspace_id=workspace_id,
-                ag_session_id=ag_session_id,
-                execution_id=execution_id,
-                event_id=event_id,
-            )
+            existing = self.db.get_task_by_unique(**task_key)
             if existing is not None:
                 cached_doc = None
                 if existing.get("review_state") == ReviewState.READY.value and existing.get("verdict") in (
@@ -16526,10 +16859,6 @@ class AdvisorDaemon:
             session = self.db.get_session(session["advisor_session_id"]) or session
             existing_tasks = self.db.list_tasks(advisor_session_id=session["advisor_session_id"], limit=1000)
 
-            try:
-                snapshot = self.snapshot_manager.capture_snapshot(resolved)
-            except Exception as exc:
-                raise ApiError(422, "SNAPSHOT_FAILED", str(exc)) from exc
             try:
                 memories = self.memory_store.list(workspace_id, active_only=True)
                 package = self.git_context.build(
@@ -17767,6 +18096,26 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
             },
         )
 
+    # Decisions that only the person at the screen may take. The Bearer token is
+    # not enough: the stdio MCP bridge holds it too, on behalf of the model.
+    _UI_ONLY_ROUTES = re.compile(
+        r"/api/(?:desktop/approvals/[^/]+/decide"
+        r"|desktop/bindings(?:/[^/]+/(?:takeover|release|t1-grant|handshake))?"
+        r"|lead/(?:resume|handback)|lead/commands/[^/]+/confirm"
+        r"|harness/turbo/grant)"
+    )
+
+    def _ui_surface_required() -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "ok": False,
+                "error": "UI_SURFACE_REQUIRED",
+                "error_code": "UI_SURFACE_REQUIRED",
+                "message": "this decision must be made in the Advisor overlay or local console",
+            },
+        )
+
     @app.middleware("http")
     async def local_security_middleware(request: Request, call_next):
         host_header = request.headers.get("host")
@@ -17780,18 +18129,18 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                 },
             )
         path = request.url.path
+        cors_headers: dict[str, str] = {}
         if path == "/api" or path.startswith("/api/"):
-            origin = request.headers.get("origin")
-            if origin is not None and str(origin).strip():
-                origin_value = str(origin).strip()
-                console_origin = f"http://127.0.0.1:{int(daemon.config.local_port)}"
-                origin_ok = origin_value == console_origin
-                if not origin_ok and path == "/api/shell/workdir_diff":
+            origin = str(request.headers.get("origin") or "").strip()
+            surface: str | None = None
+            if origin:
+                surface = await asyncio.to_thread(origin_guard_for(daemon).classify, origin)
+                origin_ok = surface == SURFACE_CONSOLE
+                if surface == SURFACE_OVERLAY:
+                    origin_ok = path.startswith("/api/desktop/") or path == "/api/shell/workdir_diff"
+                elif surface == SURFACE_BRIDGE:
                     # Browser-extension bridge keeps using its own origin for workdir diff only.
-                    origin_ok = origin_value.startswith("chrome-extension://") or origin_value in (
-                        "vscode-file://vscode-app",
-                        "vscode-file://vscode-app/",
-                    )
+                    origin_ok = path == "/api/shell/workdir_diff"
                 if not origin_ok:
                     return JSONResponse(
                         status_code=403,
@@ -17801,6 +18150,17 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                             "message": "Origin is not allowed for local admin API",
                         },
                     )
+                if surface != SURFACE_CONSOLE:
+                    cors_headers = _overlay_cors_headers(origin)
+                    if request.method == "OPTIONS":
+                        return Response(status_code=204, headers=cors_headers)
+            request.state.ui_surface = surface
+            if (
+                request.method == "POST"
+                and surface not in UI_SURFACES
+                and _UI_ONLY_ROUTES.fullmatch(path)
+            ):
+                return _ui_surface_required()
             if not daemon.local_auth.verify_bearer_header(request.headers.get("authorization")):
                 return JSONResponse(
                     status_code=401,
@@ -17809,13 +18169,16 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                         "error": "UNAUTHORIZED",
                         "message": "missing or invalid local Bearer token",
                     },
-                    headers={"WWW-Authenticate": "Bearer"},
+                    headers={"WWW-Authenticate": "Bearer", **cors_headers},
                 )
         tracer = getattr(daemon, "perf_tracer", None)
         if not bool(tracer is not None and getattr(tracer, "enabled", False)):
-            return await call_next(request)
+            response = await call_next(request)
+            response.headers.update(cors_headers)
+            return response
         started = time.perf_counter()
         response = await call_next(request)
+        response.headers.update(cors_headers)
         try:
             tracer.record(
                 "http",
@@ -17830,31 +18193,14 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     overlay_dir = Path(__file__).resolve().parent / "static" / "overlay"
 
     def _overlay_origin_allowed(origin: str | None) -> bool:
-        if not isinstance(origin, str) or not origin.strip():
-            return False
-        value = origin.strip()
-        if value in ("vscode-file://vscode-app", "vscode-file://vscode-app/"):
-            return True
-        if value.startswith("chrome-extension://"):
-            return True
-        try:
-            parsed = urlparse(value)
-        except Exception:
-            return False
-        if parsed.scheme in ("http", "https") and parsed.hostname in (
-            "127.0.0.1",
-            "localhost",
-            "::1",
-        ):
-            return True
-        return False
+        return origin_guard_for(daemon).classify(origin) is not None
 
     def _overlay_cors_headers(origin: str) -> dict[str, str]:
         return {
             "Access-Control-Allow-Origin": origin,
             "Vary": "Origin",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, X-Advisor-Overlay, X-Advisor-Bridge",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Advisor-Overlay, X-Advisor-Bridge",
             "Access-Control-Max-Age": "600",
             "Cache-Control": "no-store",
         }
@@ -17884,7 +18230,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.options("/overlay/handshake")
     async def overlay_handshake_options(request: Request) -> Response:
         origin = request.headers.get("origin")
-        if not _overlay_origin_allowed(origin):
+        if not await asyncio.to_thread(_overlay_origin_allowed, origin):
             return JSONResponse(
                 status_code=403,
                 content={
@@ -17899,7 +18245,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/overlay/handshake")
     async def overlay_handshake(request: Request) -> Response:
         origin = request.headers.get("origin")
-        if not _overlay_origin_allowed(origin):
+        if not await asyncio.to_thread(_overlay_origin_allowed, origin):
             return JSONResponse(
                 status_code=403,
                 content={
@@ -18079,10 +18425,12 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         return {"ok": True, "paused_writes": daemon.kill_switch.is_paused()}
 
     @app.post("/api/paused-writes")
-    def api_set_paused(body: PausedBody) -> dict[str, Any]:
+    def api_set_paused(body: PausedBody, request: Request) -> Any:
         value = body.paused if body.paused is not None else body.paused_writes
         if value is None:
             raise ApiError(400, "INVALID_REQUEST", "paused or paused_writes is required")
+        if not value and getattr(request.state, "ui_surface", None) not in UI_SURFACES:
+            return _ui_surface_required()
         paused = daemon.set_paused_writes(bool(value))
         return {"ok": True, "paused_writes": paused}
 
@@ -18874,7 +19222,7 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.get("/api/v1/directives/next")
     def api_directives_next(workspace_path: str = "", wait_ms: int | None = None) -> Any:
         row = _directive_http(
-            lambda: daemon.advisor_lead.next_directive(workspace_path)
+            lambda: daemon.advisor_lead.next_directive(workspace_path, wait_ms=wait_ms)
         )
         if row is None:
             return Response(status_code=204)
@@ -18946,6 +19294,24 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
             )
         )
 
+    @app.post("/api/v1/lead/full-auto")
+    def api_lead_full_auto(body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(status_code=400, detail={"ok": False, "code": "INVALID_REQUEST", "message": "enabled (boolean) is required"})
+        res = daemon.advisor_lead.set_full_auto_mode(bool(body["enabled"]))
+        lead_st = daemon._advisor_lead_status_for(None)
+        try:
+            daemon._overlay_publish(
+                {
+                    "type": "advisor_lead_updated",
+                    "step": "advisor_lead_updated",
+                    "advisor_lead": lead_st,
+                }
+            )
+        except Exception:
+            pass
+        return {**res, "advisor_lead": lead_st}
+
     @app.post("/api/v1/directives/{directive_id}/confirm")
     def api_directives_confirm(directive_id: str) -> dict[str, Any]:
         return _directive_http(
@@ -18965,6 +19331,60 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/api/mcp/advisor_directive_op")
     def api_mcp_advisor_directive_op(body: dict[str, Any]) -> dict[str, Any]:
         return daemon.handle_advisor_directive_op(body, origin_surface="local_bridge")
+
+    @app.post("/api/mcp/advisor_relay_op")
+    def api_mcp_advisor_relay_op(body: dict[str, Any]) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(body, default_sender="antigravity", default_recipient="gemini")
+
+    @app.post("/api/v1/relay/send")
+    def api_v1_relay_send(body: dict[str, Any]) -> dict[str, Any]:
+        res = daemon.handle_advisor_relay_op(
+            {**(body if isinstance(body, dict) else {}), "action": "send"},
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status") or 400), detail=res)
+        return res
+
+    @app.get("/api/v1/relay/messages")
+    def api_v1_relay_messages(
+        since_seq: int = 0,
+        recipient: str | None = None,
+        sender: str | None = None,
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        channel: str | None = None,
+        unacked_only: bool = False,
+        limit: int = 50,
+        wait_ms: int = 0,
+    ) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(
+            {
+                "action": "wait" if wait_ms > 0 else "poll",
+                "since_seq": since_seq,
+                "recipient": recipient if recipient is not None else "all",
+                "sender": sender,
+                "workspace_path": workspace_path,
+                "workspace_id": workspace_id,
+                "advisor_session_id": advisor_session_id,
+                "channel": channel,
+                "unacked_only": unacked_only,
+                "limit": limit,
+                "wait_ms": wait_ms,
+            },
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
+
+    @app.post("/api/v1/relay/ack")
+    def api_v1_relay_ack(body: dict[str, Any]) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(
+            {**(body if isinstance(body, dict) else {}), "action": "ack"},
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
 
     @app.post("/api/mcp/advisor_push")
     def api_mcp_advisor_push(body: PushBody) -> dict[str, Any]:
@@ -19198,7 +19618,15 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         return _lead_call({**(body or {}), "action": "stop"}, local_ui=True)
 
     @app.post("/api/lead/control")
-    def api_lead_control(body: dict[str, Any]) -> Any:
+    def api_lead_control(body: dict[str, Any], request: Request) -> Any:
+        requested = {
+            str(body.get(key) or "").strip().lower().removeprefix("lead_")
+            for key in ("action", "control_action", "op")
+        }
+        if requested & {"confirm", "resume", "handback"} and (
+            getattr(request.state, "ui_surface", None) not in UI_SURFACES
+        ):
+            return _ui_surface_required()
         return _lead_call({**body, "action": body.get("action") or "control"}, local_ui=True)
 
     @app.post("/api/mcp/lead_command_op")
@@ -19545,7 +19973,8 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
         except Exception as exc:
             raise ApiError(400, "INVALID_HOOK_PAYLOAD", f"invalid JSON payload: {exc}") from exc
         try:
-            return daemon.hook_filter.handle_event(payload)
+            # Takes op_lock; on the event loop it would stall every other request.
+            return await asyncio.to_thread(daemon.hook_filter.handle_event, payload)
         except HookFilterError as exc:
             raise ApiError(exc.status_code, exc.code, exc.message) from exc
 
@@ -19560,7 +19989,14 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
                 pass
             return
         role = (websocket.query_params.get("role") or "legacy").strip().lower()
-        if role not in ("legacy", "ag_overlay", "pwa_bridge"):
+        ws_origin = (websocket.headers.get("origin") or "").strip()
+        origin_ok = True
+        if ws_origin:  # native clients send none; browsers always do
+            ws_surface = await asyncio.to_thread(origin_guard_for(daemon).classify, ws_origin)
+            origin_ok = (
+                ws_surface == SURFACE_BRIDGE if role == "pwa_bridge" else ws_surface in UI_SURFACES
+            )
+        if not origin_ok or role not in ("legacy", "ag_overlay", "pwa_bridge"):
             try:
                 await websocket.accept()
                 await websocket.close(code=4001)

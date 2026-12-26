@@ -3048,7 +3048,7 @@
       return { ok: false, code: "send_button_failed", message: "send button failed", detail: null, ...idemMeta("FAILED") };
     }
     const clickedAtMs = Date.now();
-    const confirmation = await waitForPromptSubmitConfirmation(input, text, 1500);
+    const confirmation = await waitForPromptSubmitConfirmation(input, text, 5000);
     if (!confirmation || !confirmation.confirmed) {
       pendingSend = null;
       return {

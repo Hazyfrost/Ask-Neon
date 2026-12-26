@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from daemon.path_policy import is_secret_dir
+
 
 DEFAULT_GEM_URL_PLACEHOLDER = "【粘贴你的固定 Gem 链接】"
 GEMINI_APP_PREFIX = "https://gemini.google.com/"
@@ -46,8 +48,10 @@ def compute_workspace_id(workspace_path: str | os.PathLike[str]) -> str:
 def compute_hub_workspace_id(workspace_path: str | os.PathLike[str]) -> str:
     """Hub-compatible workspace id: 'ws_' + sha256(realpath case-preserving)[:12].
 
-    Mirrors Hub's computeWorkspaceId(path.resolve(workspacePath)) so Gemini-lead
-    scope and BossFacts keys agree across the daemon/Hub boundary.
+    This is the reference implementation: the Hub's computeWorkspaceId
+    (Queengravity src/hub/bridges/advisorSnapshot.ts) mirrors it with the same
+    realpath canonicalization, so Gemini-lead scope, BossFacts and manager-queue
+    keys agree across the daemon/Hub boundary. Change both sides together.
     """
 
     resolved = normalize_workspace_path(workspace_path)
@@ -107,12 +111,17 @@ class AdvisorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     allowed_workspaces: list[str] = Field(min_length=1)
+    # Extra origins allowed to act as an Advisor UI; see daemon/origin_guard.py.
+    trusted_extension_ids: list[str] = Field(default_factory=list, max_length=16)
+    trusted_overlay_exe_dirs: list[str] = Field(default_factory=list, max_length=16)
     db_path: str = "~/.ag-advisor/advisor.sqlite3"
     local_port: int = Field(default=28799, ge=1, le=65535)
     remote_port: int = Field(default=28800, ge=1, le=65535)
     tunnel_provider: Literal["tailscale", "cloudflared"] = "tailscale"
     default_gem_url: str = ""
     tunnel_idle_timeout_minutes: int = Field(default=30, ge=0)
+    tunnel_keep_alive_while_antigravity_running: bool = False
+    tunnel_antigravity_grace_seconds: int = Field(default=30, ge=0, le=600)
     auto_start_tunnel_on_push: bool = False
     ephemeral_chat_mode: bool = True
     paused_writes: bool = False
@@ -247,6 +256,7 @@ class AdvisorConfig(BaseModel):
     r44_max_transient_retries: int = Field(default=1, ge=0, le=10)
     r44_receipt_max_bytes: int = Field(default=1536, ge=256, le=65536)
     # R47: read-only file analysis offload to low-cost/free external workers.
+    remote_mcp_profile: Literal["full", "lean"] = "full"
     r46_file_offload_enabled: bool = False
     r46_file_offload_allow_external_egress: bool = False
     r46_file_offload_allowed_tiers: list[Literal["free", "cheap"]] = Field(
@@ -506,10 +516,13 @@ class AdvisorConfig(BaseModel):
         for allowed in self.allowed_workspaces:
             allowed_norm = os.path.normcase(allowed)
             try:
-                if os.path.commonpath([resolved_norm, allowed_norm]) == allowed_norm:
-                    return resolved
+                if os.path.commonpath([resolved_norm, allowed_norm]) != allowed_norm:
+                    continue
             except ValueError:
                 continue
+            if is_secret_dir(os.path.relpath(resolved_norm, allowed_norm)):
+                raise WorkspaceNotAllowedError("repository metadata and credential directories are not workspaces")
+            return resolved
         raise WorkspaceNotAllowedError(f"workspace is not in allowed_workspaces: {resolved}")
 
     def workspace_id_for(self, workspace_path: str | os.PathLike[str]) -> str:

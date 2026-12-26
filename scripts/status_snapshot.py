@@ -70,23 +70,25 @@ def _http_json(
 
 
 def fetch_local_token(base_url: str, timeout: float = DEFAULT_TIMEOUT_S) -> str | None:
-    parsed = urllib.parse.urlparse(base_url)
-    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else f"http://127.0.0.1:{DEFAULT_PORT}"
-    resp = _http_json(
-        base_url.rstrip("/") + "/overlay/handshake",
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Advisor-Overlay": "1",
-            "Origin": origin,
-        },
-        body=b"{}",
-        timeout=timeout,
-    )
-    payload = resp.get("payload")
-    if isinstance(payload, dict) and payload.get("ok") and payload.get("local_token"):
-        return str(payload["local_token"])
-    return None
+    """Read the token from runtime.json if that daemon serves ``base_url``.
+
+    ``timeout`` is unused and kept for callers written against the HTTP version.
+    """
+
+    override = os.environ.get("AG_ADVISOR_RUNTIME_PATH", "").strip()
+    home = os.environ.get("AG_ADVISOR_HOME", "").strip()
+    if override:
+        path = Path(override).expanduser()
+    else:
+        path = (Path(home).expanduser() if home else Path.home() / ".ag-advisor") / "runtime.json"
+    try:
+        runtime = json.loads(path.read_text(encoding="utf-8"))
+        port = urllib.parse.urlparse(base_url).port or DEFAULT_PORT
+        if int(runtime["local_port"]) != port:
+            return None
+        return str(runtime["local_token"]) or None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _auth_headers(token: str | None) -> dict[str, str]:

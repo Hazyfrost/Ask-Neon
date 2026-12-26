@@ -99,13 +99,21 @@ def _close_http_client() -> None:
             pass
 
 
-def call_daemon(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def call_daemon(
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    read_timeout: float | None = None,
+) -> dict[str, Any]:
     runtime = read_runtime()
     if runtime is None:
         return dict(OFFLINE_RESPONSE)
 
     url = f"http://127.0.0.1:{runtime['port']}/api/mcp/{endpoint}"
-    timeout = httpx.Timeout(TOOL_READ_TIMEOUT_SECONDS, connect=TOOL_CONNECT_TIMEOUT_SECONDS)
+    timeout = httpx.Timeout(
+        float(read_timeout) if read_timeout is not None else TOOL_READ_TIMEOUT_SECONDS,
+        connect=TOOL_CONNECT_TIMEOUT_SECONDS,
+    )
     try:
         client = _get_http_client()
         response = client.post(
@@ -141,9 +149,14 @@ def call_daemon(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _safe_call(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _safe_call(
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    read_timeout: float | None = None,
+) -> dict[str, Any]:
     try:
-        return call_daemon(endpoint, payload)
+        return call_daemon(endpoint, payload, read_timeout=read_timeout)
     except Exception:
         return dict(OFFLINE_RESPONSE)
 
@@ -1197,6 +1210,74 @@ def get_boss_facts(
 
 
 @server.tool(
+    name="advisor_message_op",
+    description=(
+        "Bidirectional Antigravity <-> Gemini message relay (works without local Gemini browser login). "
+        "Use action='send' to upload/post a message, report, or question directly from Antigravity to any connected Gemini account; "
+        "use action='poll' or action='wait' (wait_ms up to 60000) to receive messages sent by Gemini; "
+        "use action='ack' with message_ids to acknowledge read messages."
+    ),
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def advisor_message_op(
+    action: str = "send",
+    body: str | None = None,
+    title: str | None = None,
+    kind: str = "message",
+    workspace_path: str | None = None,
+    workspace_id: str | None = None,
+    advisor_session_id: str | None = None,
+    channel: str | None = None,
+    reply_to: str | None = None,
+    attachments: list[Any] | None = None,
+    since_seq: int = 0,
+    unacked_only: bool = False,
+    limit: int = 50,
+    wait_ms: int | None = None,
+    message_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": str(action or "send").strip().lower(),
+        "kind": kind,
+        "since_seq": int(since_seq or 0),
+        "unacked_only": bool(unacked_only),
+        "limit": int(limit or 50),
+    }
+    if body is not None:
+        payload["body"] = body
+    if title is not None:
+        payload["title"] = title
+    if workspace_path is not None:
+        payload["workspace_path"] = workspace_path
+    if workspace_id is not None:
+        payload["workspace_id"] = workspace_id
+    if advisor_session_id is not None:
+        payload["advisor_session_id"] = advisor_session_id
+    if channel is not None:
+        payload["channel"] = channel
+    if reply_to is not None:
+        payload["reply_to"] = reply_to
+    if attachments is not None:
+        payload["attachments"] = attachments
+    if wait_ms is not None:
+        payload["wait_ms"] = int(wait_ms)
+    if message_ids is not None:
+        payload["message_ids"] = message_ids
+    effective_wait = int(wait_ms) if wait_ms is not None else (25000 if payload["action"] == "wait" else 0)
+    timeout_s = max(TOOL_READ_TIMEOUT_SECONDS, (min(max(effective_wait, 0), 60000) / 1000.0) + 10.0)
+    ws_roots = [workspace_path] if isinstance(workspace_path, str) and workspace_path.strip() else []
+    return _strip_app_secrets(
+        _safe_call("advisor_relay_op", payload, read_timeout=timeout_s),
+        workspace_paths=ws_roots,
+    )
+
+
+@server.tool(
     name="advisor_memory_doc",
     description=(
         "R43 session-numbered project memory: action=index|list|read|write|archive|switch. "
@@ -1263,9 +1344,10 @@ def advisor_memory_doc(
     title="Gemini Advisor Lead Control",
     description=(
         "Local L1 panel control for R44 Gemini-lead commands and R43 memory browsing: "
-        "action=lead_status|lead_commands|lead_pause|lead_resume|lead_takeover|lead_handback|lead_stop|"
-        "lead_confirm|lead_reject|lead_memory_index|lead_memory_list|lead_memory_read. "
-        "Local panel only; writes are blocked by Kill Switch."
+        "action=lead_status|lead_commands|lead_pause|lead_takeover|lead_stop|lead_reject|"
+        "lead_memory_index|lead_memory_list|lead_memory_read. "
+        "Confirming a command, resuming and handing control back are decisions for the user and "
+        "are only available in the Advisor overlay."
     ),
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -1283,7 +1365,6 @@ def advisor_lead_command(
     doc_id: str | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
-    user_confirmed: bool | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "action": action,
@@ -1295,8 +1376,6 @@ def advisor_lead_command(
         "start_line": start_line,
         "end_line": end_line,
     }
-    if user_confirmed is True:
-        payload["user_confirmed"] = True
     clean = {key: value for key, value in payload.items() if value is not None}
     return _strip_app_secrets(_safe_call_path("/api/lead/control", clean))
 

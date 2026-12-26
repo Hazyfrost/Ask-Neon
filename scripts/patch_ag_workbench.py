@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -42,12 +43,39 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 OVERLAY_VERSION = "1"
 OVERLAY_MARKER_VERSION = f"v{OVERLAY_VERSION}"
 LOADER_URL = "http://127.0.0.1:28799/overlay/loader.js"
 LOADER_URL_WITH_QUERY = f"{LOADER_URL}?v={OVERLAY_VERSION}"
+# CSP sources are origins: a path-scoped source (the loader URL) would block
+# every other request the overlay makes to the daemon.
+LOADER_ORIGIN = "http://127.0.0.1:28799"
+LOADER_WS_ORIGIN = "ws://127.0.0.1:28799"
+
+# Shared mod registry: one tool writes app.asar, the others register.
+#
+# Contract shared with Queengravity's ``scripts/mod-registry.mjs`` (schema 1):
+#   <mods>/<id>/manifest.json  {"schema": 1, "id", "name", "preload": {"file",
+#                               "sha256", "startMarker", "endMarker"}}
+#   <mods>/<id>/<preload.file> the fragment, starting with startMarker and
+#                               ending with endMarker
+#   <mods>/owner.json          {"schema": 1, "owner", "registrySchema": 1,
+#                               "archiveMarker", "markerEntry"}
+# <mods> is $ANTIGRAVITY_MODS_DIR or ~/.antigravity-mods.  The owner composes
+# every registered fragment into dist/preload.js when it deploys.  While the
+# installed archive carries the owner's marker this patcher never writes
+# app.asar; it only keeps its own registration current.
+MODS_DIR_ENV = "ANTIGRAVITY_MODS_DIR"
+MOD_REGISTRY_SCHEMA = 1
+MOD_ID = "ask-neon"
+MOD_NAME = "Ask-Neon overlay"
+MOD_PRELOAD_FILE = "preload.js"
+MOD_MANIFEST_FILE = "manifest.json"
+MOD_OWNER_FILE = "owner.json"
+_MOD_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_MAX_OWNER_FILE_BYTES = 16 * 1024
 
 JS_START_MARKER = f"/* AG-ADVISOR-OVERLAY-START {OVERLAY_MARKER_VERSION} */"
 JS_END_MARKER = f"/* AG-ADVISOR-OVERLAY-END {OVERLAY_MARKER_VERSION} */"
@@ -580,6 +608,12 @@ def _write_state(update: Mapping[str, Any]) -> None:
         pass
 
 
+def removed_by_user() -> bool:
+    """True after ``--restore``, until ``--apply``: nothing may re-patch by itself."""
+
+    return bool(_read_state().get("removed_by_user"))
+
+
 def record_patch_failure(
     asar_sha256: str,
     *,
@@ -677,10 +711,13 @@ def build_patch_status(status: Mapping[str, Any], *, watcher_owner: str) -> dict
     patched = bool(status.get("patched"))
     up_to_date = bool(status.get("up_to_date"))
     running = bool(status.get("antigravity_running"))
+    managed_by = status.get("managed_by")
     if not ok or mode == "missing":
         state = "unknown"
     elif patched and up_to_date:
         state = "patched"
+    elif managed_by:
+        state = "pending_owner"
     elif backoff.get("active"):
         state = "failed_backoff"
     elif running:
@@ -700,6 +737,7 @@ def build_patch_status(status: Mapping[str, Any], *, watcher_owner: str) -> dict
         "patched": patched,
         "up_to_date": up_to_date,
         "mode": mode,
+        "managed_by": managed_by,
         "root": status.get("root"),
         "fail_count": int(backoff.get("fail_count") or 0),
         "max_retries_per_hash": max_retries,
@@ -907,58 +945,314 @@ def _render_patched_bytes(data: bytes, kind: str) -> bytes:
     return result
 
 
-def _patch_html_csp(html: str) -> str:
-    """Append loopback sources to an existing CSP meta tag, if present."""
-    meta_re = re.compile(
-        r'(<meta\b[^>]*http-equiv\s*=\s*["\']Content-Security-Policy["\'][^>]*>)',
-        re.IGNORECASE,
-    )
-    content_re = re.compile(r'''(content\s*=\s*)(["'])(.*?)\2''', re.IGNORECASE | re.DOTALL)
+_CSP_META_RE = re.compile(
+    r'(<meta\b[^>]*http-equiv\s*=\s*["\']Content-Security-Policy["\'][^>]*>)',
+    re.IGNORECASE,
+)
+_CSP_CONTENT_RE = re.compile(r'''(content\s*=\s*)(["'])(.*?)\2''', re.IGNORECASE | re.DOTALL)
+# Fetch directives the overlay needs, and the loopback sources it adds to them.
+_CSP_OVERLAY_SOURCES: dict[str, tuple[str, ...]] = {
+    "script-src": (LOADER_ORIGIN,),
+    "connect-src": (LOADER_ORIGIN, LOADER_WS_ORIGIN),
+}
+_CSP_OWN_SOURCES = frozenset({LOADER_ORIGIN, LOADER_WS_ORIGIN, LOADER_URL})
+# What releases before the origin fix appended when a directive was missing.
+# Those directives replaced the policy inherited from default-src with
+# 'self' plus the loader path, which blocked every other script and connection.
+_CSP_LEGACY_ADDED = (
+    ["script-src", "'self'", LOADER_URL],
+    ["connect-src", "'self'", LOADER_URL, LOADER_WS_ORIGIN],
+)
 
+
+def _parse_csp(csp: str) -> list[list[str]]:
+    directives: list[list[str]] = []
+    for raw_dir in csp.split(";"):
+        tokens = raw_dir.strip().split()
+        if tokens:
+            directives.append(tokens)
+    return directives
+
+
+def _csp_values(directives: list[list[str]], name: str) -> list[str] | None:
+    for tokens in directives:
+        if tokens[0].lower() == name:
+            return list(tokens[1:])
+    return None
+
+
+def _csp_legacy_added(directives: list[list[str]]) -> set[int]:
+    """Indexes of trailing directives that an older release appended."""
+    found: set[int] = set()
+    for index in range(len(directives) - 1, -1, -1):
+        tokens = [directives[index][0].lower(), *directives[index][1:]]
+        if tokens not in _CSP_LEGACY_ADDED:
+            break
+        found.add(index)
+    return found
+
+
+def _csp_with_sources(values: Iterable[str], extra: Iterable[str]) -> list[str]:
+    out = [v for v in values if v.lower() != "'none'" and v != LOADER_URL]
+    for source in extra:
+        if source not in out:
+            out.append(source)
+    return out
+
+
+def _patch_csp_value(csp: str) -> str:
+    """Allow the overlay's loopback origin without narrowing anything else.
+
+    A missing script-src/connect-src inherits default-src, so one added for the
+    overlay starts from default-src's sources.  Directives an older release
+    appended in place of a missing one are rebuilt the same way.
+    """
+    directives = _parse_csp(csp)
+    default = _csp_values(directives, "default-src")
+    legacy = _csp_legacy_added(directives) if default is not None else set()
+    seen: set[str] = set()
+    out: list[list[str]] = []
+    for index, tokens in enumerate(directives):
+        name = tokens[0].lower()
+        values = list(tokens[1:])
+        if name in _CSP_OVERLAY_SOURCES:
+            seen.add(name)
+            base = default if index in legacy and default is not None else values
+            values = _csp_with_sources(base, _CSP_OVERLAY_SOURCES[name])
+        elif name == "style-src" and "'unsafe-inline'" not in values:
+            values.append("'unsafe-inline'")
+        out.append([tokens[0], *values])
+    if default is not None:
+        for name, extra in _CSP_OVERLAY_SOURCES.items():
+            if name not in seen:
+                out.append([name, *_csp_with_sources(default, extra)])
+    if out == directives:
+        return csp
+    return "; ".join(" ".join(tokens) for tokens in out)
+
+
+def _unpatch_csp_value(csp: str) -> str:
+    """Remove the overlay's sources, keeping everything another tool added.
+
+    A fetch directive that is left equal to default-src is dropped: it either
+    did not exist before or meant the same as inheriting default-src.  The
+    'unsafe-inline' added to an existing style-src cannot be told apart from
+    an original one and stays.
+    """
+    directives = _parse_csp(csp)
+    default = _csp_values(directives, "default-src")
+    inherited = None if default is None else [v for v in default if v.lower() != "'none'"]
+    legacy = _csp_legacy_added(directives) if default is not None else set()
+    out: list[list[str]] = []
+    changed = False
+    for index, tokens in enumerate(directives):
+        name = tokens[0].lower()
+        if name in _CSP_OVERLAY_SOURCES:
+            if index in legacy:
+                changed = True
+                continue
+            values = [v for v in tokens[1:] if v not in _CSP_OWN_SOURCES]
+            if len(values) != len(tokens) - 1:
+                changed = True
+                if inherited is not None and values == inherited:
+                    continue
+                if not values:
+                    values = ["'none'"]
+            out.append([tokens[0], *values])
+            continue
+        out.append(tokens)
+    if not changed:
+        return csp
+    return "; ".join(" ".join(tokens) for tokens in out)
+
+
+def _rewrite_csp_meta(html: str, rewrite: Callable[[str], str]) -> str:
     def _update_meta(match: re.Match[str]) -> str:
         tag = match.group(1)
-        cm = content_re.search(tag)
+        cm = _CSP_CONTENT_RE.search(tag)
         if not cm:
             return tag
-        csp = cm.group(3)
-        directives: list[str] = []
-        seen_script = False
-        seen_connect = False
-        seen_style = False
-        for raw_dir in csp.split(";"):
-            part = raw_dir.strip()
-            if not part:
-                continue
-            tokens = part.split()
-            name = tokens[0].lower()
-            values = tokens[1:]
-            if name == "script-src":
-                seen_script = True
-                if LOADER_URL not in values:
-                    values.append(LOADER_URL)
-            elif name == "connect-src":
-                seen_connect = True
-                for extra in (LOADER_URL, "ws://127.0.0.1:28799"):
-                    if extra not in values:
-                        values.append(extra)
-            elif name == "style-src":
-                seen_style = True
-                if "'unsafe-inline'" not in values:
-                    values.append("'unsafe-inline'")
-            directives.append(" ".join([tokens[0]] + values))
-        if "default-src" in " ".join(directives).lower():
-            if not seen_script:
-                directives.append(f"script-src 'self' {LOADER_URL}")
-                seen_script = True
-            if not seen_connect:
-                directives.append(f"connect-src 'self' {LOADER_URL} ws://127.0.0.1:28799")
-                seen_connect = True
-        if seen_script or seen_connect or seen_style:
-            csp_new = "; ".join(directives)
-            tag = tag[: cm.start(3)] + csp_new + tag[cm.end(3) :]
-        return tag
+        csp_new = rewrite(cm.group(3))
+        if csp_new == cm.group(3):
+            return tag
+        return tag[: cm.start(3)] + csp_new + tag[cm.end(3) :]
 
-    return meta_re.sub(_update_meta, html)
+    return _CSP_META_RE.sub(_update_meta, html)
+
+
+def _patch_html_csp(html: str) -> str:
+    """Add loopback sources to an existing CSP meta tag, if present."""
+    return _rewrite_csp_meta(html, _patch_csp_value)
+
+
+def _unpatch_html_csp(html: str) -> str:
+    return _rewrite_csp_meta(html, _unpatch_csp_value)
+
+
+def _remove_patch_bytes(data: bytes, kind: str) -> bytes:
+    """Remove this patcher's block (and the newline it added after it) and CSP sources."""
+    if kind == "html":
+        start_b, end_b = HTML_START_MARKER.encode("utf-8"), HTML_END_MARKER.encode("utf-8")
+    else:
+        start_b, end_b = JS_START_MARKER.encode("utf-8"), JS_END_MARKER.encode("utf-8")
+    span = _marker_span(data, start_b, end_b)
+    result = data
+    if span is not None:
+        start, end = span
+        if data[end : end + 1] == b"\n":
+            end += 1
+        result = data[:start] + data[end:]
+    if kind == "html":
+        text = result.decode("utf-8", "replace")
+        result = _unpatch_html_csp(text).encode("utf-8")
+    return result
+
+
+def _is_pure_patch_of(current: bytes, pristine: bytes, kind: str) -> bool:
+    """True when ``current`` is exactly this release's patch applied to ``pristine``."""
+    try:
+        return _render_patched_bytes(pristine, kind) == current
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Shared mod registry (see MODS_DIR_ENV above for the contract)
+# ---------------------------------------------------------------------------
+
+
+def mods_dir() -> Path:
+    override = os.environ.get(MODS_DIR_ENV, "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return Path.home() / ".antigravity-mods"
+
+
+def _mod_manifest_bytes(fragment: bytes) -> bytes:
+    manifest = {
+        "schema": MOD_REGISTRY_SCHEMA,
+        "id": MOD_ID,
+        "name": MOD_NAME,
+        "preload": {
+            "file": MOD_PRELOAD_FILE,
+            "sha256": hashlib.sha256(fragment).hexdigest(),
+            "startMarker": JS_START_MARKER,
+            "endMarker": JS_END_MARKER,
+        },
+    }
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _regular_file_bytes(path: Path, *, limit: int) -> bytes | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def register_overlay_mod() -> dict[str, Any]:
+    """Write (or refresh) this overlay's registration.  Idempotent.
+
+    The fragment is written before the manifest, and the manifest carries the
+    fragment's SHA-256, so a reader never pairs a manifest with a torn fragment.
+    """
+    directory = mods_dir() / MOD_ID
+    if directory.is_symlink():
+        raise PatchError(f"refusing to register through a symlink: {directory}")
+    fragment = _js_patch_block()
+    manifest = _mod_manifest_bytes(fragment)
+    changed = False
+    for name, content in ((MOD_PRELOAD_FILE, fragment), (MOD_MANIFEST_FILE, manifest)):
+        target = directory / name
+        if target.is_symlink():
+            raise PatchError(f"refusing to write through a symlink: {target}")
+        if _regular_file_bytes(target, limit=len(content)) == content:
+            continue
+        _atomic_write_bytes(target, content)
+        changed = True
+    return {"registered": True, "changed": changed, "path": str(directory)}
+
+
+def unregister_overlay_mod() -> dict[str, Any]:
+    directory = mods_dir() / MOD_ID
+    removed = False
+    if directory.is_dir() and not directory.is_symlink():
+        for name in (MOD_MANIFEST_FILE, MOD_PRELOAD_FILE):
+            target = directory / name
+            try:
+                target.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return {"registered": False, "removed": removed, "path": str(directory)}
+
+
+def ensure_overlay_registration() -> dict[str, Any]:
+    """Best-effort registration used by status paths; never raises."""
+    try:
+        return register_overlay_mod()
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal
+        return {"registered": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def read_mod_owner() -> dict[str, Any] | None:
+    """Return the declared app.asar owner, or None when absent or malformed."""
+    raw = _regular_file_bytes(mods_dir() / MOD_OWNER_FILE, limit=_MAX_OWNER_FILE_BYTES)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return None
+    if data.get("registrySchema") != MOD_REGISTRY_SCHEMA:
+        return None
+    owner = data.get("owner")
+    marker = data.get("archiveMarker")
+    entry = data.get("markerEntry", "dist/preload.js")
+    if not isinstance(owner, str) or not _MOD_NAME_RE.match(owner) or owner == MOD_ID:
+        return None
+    if not isinstance(marker, str) or not 8 <= len(marker) <= 200:
+        return None
+    if (
+        not isinstance(entry, str)
+        or not entry
+        or len(entry) > 200
+        or entry.startswith("/")
+        or ".." in entry.split("/")
+    ):
+        return None
+    return {"owner": owner, "archiveMarker": marker, "markerEntry": entry}
+
+
+def _archive_entry_bytes(raw: bytes, header: Mapping[str, Any], data_base: int, path: str) -> bytes | None:
+    node = _get_entry(header, path)
+    if not node or "offset" not in node or node.get("unpacked") or node.get("link") is not None:
+        return None
+    offset = data_base + int(node["offset"])
+    return raw[offset : offset + int(node.get("size", 0))]
+
+
+def _archive_owner(raw: bytes, header: Mapping[str, Any], data_base: int) -> str | None:
+    """Name of the registry owner whose marker is in this archive, if any."""
+    owner = read_mod_owner()
+    if owner is None:
+        return None
+    data = _archive_entry_bytes(raw, header, data_base, owner["markerEntry"])
+    if data is None or owner["archiveMarker"].encode("utf-8") not in data:
+        return None
+    return str(owner["owner"])
 
 
 # ---------------------------------------------------------------------------
@@ -1362,6 +1656,7 @@ def _inspect_asar(asar: Path) -> dict[str, Any]:
         "entries": details,
         "patched": patched,
         "up_to_date": up_to_date,
+        "managed_by": _archive_owner(raw, header, data_base),
         "asar_version": version,
         "asar_sha256": asar_sha256,
         "raw": raw,
@@ -1524,6 +1819,76 @@ def apply_patch(
         return status, 1
 
 
+def _archive_is_pure_patch_of(current_raw: bytes, pristine_raw: bytes, targets: Iterable[str]) -> bool:
+    """True when ``current_raw`` differs from ``pristine_raw`` only by this release's patch."""
+    try:
+        cur_header, cur_base = parse_asar(current_raw)
+        pri_header, pri_base = parse_asar(pristine_raw)
+    except Exception:
+        return False
+    cur_nodes = _walk_entries(cur_header)
+    pri_nodes = _walk_entries(pri_header)
+    if set(cur_nodes) != set(pri_nodes):
+        return False
+    target_set = set(targets)
+    for path, node in cur_nodes.items():
+        other = pri_nodes[path]
+        cur_bytes = _archive_entry_bytes(current_raw, cur_header, cur_base, path)
+        pri_bytes = _archive_entry_bytes(pristine_raw, pri_header, pri_base, path)
+        if (cur_bytes is None) != (pri_bytes is None):
+            return False
+        if cur_bytes is None or pri_bytes is None:
+            if (
+                bool(node.get("unpacked")) != bool(other.get("unpacked"))
+                or node.get("link") != other.get("link")
+                or node.get("size") != other.get("size")
+            ):
+                return False
+            continue
+        if path in target_set:
+            if not _is_pure_patch_of(cur_bytes, pri_bytes, _patch_kind_for_path(path)):
+                return False
+        elif cur_bytes != pri_bytes:
+            return False
+    return True
+
+
+def _defer_to_owner(
+    info: Mapping[str, Any], public: dict[str, Any], resolved: Path
+) -> tuple[dict[str, Any], int]:
+    """Another tool owns app.asar: never write it, only report and stay registered."""
+    owner = str(info["managed_by"])
+    in_place = bool(info.get("patched") and info.get("up_to_date"))
+    action = "managed_by_owner" if in_place else "deferred_to_owner"
+    _write_state(
+        {
+            "root": str(resolved),
+            "mode": info.get("mode"),
+            "target": public.get("target"),
+            "patched": bool(info.get("patched")),
+            "up_to_date": in_place,
+            "managed_by": owner,
+            "marker_version": OVERLAY_MARKER_VERSION,
+            "antigravity_version": public.get("antigravity_version"),
+            "asar_sha256": public.get("asar_sha256"),
+            "failed_sha256": None,
+            "fail_count": 0,
+            "next_retry_at": None,
+            "last_error": None,
+            "last_action": action,
+        }
+    )
+    public["ok"] = True
+    public["action"] = action
+    public["managed_by"] = owner
+    if not in_place:
+        public["message"] = (
+            f"app.asar is managed by {owner}; the overlay is registered and will be "
+            f"included the next time {owner} deploys (with Antigravity closed)"
+        )
+    return public, 0
+
+
 def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[str, Any], int]:
     info = _inspect(resolved)
     public = _public_status(info, root=resolved)
@@ -1535,6 +1900,10 @@ def _apply_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[st
         public["ok"] = False
         public["error"] = "Antigravity installation root or app.asar not found"
         return public, 1
+    if info.get("mode") == "asar":
+        public["mod_registration"] = ensure_overlay_registration()
+    if info.get("managed_by"):
+        return _defer_to_owner(info, public, resolved)
     if info.get("patched") and info.get("up_to_date"):
         public["action"] = "already_patched"
         public["ok"] = True
@@ -1749,6 +2118,24 @@ def _restore_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[
     if info.get("mode") == "missing":
         public.update({"ok": False, "action": "missing", "error": "Antigravity installation root or app.asar not found"})
         return public, 1
+    if info.get("managed_by"):
+        # Never write an archive another tool owns: withdraw the registration
+        # and let the owner drop the fragment on its next deployment.
+        owner = str(info["managed_by"])
+        public["mod_registration"] = unregister_overlay_mod()
+        _write_state({"managed_by": owner, "last_action": "unregistered_from_owner", "last_error": None})
+        public.update(
+            {
+                "ok": True,
+                "action": "unregistered_from_owner",
+                "managed_by": owner,
+                "message": (
+                    f"app.asar is managed by {owner}; the overlay registration was removed and "
+                    f"{owner} drops the overlay the next time it deploys (with Antigravity closed)"
+                ),
+            }
+        )
+        return public, 0
     if is_antigravity_running(resolved) and not force:
         public["ok"] = False
         public["action"] = "blocked_running"
@@ -1762,42 +2149,70 @@ def _restore_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[
     any_patched = any(
         item.get("patched") for item in info.get("entries", {}).values()
     )
+    restore_mode: str | None = None
     try:
         if info["mode"] == "asar":
             asar = Path(internal["target"])
+            raw: bytes = internal["raw"]
+            header: dict[str, Any] = internal["header"]
+            data_base: int = internal["data_base"]
+            if not any_patched:
+                public.update({"ok": True, "action": "nothing_to_restore"})
+                return public, 0
             backup_value = info.get("backup_path")
             backup = Path(backup_value) if backup_value else None
-            if backup is None or not backup.is_file():
-                if not any_patched:
-                    public.update({"ok": True, "action": "nothing_to_restore"})
-                    return public, 0
-                raise PatchError(
-                    f"backup archive not found for version "
-                    f"{public.get('antigravity_version') or 'unknown'}"
-                )
-            backup_bytes = backup.read_bytes()
-            # Validate before overwriting so a corrupt backup cannot brick the IDE.
-            parse_asar(backup_bytes)
-            backup_version = _version_from_asar_bytes(backup_bytes)
-            current_version = public.get("antigravity_version")
-            if current_version and backup_version and backup_version != current_version:
-                raise PatchError(
-                    f"backup version {backup_version} does not match current version "
-                    f"{current_version}; refusing to restore old backup"
-                )
-            _atomic_write_bytes(asar, backup_bytes)
-            restored_sha = hashlib.sha256(backup_bytes).hexdigest()
+            new_raw: bytes | None = None
+            # The pristine backup is written back only when the archive is
+            # exactly our patch of it.  If anything else changed since (another
+            # tool, an update), only our own block is removed: restoring the
+            # whole archive would silently undo the other change.
+            if backup is not None and backup.is_file():
+                backup_bytes = backup.read_bytes()
+                if _archive_is_pure_patch_of(raw, backup_bytes, internal["targets"]):
+                    new_raw = backup_bytes
+                    restore_mode = "backup"
+            if new_raw is None:
+                entries = _walk_entries(header)
+                replacements: dict[str, bytes] = {}
+                for path in internal["targets"]:
+                    node = entries[path]
+                    offset = data_base + int(node["offset"])
+                    data = raw[offset : offset + int(node.get("size", 0))]
+                    kind = _patch_kind_for_path(path)
+                    stripped = _remove_patch_bytes(data, kind)
+                    if stripped == data:
+                        continue
+                    if kind == "js":
+                        _validate_js_source(path, stripped)
+                    replacements[path] = stripped
+                new_raw, _touched = _rebuild_asar(raw, header, data_base, replacements)
+                _verify_rebuilt_asar(raw, header, data_base, new_raw, replacements)
+                restore_mode = "strip_only"
+            _atomic_write_bytes(asar, new_raw)
+            try:
+                verified = asar.read_bytes() == new_raw
+            except OSError:
+                verified = False
+            if not verified:
+                try:
+                    _atomic_write_bytes(asar, raw)
+                except Exception:
+                    pass
+                raise PatchError(f"post-write verification failed for {asar}; previous archive restored")
+            restored_sha = hashlib.sha256(new_raw).hexdigest()
             _write_state(
                 {
                     "root": str(resolved),
                     "mode": "asar",
                     "target": str(asar),
-                    "backup_path": str(backup),
+                    "backup_path": str(backup) if backup is not None else None,
                     "patched": False,
                     "up_to_date": False,
+                    "managed_by": None,
                     "marker_version": OVERLAY_MARKER_VERSION,
                     "antigravity_version": public.get("antigravity_version"),
                     "last_action": "restored",
+                    "restore_mode": restore_mode,
                     "asar_sha256": restored_sha,
                     "unpatched_sha256": restored_sha,
                     "last_patched_asar_sha256": None,
@@ -1814,15 +2229,30 @@ def _restore_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[
             version = public.get("antigravity_version")
             restored_any = False
             first_backup: Path | None = None
+            modes: set[str] = set()
             for path in files:
+                data = path.read_bytes()
+                kind = _patch_kind_for_path(str(path))
+                if not _marker_present(data, kind):
+                    continue
                 backup = _find_backup_for_target(path, version=version)
+                content: bytes | None = None
                 if backup is not None and backup.is_file():
-                    _atomic_write_bytes(path, backup.read_bytes())
-                    restored_any = True
-                    if first_backup is None:
-                        first_backup = backup
-            if not restored_any and any_patched:
-                raise PatchError("no *.advisor.bak files found to restore")
+                    pristine = backup.read_bytes()
+                    if _is_pure_patch_of(data, pristine, kind):
+                        content = pristine
+                        modes.add("backup")
+                        if first_backup is None:
+                            first_backup = backup
+                if content is None:
+                    content = _remove_patch_bytes(data, kind)
+                    if kind == "js":
+                        _validate_js_source(str(path), content)
+                    modes.add("strip_only")
+                _atomic_write_bytes(path, content)
+                restored_any = True
+            if modes:
+                restore_mode = modes.pop() if len(modes) == 1 else "mixed"
             _write_state(
                 {
                     "root": str(resolved),
@@ -1850,6 +2280,7 @@ def _restore_patch_locked(resolved: Path, *, force: bool = False) -> tuple[dict[
     refreshed = _inspect(resolved)
     result = _public_status(refreshed, root=resolved)
     result["action"] = "restored"
+    result["restore_mode"] = restore_mode
     result["ok"] = bool(refreshed.get("ok") and not refreshed.get("patched"))
     if not result["ok"] and "error" not in result:
         result["error"] = "verification after restore failed"
@@ -1876,6 +2307,22 @@ def auto_patch_if_closed(
     if not status.get("ok", True):
         payload = {**status, **summary, "action": "error", "ok": False}
         return payload, 1
+    if removed_by_user() and not force:
+        return {**status, **summary, "action": "removed_by_user", "ok": True}, 0
+    registration = ensure_overlay_registration() if status.get("mode") == "asar" else None
+    if status.get("managed_by"):
+        # Another tool owns app.asar; it composes our registered fragment.
+        clear_patch_failures()
+        in_place = bool(status.get("patched") and status.get("up_to_date"))
+        payload = {
+            **status,
+            **summary,
+            "state": "patched" if in_place else "pending_owner",
+            "action": "managed_by_owner" if in_place else "deferred_to_owner",
+            "ok": True,
+            "mod_registration": registration,
+        }
+        return payload, 0
     if status.get("patched") and status.get("up_to_date"):
         clear_patch_failures()
         payload = {
@@ -2044,9 +2491,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         action = "apply"
         payload, code = apply_patch(args.root, force=args.force)
+        if code == 0:
+            _write_state({"removed_by_user": False})
     elif args.restore:
         action = "restore"
         payload, code = restore_patch(args.root, force=args.force)
+        if code == 0:
+            _write_state({"removed_by_user": True})
     elif args.auto_if_closed:
         action = "auto_if_closed"
         payload, code = auto_patch_if_closed(

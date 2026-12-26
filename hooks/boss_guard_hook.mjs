@@ -84,7 +84,10 @@ function readState(options = {}) {
 
 function extractToolName(payload) {
   if (!payload || typeof payload !== "object") return "";
-  const candidates = [payload.tool_name, payload.toolName, payload.name, payload.tool, payload.action];
+  // Antigravity nests the call: {"toolCall": {"name": ..., "args": ...}}.
+  const candidates = [
+    payload.toolCall?.name, payload.tool_name, payload.toolName, payload.name, payload.tool, payload.action,
+  ];
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim();
   }

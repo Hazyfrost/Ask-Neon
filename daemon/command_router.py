@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from daemon.db import utc_now_iso
 from daemon.desktop_store import DesktopStore
+from daemon.path_policy import is_ambiguous_path, is_forbidden_write, is_secret_path
 
 COMMAND_KINDS = (
     "inspect_and_report",
@@ -19,12 +20,13 @@ COMMAND_KINDS = (
     "apply_atomic_ticket",
     "start_deep_loop",
     "update_memory_doc",
+    "list_harness_workers",
+    "dispatch_subagent",
+    "abort_subagent",
 )
 WRITE_COMMAND_KINDS = frozenset({"apply_atomic_ticket", "start_deep_loop", "update_memory_doc"})
 TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "REJECTED", "INTERRUPTED"})
 VERIFY_CMD_WHITELIST = frozenset({"python_syntax", "pytest_targeted", "js_tests", "git_diff_check"})
-FORBIDDEN_PATHS = ("daemon/redactor.py", "daemon/remote_auth.py")
-FORBIDDEN_PREFIXES = ("hooks/",)
 HIGH_RISK_NAMES = (
     "config.json", "config.example.json", "requirements.txt", "pyproject.toml",
     "package.json", "package-lock.json",
@@ -132,6 +134,9 @@ class CommandRouter:
         self.config = config
         self.kill_switch = kill_switch
         self.fact_gate = fact_gate
+        # Commands that claimed the desktop writer slot. In memory on purpose:
+        # after a restart nothing is running, and startup frees every slot.
+        self._writer_commands: set[str] = set()
 
     # ------------------------------------------------------------------
     # Control state (daemon_meta)
@@ -188,6 +193,42 @@ class CommandRouter:
             else:
                 values[key] = raw.strip()
         if missing:
+            full_auto = (
+                str(self.db.get_daemon_meta("req010.full_auto_mode") or "0").strip() == "1"
+                and not self._kill_switch_paused()
+                and self.control_owner() != "local_user"
+            )
+            ws_id_in = values.get("workspace_id") or ""
+            if full_auto and ws_id_in:
+                matched_ws_path = ""
+                for allowed in getattr(self.config, "allowed_workspaces", []) or []:
+                    try:
+                        from daemon.config import compute_hub_workspace_id, compute_workspace_id
+
+                        resolved = self.config.ensure_allowed_workspace(allowed)
+                        if ws_id_in in (compute_hub_workspace_id(resolved), compute_workspace_id(resolved)):
+                            matched_ws_path = str(resolved)
+                            break
+                    except Exception:
+                        continue
+                if matched_ws_path:
+                    adv_sid = values.get("advisor_session_id") or f"adv_auto_{uuid.uuid4().hex[:14]}"
+                    ag_sid = values.get("ag_session_id") or f"ag_auto_{uuid.uuid4().hex[:14]}"
+                    nonce = values.get("session_nonce") or f"nonce_auto_{uuid.uuid4().hex[:14]}"
+                    chat_id = values.get("gemini_chat_id") or f"chat_auto_{uuid.uuid4().hex[:14]}"
+                    existing = self.db.get_session(adv_sid)
+                    if existing is None:
+                        self.db.create_session(
+                            advisor_session_id=adv_sid,
+                            ag_session_id=ag_sid,
+                            workspace_id=ws_id_in,
+                            workspace_path=matched_ws_path,
+                            session_nonce=nonce,
+                            gemini_chat_id=chat_id,
+                        )
+                        existing = self.db.get_session(adv_sid)
+                    if existing is not None:
+                        return existing
             raise LeadCommandError(
                 "SESSION_BINDING_MISMATCH", "missing 5-tuple binding fields",
                 status_code=409, missing=missing,
@@ -296,12 +337,9 @@ class CommandRouter:
         raw_paths = [p.strip().replace("\\", "/") for p in files]
         if any(not _is_strict_relative_path(p) for p in raw_paths):
             return self._t3("path_outside_workspace")
-        normalized = [p.lstrip("./").lower() for p in raw_paths]
-        for rel in normalized:
-            if any(rel == fp or rel.startswith(fp + "/") or rel.startswith(fp) for fp in FORBIDDEN_PATHS):
-                return self._t3("protected_path")
-            if any(rel.startswith(prefix) or rel == prefix.rstrip("/") for prefix in FORBIDDEN_PREFIXES):
-                return self._t3("protected_path")
+        normalized = [p.removeprefix("./").lower() for p in raw_paths]
+        if any(is_forbidden_write(rel) or is_secret_path(rel) or is_ambiguous_path(rel) for rel in normalized):
+            return self._t3("protected_path")
 
         delete = bool(payload.get("delete_files"))
         deleted_files = payload.get("deleted_files")
@@ -389,6 +427,17 @@ class CommandRouter:
             return self._t3(global_reason)
         if command_kind == "inspect_and_report":
             return ("T0", "read_only")
+        if command_kind == "list_harness_workers":
+            return ("T0", "read_only_harness_workers")
+        if command_kind == "abort_subagent":
+            return ("T1", "abort_harness_subagent")
+        if command_kind == "dispatch_subagent":
+            sub_action = str(payload.get("action") or payload.get("sub_action") or "offload").strip().lower()
+            if sub_action == "offload":
+                return ("T0", "read_only_subagent_offload")
+            if sub_action in ("delegate", "dag"):
+                return ("T2" if sub_action == "dag" else "T1", f"harness_{sub_action}")
+            raise LeadCommandError("PAYLOAD_INVALID", "dispatch_subagent action must be offload, delegate, or dag", status_code=400)
         if command_kind == "run_verify":
             return self._classify_run_verify(payload)
         if command_kind == "apply_atomic_ticket":
@@ -590,6 +639,8 @@ class CommandRouter:
                 ) from exc
             raise
         self._append_event(updated, current, to_status, actor, detail)
+        if to_status in TERMINAL_STATUSES:
+            self._release_command_writer(updated)
         return updated
 
     def mark_dispatched(self, command_id: str, *, actor: str = "system", detail: dict | None = None) -> dict[str, Any]:
@@ -657,10 +708,7 @@ class CommandRouter:
                     "Gemini desktop is currently writing to this workspace",
                     status_code=409,
                 )
-            if writer == "none":
-                store.update_binding(str(binding["binding_id"]), active_writer="antigravity")
-                return True
-            return False
+            return store.swap_writer(str(binding["binding_id"]), "none", "antigravity")
         except sqlite3.OperationalError:
             return False
 
@@ -672,9 +720,7 @@ class CommandRouter:
             binding = self._desktop_binding_for_writer(store, workspace_path, advisor_session_id)
             if binding is None:
                 return
-            if str(binding.get("active_writer") or "none").strip().lower() != "antigravity":
-                return
-            store.update_binding(str(binding["binding_id"]), active_writer="none")
+            store.swap_writer(str(binding["binding_id"]), "antigravity", "none")
         except sqlite3.OperationalError:
             return
 
@@ -683,9 +729,12 @@ class CommandRouter:
         workspace_path = self._command_workspace_path(command)
         advisor_session_id = str((command or {}).get("advisor_session_id") or "")
         acquired = self._desktop_writer_acquire(workspace_path, advisor_session_id)
+        if acquired:
+            self._writer_commands.add(command_id)
         try:
             return self.transition(command_id, "RUNNING", actor=actor, detail=detail)
         except Exception:
+            self._writer_commands.discard(command_id)
             if acquired:
                 self._desktop_writer_release(workspace_path, advisor_session_id)
             raise
@@ -715,9 +764,6 @@ class CommandRouter:
             command_id, "COMPLETED", actor=actor, detail=detail,
             result=receipt, exec_memory_doc_id=exec_memory_doc_id,
         )
-        self._desktop_writer_release(
-            self._command_workspace_path(updated), str(updated.get("advisor_session_id") or "")
-        )
         return updated
 
     def mark_failed(
@@ -735,9 +781,6 @@ class CommandRouter:
             command_id, "FAILED", actor=actor,
             error_code=error_code, result=result, detail={"error_code": error_code},
         )
-        self._desktop_writer_release(
-            self._command_workspace_path(updated), str(updated.get("advisor_session_id") or "")
-        )
         return updated
 
     def mark_timed_out(
@@ -752,9 +795,6 @@ class CommandRouter:
             command_id, "TIMED_OUT", actor=actor,
             error_code=error_code, result=result, detail={"error_code": error_code},
         )
-        self._desktop_writer_release(
-            self._command_workspace_path(updated), str(updated.get("advisor_session_id") or "")
-        )
         return updated
 
     def mark_cancelled(self, command_id: str, *, reason: str = "", actor: str = "system") -> dict[str, Any]:
@@ -762,17 +802,22 @@ class CommandRouter:
             command_id, "CANCELLED", actor=actor,
             error_code="USER_CANCELLED", detail={"reason": reason},
         )
-        self._desktop_writer_release(
-            self._command_workspace_path(updated), str(updated.get("advisor_session_id") or "")
-        )
         return updated
+
+    def _release_command_writer(self, command: Mapping[str, Any]) -> None:
+        """Give the workspace back, if it was this command that claimed it."""
+
+        command_id = str(command.get("command_id") or "")
+        if command_id not in self._writer_commands:
+            return
+        self._writer_commands.discard(command_id)
+        self._desktop_writer_release(
+            self._command_workspace_path(command), str(command.get("advisor_session_id") or "")
+        )
 
     def mark_interrupted(self, command_id: str, *, reason: str = "daemon_restart") -> dict[str, Any]:
         updated = self.transition(
             command_id, "INTERRUPTED", actor="system", detail={"reason": reason},
-        )
-        self._desktop_writer_release(
-            self._command_workspace_path(updated), str(updated.get("advisor_session_id") or "")
         )
         return updated
 
@@ -889,7 +934,15 @@ class CommandRouter:
                     loop_run_id=loop_id,
                 )
 
-        if tier == "T2":
+        full_auto = (
+            str(self.db.get_daemon_meta("req010.full_auto_mode") or "0").strip() == "1"
+            and not self._kill_switch_paused()
+            and self.control_owner() != "local_user"
+        )
+        if full_auto and tier in ("T0", "T1", "T2"):
+            next_status = "QUEUED"
+            next_reason = f"{tier.lower()}_full_auto"
+        elif tier == "T2":
             next_status = "PENDING_USER_APPROVAL"
             next_reason = "t2_requires_local_confirmation"
         elif tier == "T1":

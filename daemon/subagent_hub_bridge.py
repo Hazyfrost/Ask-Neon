@@ -64,6 +64,7 @@ class LeadExecutionBridge:
         loop_orchestrator: Any = None,
         kill_switch: Any = None,
         harness_ledger: Any = None,
+        receipt_secret: str | Callable[[], str] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -76,6 +77,7 @@ class LeadExecutionBridge:
         self.loop_orchestrator = loop_orchestrator
         self.kill_switch = kill_switch
         self.harness_ledger = harness_ledger
+        self.receipt_secret = receipt_secret
         self._active_lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
 
@@ -92,6 +94,19 @@ class LeadExecutionBridge:
             return HarnessLedger(self.db)
         except Exception:
             return None
+
+    def _receipt_secret(self) -> str:
+        source = self.receipt_secret
+        try:
+            if callable(source):
+                return str(source() or "")
+            if source is not None:
+                return str(source)
+            from daemon.harness_ledger import load_receipt_secret
+
+            return load_receipt_secret()
+        except Exception:
+            return ""
 
     def _kill_switch_paused(self) -> bool:
         if self.kill_switch is None:
@@ -110,6 +125,14 @@ class LeadExecutionBridge:
                 return bool(self.hub_probe())
             except Exception:
                 return False
+        try:
+            from daemon.advisor_lead import discover_hub_runtime
+
+            rt = discover_hub_runtime()
+            if rt is not None:
+                return True
+        except Exception:
+            pass
         try:
             raw = self.hub_state_path.read_text(encoding="utf-8")
             state = json.loads(raw)
@@ -365,6 +388,7 @@ class LeadExecutionBridge:
         r46_fields: dict[str, Any] = {}
         ledger = self._harness_ledger() if (receipt_sha or billing_domain) else None
         receipt_verified = False
+        receipt_in_ledger = False
         if status == "COMPLETED" and (receipt_sha or billing_domain == "antigravity_native"):
             if ledger is None:
                 status = "FAILED"
@@ -372,23 +396,44 @@ class LeadExecutionBridge:
                 r46_fields["receipt_verified"] = False
                 r46_fields["receipt_error"] = "LEDGER_UNAVAILABLE"
             else:
+                # Receipts are bound to this command: a receipt issued for another
+                # command must not complete this one.
                 verification = ledger.verify_receipt(
                     receipt_sha,
-                    task_id=task_id_val,
+                    task_id=command_id,
                     worker_id=worker_id or None,
                     billing_domain=billing_domain or None,
                 )
+                receipt_in_ledger = bool(verification.get("ok"))
+                if not receipt_in_ledger:
+                    # Not in this daemon's ledger: accept a Hub receipt signed with
+                    # the shared secret. A COMPLETED command needs verify exit 0.
+                    from daemon.harness_ledger import verify_signed_receipt
+
+                    verification = verify_signed_receipt(
+                        receipt_sha,
+                        task_id=command_id,
+                        worker_id=worker_id,
+                        billing_domain=billing_domain,
+                        post_snapshot_hash=str(post_snapshot_hash or ""),
+                        verify_exit_code=0,
+                        daemon_secret=self._receipt_secret(),
+                    )
                 if verification.get("ok"):
                     receipt_verified = True
                     r46_fields["receipt_verified"] = True
-                    r46_fields["receipt_ledger_id"] = verification.get("ledger_id")
+                    r46_fields["receipt_via"] = "ledger" if receipt_in_ledger else "signature"
+                    if receipt_in_ledger:
+                        r46_fields["receipt_ledger_id"] = verification.get("ledger_id")
+                    else:
+                        task_id_val = command_id
                 else:
                     status = "FAILED"
                     error_code = str(verification.get("code") or "RECEIPT_MISMATCH")
                     r46_fields["receipt_verified"] = False
                     r46_fields["receipt_error"] = error_code
         if ledger is not None and (billing_domain or receipt_sha or tier or str(meta.get("actor_role") or "")):
-            if not (status == "COMPLETED" and receipt_verified):
+            if not (status == "COMPLETED" and receipt_in_ledger):
                 try:
                     ledger.record_execution({
                         "workspace_id": str(row.get("workspace_id") or ""),
@@ -688,6 +733,40 @@ class LeadExecutionBridge:
                     "stderr": str(exc),
                     "error_code": "LOOP_START_FAILED",
                 }
+        if kind == "list_harness_workers":
+            try:
+                workers = self.list_harness_workers()
+                return {
+                    "exit_code": 0,
+                    "stdout": json.dumps(workers, ensure_ascii=False, default=str)[:3500],
+                    "verify_summary": f"workers={workers.get('workerCount', len(workers.get('workers') or []))}",
+                }
+            except BridgeError as exc:
+                return {"exit_code": 1, "stderr": exc.message, "error_code": exc.code}
+        if kind == "abort_subagent":
+            try:
+                res = self.abort_harness_task(
+                    task_id=str(payload.get("task_id") or payload.get("taskId") or ""),
+                    run_id=str(payload.get("run_id") or payload.get("runId") or ""),
+                )
+                return {
+                    "exit_code": 0,
+                    "stdout": json.dumps(res, ensure_ascii=False, default=str)[:1500],
+                    "verify_summary": "abort ok",
+                }
+            except BridgeError as exc:
+                return {"exit_code": 1, "stderr": exc.message, "error_code": exc.code}
+        if kind == "dispatch_subagent":
+            sub_action = str(payload.get("action") or payload.get("sub_action") or "offload").strip().lower()
+            task = {
+                "command_id": str(command_row.get("command_id") or ""),
+                "workspace_path": workspace_path,
+                "action": sub_action,
+                "prompt": str(payload.get("prompt") or command_row.get("summary") or ""),
+                "payload": payload,
+                "timeout_s": float(payload.get("timeout_s") or 120.0),
+            }
+            return self._default_hub_dispatch(task, cancel_event=cancel_event)
         if kind == "apply_atomic_ticket":
             return {
                 "exit_code": 2,
@@ -827,11 +906,137 @@ class LeadExecutionBridge:
             if isinstance(msg, dict) and msg.get("id") == target_id:
                 return msg, "", False, False
 
+    def _hub_http_request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 60.0,
+    ) -> tuple[int, dict[str, Any]] | None:
+        try:
+            from daemon.advisor_lead import discover_hub_runtime
+            import urllib.error
+            import urllib.request
+
+            rt = discover_hub_runtime()
+            if rt is None:
+                return None
+            url = f"{rt.base_url}{path}"
+            headers = {
+                "Authorization": f"Bearer {rt.token}",
+                "Accept": "application/json",
+            }
+            data = None
+            if payload is not None:
+                data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+            try:
+                with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw) if raw.strip() else {}
+                    return int(resp.status), parsed if isinstance(parsed, dict) else {"raw": parsed}
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else ""
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except ValueError:
+                    parsed = {"error": raw}
+                return int(exc.code), parsed if isinstance(parsed, dict) else {"raw": parsed}
+        except Exception:
+            return None
+
+    def list_harness_workers(self, session_id: str | None = None) -> dict[str, Any]:
+        qs = f"?sessionId={session_id}" if session_id else ""
+        resp = self._hub_http_request("GET", f"/_hub/advisor/lead/workers{qs}", timeout_s=10.0)
+        if resp is None:
+            raise BridgeError("HUB_OFFLINE", "Subject Harness Hub is offline", status_code=503)
+        status, body = resp
+        if status >= 400:
+            raise BridgeError(str(body.get("code") or "HUB_ERROR"), str(body.get("error") or f"HTTP {status}"), status_code=status)
+        return body
+
+    def abort_harness_task(self, *, task_id: str = "", run_id: str = "") -> dict[str, Any]:
+        resp = self._hub_http_request(
+            "POST",
+            "/_hub/advisor/lead/abort",
+            {"taskId": task_id, "runId": run_id},
+            timeout_s=15.0,
+        )
+        if resp is None:
+            raise BridgeError("HUB_OFFLINE", "Subject Harness Hub is offline", status_code=503)
+        status, body = resp
+        if status >= 400:
+            raise BridgeError(str(body.get("code") or "HUB_ERROR"), str(body.get("error") or f"HTTP {status}"), status_code=status)
+        return body
+
+    def _direct_hub_http_dispatch(
+        self,
+        task: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        command_id = str(task.get("command_id") or f"lcmd_{uuid.uuid4().hex[:12]}")
+        payload = task.get("payload") if isinstance(task.get("payload"), Mapping) else {}
+        sub_action = str(task.get("action") or payload.get("action") or "delegate").strip().lower()
+        if sub_action not in ("offload", "delegate", "dag"):
+            sub_action = "delegate"
+        body: dict[str, Any] = {
+            "leadCommandId": command_id,
+            "action": sub_action,
+            "cwd": str(task.get("workspace_path") or ""),
+            "prompt": str(task.get("prompt") or payload.get("prompt") or ""),
+        }
+        for src_k, dst_k in (
+            ("files", "files"),
+            ("permission_mode", "permissionMode"),
+            ("permissionMode", "permissionMode"),
+            ("engine", "engine"),
+            ("tier", "tier"),
+            ("thinking_level", "thinkingLevel"),
+            ("thinkingLevel", "thinkingLevel"),
+            ("session_id", "sessionId"),
+            ("dag", "dag"),
+            ("tasks", "tasks"),
+            ("goal", "goal"),
+        ):
+            if src_k in payload and payload[src_k] is not None:
+                body[dst_k] = payload[src_k]
+        resp = self._hub_http_request(
+            "POST",
+            "/_hub/advisor/lead/dispatch",
+            body,
+            timeout_s=float(task.get("timeout_s") or 120.0),
+        )
+        if resp is None:
+            return None
+        status, data = resp
+        if status == 404:
+            return None
+        if status >= 400 or not data.get("ok"):
+            return {
+                "exit_code": 1,
+                "stderr": str(data.get("error") or f"Hub HTTP {status}"),
+                "error_code": str(data.get("code") or "HUB_DISPATCH_FAILED"),
+            }
+        text = str(data.get("text") or data.get("output") or "")
+        return {
+            "exit_code": 0,
+            "stdout": text or json.dumps(data, ensure_ascii=False, default=str)[:3000],
+            "verify_summary": f"hub:{sub_action} ok",
+            "task_id": str(data.get("taskId") or data.get("runId") or ""),
+            "provider_id": str(data.get("provider") or data.get("providerId") or ""),
+            "model_slug": str(data.get("model") or ""),
+            "receipt_sha256": str(data.get("receiptSha256") or ""),
+        }
+
     def _default_hub_dispatch(
         self,
         task: Mapping[str, Any],
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        direct = self._direct_hub_http_dispatch(task)
+        if direct is not None:
+            return direct
         workspace_path = str(task.get("workspace_path") or "")
         prompt = str(task.get("prompt") or "")
         timeout_s = float(task.get("timeout_s") or 60.0)
@@ -841,7 +1046,8 @@ class LeadExecutionBridge:
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
+                # Nothing reads it, and a full pipe would block the hub.
+                "stderr": subprocess.DEVNULL,
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
@@ -1141,6 +1347,7 @@ class LeadExecutionBridge:
         for status in ("DISPATCHED", "RUNNING", "VERIFYING"):
             for row in self.db.list_lead_commands(status=status):
                 try:
+                    # The writer slot these held was freed when the daemon started.
                     self.router.transition(
                         row["command_id"], "INTERRUPTED", actor="startup_reconcile",
                         error_code="DAEMON_RESTART_INTERRUPTED",

@@ -262,7 +262,7 @@ def _load_patcher_module() -> Any | None:
         return None
 
 
-def _overlay_patch_preflight() -> str:
+def _overlay_patch_preflight(*, auto_patch: bool = True) -> str:
     """Check and (if Antigravity is closed) apply the renderer overlay patch.
 
     Returns a short status string for logging/tests without raising.
@@ -282,6 +282,14 @@ def _overlay_patch_preflight() -> str:
         if status.get("patched") and status.get("up_to_date"):
             print("Advisor overlay patch: active.", flush=True)
             return "active"
+        removed_by_user = getattr(patcher, "removed_by_user", None)
+        if not auto_patch or (callable(removed_by_user) and removed_by_user()):
+            print(
+                "Advisor overlay patch: not installed, and automatic patching is off. "
+                "To install it: python scripts/patch_ag_workbench.py --apply",
+                flush=True,
+            )
+            return "disabled"
         if status.get("antigravity_running"):
             build = getattr(patcher, "build_patch_status", None)
             summary = (
@@ -628,7 +636,7 @@ def run_launcher(args: argparse.Namespace) -> int:
             if args.no_ui:
                 return 0
             if overlay_mode:
-                _overlay_patch_preflight()
+                _overlay_patch_preflight(auto_patch=bool(config.overlay_auto_patch_enabled))
                 return 0
         else:
             daemon_proc, daemon_tail, daemon_drain = _spawn_daemon(config_path)
@@ -658,7 +666,7 @@ def run_launcher(args: argparse.Namespace) -> int:
                 if args.no_ui:
                     return 0
                 if overlay_mode:
-                    _overlay_patch_preflight()
+                    _overlay_patch_preflight(auto_patch=bool(config.overlay_auto_patch_enabled))
                     return 0
             else:
                 print(
@@ -667,7 +675,7 @@ def run_launcher(args: argparse.Namespace) -> int:
                 )
 
         if not args.no_ui:
-            _overlay_patch_preflight()
+            _overlay_patch_preflight(auto_patch=bool(config.overlay_auto_patch_enabled))
             # The daemon owns the persistent overlay patch watcher.  Keep the
             # launcher-side loop only as an explicit fallback for environments
             # without the daemon watcher.

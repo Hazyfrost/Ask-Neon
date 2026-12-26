@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from daemon.loop_workspace import LoopWorkspace, LoopWorkspaceError
-from daemon.proc_utils import hidden_subprocess_kwargs
+from daemon.path_policy import is_forbidden_write, is_secret_path
+from daemon.proc_utils import env_without_secrets, hidden_subprocess_kwargs
 from daemon.redactor import redact_secrets
 from daemon.snapshot_manager import InvalidPathError, SymlinkEscapeError, validate_relative_path
 from daemon.win_job import spawn_in_job
@@ -51,20 +52,6 @@ PROTECTED_PREFIXES = (
     "hooks/",
 )
 PROTECTED_EXACT = frozenset({"config.json", "config.local.json"})
-SENSITIVE_BASENAMES = frozenset(
-    {
-        ".env",
-        "id_rsa",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
-        "credentials",
-        "credentials.json",
-        "token.json",
-        "secrets.json",
-    }
-)
-SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".ppk", ".env")
 HIGH_RISK_PREFIXES = (
     "daemon/migrations/",
     "scripts/",
@@ -99,28 +86,14 @@ def is_protected_path(path: str) -> bool:
     rel = str(path or "").replace("\\", "/").strip().lower()
     if rel in PROTECTED_EXACT:
         return True
-    return any(rel == p.rstrip("/") or rel.startswith(p) for p in PROTECTED_PREFIXES)
+    return is_forbidden_write(rel) or any(rel == p.rstrip("/") or rel.startswith(p) for p in PROTECTED_PREFIXES)
 
 
 def is_sensitive_path(path: str) -> bool:
     rel = str(path or "").replace("\\", "/").strip().lower()
     if not rel:
         return False
-    parts = rel.split("/")
-    if ".git" in parts:
-        return True
-    base = parts[-1]
-    if base in SENSITIVE_BASENAMES or base.startswith(".env"):
-        return True
-    if base.startswith("id_rsa") or base.startswith("id_ed25519"):
-        return True
-    if any(base.endswith(sfx) for sfx in SENSITIVE_SUFFIXES):
-        return True
-    if base in ("config.json", "remote_oauth_state.json", "runtime.json"):
-        return True
-    if any(part in (".ssh", ".aws", ".gnupg") for part in parts):
-        return True
-    return False
+    return is_secret_path(rel) or rel.rsplit("/", 1)[-1] == "config.json"
 
 
 def is_high_risk_file(path: str) -> bool:
@@ -1103,7 +1076,7 @@ def run_l2_checks(
                 job_result = spawn_in_job(
                     argv,
                     cwd=str(root),
-                    env=os.environ.copy(),
+                    env=env_without_secrets(),
                     stdin_bytes=None,
                     timeout_s=timeout_s,
                     cancel_event=cancel_event,
@@ -1129,6 +1102,7 @@ def run_l2_checks(
                 proc = subprocess.run(
                     argv,
                     cwd=str(root),
+                    env=env_without_secrets(),
                     capture_output=True,
                     stdin=subprocess.DEVNULL,
                     timeout=timeout_s,
@@ -1639,7 +1613,7 @@ def _run_l3_command(
         job = spawn_in_job(
             argv,
             cwd=str(cwd),
-            env=os.environ.copy(),
+            env=env_without_secrets(),
             timeout_s=timeout_s,
             cancel_event=cancel_event,
             max_output_bytes=2 * 1024 * 1024,
@@ -1659,6 +1633,7 @@ def _run_l3_command(
         proc = subprocess.run(
             argv,
             cwd=str(cwd),
+            env=env_without_secrets(),
             capture_output=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout_s,
