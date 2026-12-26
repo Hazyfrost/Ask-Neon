@@ -652,7 +652,11 @@ def advisor_loop_op(
         "read/write actions. Put action-specific arguments in params or common ids at top level. "
         "Local valve keys user_confirmed/auto_approved are rejected (403 REMOTE_MUTATION_FORBIDDEN). "
         "Mutating actions requiring consent need conversation_authorized=true plus a brief "
-        "authorization_summary from the normal conversation."
+        "authorization_summary from the normal conversation. "
+        "When allow_local_agent_control=true in local config.json, also supports direct button-replacing actions: "
+        "set_control_owner (params={owner:'gemini'|'local_user'}, syncs R44+R45 locks), "
+        "set_kill_switch (params={paused:bool}), set_full_auto (params={enabled:bool}), "
+        "update_settings (params={remote_mcp_profile, lean_max_doc_bytes, ...}), and auto_approve_pending."
     ),
 )
 def advisor_control(

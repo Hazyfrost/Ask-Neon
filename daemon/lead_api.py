@@ -20,6 +20,7 @@ _ACTION_ALIASES = {
     "lead_takeover": "takeover",
     "lead_handback": "handback",
     "lead_stop": "stop",
+    "lead_resume_writes": "resume_writes",
     "lead_commands": "list",
     "lead_confirm": "confirm",
     "lead_reject": "reject",
@@ -32,9 +33,39 @@ _MEMORY_ALIASES = {
 }
 
 _CONTROL_ACTIONS = frozenset({
-    "control", "pause", "resume", "stop", "emergency_stop",
+    "control", "pause", "resume", "stop", "emergency_stop", "resume_writes",
     "takeover", "handback", "control_status",
 })
+
+
+def sync_desktop_bindings_owner(daemon: Any, owner: str) -> int:
+    """Keep R45 desktop_bindings.active_writer in sync with R44 control_owner."""
+    synced = 0
+    try:
+        from daemon.desktop_service import DesktopLeadService
+
+        svc = DesktopLeadService(daemon)
+        bindings = svc.list_bindings(include_archived=False, limit=100)
+        for b in bindings:
+            bid = str(b.get("binding_id") or "").strip()
+            if not bid:
+                continue
+            cur_writer = str(b.get("active_writer") or "none")
+            ag_id = str(b.get("ag_session_id") or "")
+            if owner == "gemini":
+                if cur_writer == "local_user":
+                    if ag_id.startswith("ag_"):
+                        svc.archive_binding(bid)
+                    else:
+                        svc.release_takeover(bid, user_confirmed=True, note="unified_handback")
+                    synced += 1
+            elif owner == "local_user":
+                if not ag_id.startswith("ag_") and cur_writer != "local_user":
+                    svc.takeover_binding(bid, user_confirmed=True, note="unified_takeover")
+                    synced += 1
+    except Exception:
+        pass
+    return synced
 
 
 class LeadApiError(RuntimeError):
@@ -392,15 +423,32 @@ def handle_lead_request(
             if ctrl == "takeover":
                 if not local_ui:
                     raise LeadApiError(403, "LOCAL_UI_REQUIRED", "takeover must come from local UI")
-                return router.takeover(
+                out = router.takeover(
                     actor="local_ui", snapshot_hash=str(body.get("snapshot_hash") or "")
                 )
+                out["synced_bindings"] = sync_desktop_bindings_owner(daemon, "local_user")
+                return out
             if ctrl == "handback":
                 if not local_ui:
                     raise LeadApiError(403, "LOCAL_UI_REQUIRED", "handback must come from local UI")
-                return router.handback(
-                    str(body.get("snapshot_hash") or ""), actor="local_ui"
-                )
+                snap_hash = str(body.get("snapshot_hash") or "").strip() or "local_ui_handback"
+                out = router.handback(snap_hash, actor="local_ui")
+                out["synced_bindings"] = sync_desktop_bindings_owner(daemon, "gemini")
+                return out
+            if ctrl == "resume_writes":
+                if not local_ui:
+                    raise LeadApiError(403, "LOCAL_UI_REQUIRED", "resume_writes must come from local UI")
+                daemon_pause = getattr(daemon, "set_paused_writes", None)
+                kill_switch = getattr(daemon, "kill_switch", None)
+                if callable(daemon_pause):
+                    daemon_pause(False)
+                elif kill_switch is not None and callable(getattr(kill_switch, "set_paused", None)):
+                    kill_switch.set_paused(False)
+                return {
+                    "ok": True,
+                    "paused_writes": _kill_switch_paused(daemon),
+                    "control_owner": router.control_owner(),
+                }
             if ctrl in ("stop", "emergency_stop"):
                 if not local_ui:
                     raise LeadApiError(403, "LOCAL_UI_REQUIRED", "stop must come from local UI")

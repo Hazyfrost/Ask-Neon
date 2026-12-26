@@ -10500,6 +10500,7 @@ class AdvisorDaemon:
                 "lead_takeover",
                 "lead_handback",
                 "lead_stop",
+                "lead_resume_writes",
                 "lead_confirm",
                 "lead_reject",
                 "lead_memory_index",
@@ -17917,7 +17918,132 @@ class AdvisorDaemon:
                 "advisor_lead": lead_status,
             }
 
+    def _handle_local_agent_control(self, body: AgentControlBody) -> dict[str, Any] | None:
+        action = str(body.action or "").strip().lower()
+        local_actions = {
+            "set_control_owner",
+            "set_kill_switch",
+            "set_full_auto",
+            "update_settings",
+            "auto_approve_pending",
+        }
+        if action not in local_actions:
+            return None
+        if not bool(getattr(self.config, "allow_local_agent_control", False)):
+            raise ApiError(
+                403,
+                "LOCAL_AGENT_CONTROL_DISABLED",
+                "Set allow_local_agent_control=true in local config.json to allow local Antigravity agent control.",
+            )
+        params = dict(body.params or {})
+        if action == "set_control_owner":
+            owner = str(params.get("owner") or "").strip().lower()
+            if owner not in ("gemini", "local_user"):
+                raise ApiError(400, "INVALID_OWNER", "owner must be 'gemini' or 'local_user'")
+            from daemon.lead_api import handle_lead_request, sync_desktop_bindings_owner
+
+            lead_act = "handback" if owner == "gemini" else "takeover"
+            res = handle_lead_request(self, {"action": lead_act}, local_ui=True)
+            synced = res.get("synced_bindings")
+            if synced is None:
+                synced = sync_desktop_bindings_owner(self, owner)
+            return {"ok": True, "action": action, "control_owner": owner, "synced_bindings": int(synced)}
+
+        if action == "set_kill_switch":
+            paused = bool(params.get("paused", False))
+            if hasattr(self, "set_paused_writes") and callable(self.set_paused_writes):
+                self.set_paused_writes(paused)
+            elif getattr(self, "kill_switch", None) is not None:
+                self.kill_switch.set_paused(paused)
+            return {"ok": True, "action": action, "paused_writes": bool(paused)}
+
+        if action == "set_full_auto":
+            enabled = bool(params.get("enabled", True))
+            if getattr(self, "advisor_lead", None) is not None:
+                res = self.advisor_lead.set_full_auto_mode(enabled)
+                return {"ok": True, "action": action, "full_auto_mode": enabled, **res}
+            self.db.set_meta("req010.full_auto_mode", "1" if enabled else "0")
+            return {"ok": True, "action": action, "full_auto_mode": enabled}
+
+        if action == "update_settings":
+            allowed_keys = {
+                "remote_mcp_profile",
+                "lean_max_doc_bytes",
+                "lean_max_image_bytes",
+                "lean_max_doc_lines",
+                "r43_session_memory_enabled",
+                "r29_plan_graph_enabled",
+                "r45_desktop_lead_enabled",
+                "r45_max_edit_bytes",
+                "r46_file_offload_enabled",
+                "r46_file_offload_allow_external_egress",
+                "deep_loop_enabled",
+                "paused_writes",
+            }
+            patch = {k: v for k, v in params.items() if k in allowed_keys}
+            unknown = [k for k in params if k not in allowed_keys]
+            if not patch:
+                raise ApiError(400, "NO_VALID_SETTINGS", f"No allowed setting keys provided. Unknown: {unknown}")
+            # Validate via AdvisorConfig before applying
+            merged_dict = self.config.model_dump()
+            merged_dict.update(patch)
+            validated = AdvisorConfig.model_validate(merged_dict)
+            self.config = validated
+            if "paused_writes" in patch and getattr(self, "kill_switch", None) is not None:
+                self.kill_switch.set_paused(bool(patch["paused_writes"]))
+            persisted = False
+            cfg_path = getattr(self, "config_path", None)
+            if cfg_path and Path(cfg_path).is_file():
+                raw_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+                raw_cfg.update(patch)
+                Path(cfg_path).write_text(json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                persisted = True
+            return {
+                "ok": True,
+                "action": action,
+                "updated": patch,
+                "ignored": unknown,
+                "persisted": persisted,
+                "restart_required": "remote_mcp_profile" in patch,
+            }
+
+        if action == "auto_approve_pending":
+            approved_directives: list[str] = []
+            approved_desktop: list[str] = []
+            if getattr(self, "advisor_lead", None) is not None:
+                try:
+                    ws = body.workspace_path or (self.config.allowed_workspaces[0] if self.config.allowed_workspaces else "")
+                    pending = self.advisor_lead.list_directives(workspace_path=ws, status="PENDING_LOCAL_CONFIRMATION")
+                    for item in (pending.get("directives") or []):
+                        did = str(item.get("directive_id") or "")
+                        if did:
+                            self.advisor_lead.confirm_directive(did, actor="local_agent_authorized")
+                            approved_directives.append(did)
+                except Exception:
+                    pass
+            try:
+                from daemon.desktop_service import DesktopLeadService
+
+                svc = DesktopLeadService(self)
+                for appr in svc.list_approvals(status="pending", limit=50):
+                    aid = str(appr.get("approval_id") or "")
+                    if aid:
+                        svc.approve_item(aid, user_confirmed=True, note="local_agent_authorized")
+                        approved_desktop.append(aid)
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "action": action,
+                "approved_directives": approved_directives,
+                "approved_desktop": approved_desktop,
+            }
+        return None
+
     def mcp_advisor_control(self, body: AgentControlBody) -> dict[str, Any]:
+        handled = self._handle_local_agent_control(body)
+        if handled is not None:
+            return handled
         controller = AgentControl(self)
         try:
             return controller.handle(body.model_dump())

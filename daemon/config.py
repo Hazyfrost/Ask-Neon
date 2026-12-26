@@ -257,6 +257,7 @@ class AdvisorConfig(BaseModel):
     r44_receipt_max_bytes: int = Field(default=1536, ge=256, le=65536)
     # R47: read-only file analysis offload to low-cost/free external workers.
     remote_mcp_profile: Literal["full", "lean"] = "full"
+    allow_local_agent_control: bool = False
     lean_max_doc_bytes: int = Field(default=102400, ge=1024, le=524288)
     lean_max_image_bytes: int = Field(default=2097152, ge=16384, le=10485760)
     lean_max_doc_lines: int = Field(default=200, ge=10, le=500)
