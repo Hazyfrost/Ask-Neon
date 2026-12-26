@@ -1530,7 +1530,7 @@ def test_shadow_push_fast_pull_and_no_formal_interference(tmp_path: Path) -> Non
         assert conflict_info.value.code == "TASK_ID_CONFLICT"
 
         # Remote tool list remains exactly the twelve controlled tools.
-        assert len(REMOTE_TOOL_NAMES) == 23
+        assert len(REMOTE_TOOL_NAMES) == 24
         assert "advisor_shadow_push" not in REMOTE_TOOL_NAMES
 
 

@@ -798,9 +798,10 @@ def test_req010_remote_mcp_and_facts_redaction_ttl_cap(tmp_path: Path) -> None:
         assert enter["ok"] is True
         manager = env.daemon.advisor_lead
 
-        assert len(REMOTE_TOOL_NAMES) == 23
+        assert len(REMOTE_TOOL_NAMES) == 24
         assert "propose_ag_directive" in REMOTE_TOOL_NAMES
         assert "get_boss_facts" in REMOTE_TOOL_NAMES
+        assert "ag_channel_op" in REMOTE_TOOL_NAMES
         assert "propose_ag_directive" in WRITE_TOOL_NAMES
         assert "get_boss_facts" not in WRITE_TOOL_NAMES
         blocked = _blocked_write_in_message(

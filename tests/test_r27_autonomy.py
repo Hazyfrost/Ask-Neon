@@ -511,7 +511,7 @@ def test_r27_agent_and_remote_surfaces_are_local_only_for_grant_control(tmp_path
         assert cancelled["grant"]["status"] == "cancelled"
 
         # Remote MCP tool catalog stays at 12 tools and cannot enable/resume/revoke.
-        assert len(REMOTE_TOOL_NAMES) == 23
+        assert len(REMOTE_TOOL_NAMES) == 24
         assert "enable_autonomy" not in REMOTE_TOOL_NAMES
         svc = RemoteToolService(env.daemon)
         assert svc is not None

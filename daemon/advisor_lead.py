@@ -893,6 +893,21 @@ class AdvisorLeadManager:
                 f"请基于以上回执决定下一步（可继续 propose_ag_directive / lead_command_op / workspace_edit_op 或收尾）。"
             )
             publish = getattr(self.daemon, "_overlay_publish", None)
+            relay_bus = getattr(self.daemon, "relay_bus", None)
+            if relay_bus is not None:
+                try:
+                    relay_bus.post(
+                        sender="antigravity",
+                        recipient="gemini",
+                        kind="report",
+                        title=f"Directive {directive_id} {status}",
+                        body=report_prompt,
+                        workspace_id=str((row or {}).get("workspace_id") or ""),
+                        advisor_session_id=adv_sid,
+                        attachments=[{"directive_id": str(directive_id), "status": str(status), "modified_paths": clean_paths}],
+                    )
+                except Exception:
+                    pass
             if callable(publish):
                 inbox_data = None
                 try:

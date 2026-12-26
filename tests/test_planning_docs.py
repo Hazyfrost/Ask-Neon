@@ -643,7 +643,7 @@ def test_tools_list_annotations_and_flat_schema(tmp_path: Path) -> None:
             payload = parse_mcp_json_rpc(response, expected_id=2)
             assert "error" not in payload, payload
             tools = payload["result"]["tools"]
-            assert len(tools) == len(REMOTE_TOOL_NAMES) == 23
+            assert len(tools) == len(REMOTE_TOOL_NAMES) == 24
             by_name = {tool["name"]: tool for tool in tools}
             assert set(by_name) == set(REMOTE_TOOL_NAMES)
 

@@ -2195,10 +2195,11 @@ def test_real_stdio_bridge_all_six_tools_and_offline_timeout(tmp_path: Path):
             # REQ-010 Gemini lead bridge tools.
             "propose_ag_directive",
             "get_boss_facts",
+            "advisor_message_op",
             "advisor_memory_doc",
             "advisor_lead_command",
         }
-        assert len(phase1["names"]) == 17
+        assert len(phase1["names"]) == 18
         assert set(phase1["names"]) == expected_tools
 
         push_data = phase1["push"]

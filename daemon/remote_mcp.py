@@ -98,6 +98,7 @@ REMOTE_TOOL_NAMES = (
     "workspace_read_op",
     "workspace_edit_op",
     "project_session_op",
+    "ag_channel_op",
 )
 
 WRITE_TOOL_NAMES = frozenset(
@@ -3475,10 +3476,67 @@ class RemoteToolService:
         out = redact_value(dict(result), workspace_paths=[str(resolved)]) if isinstance(result, dict) else _err("DIRECTIVE_PROPOSE_FAILED", "invalid result")
         out.setdefault("ok", True)
         out["origin_surface"] = "remote_mcp"
-        out["released"] = False
-        out["pending_local_confirmation"] = True
+        is_released = bool(result.get("released", False)) if isinstance(result, dict) else False
+        out["released"] = is_released
+        out["pending_local_confirmation"] = bool(
+            result.get("pending_local_confirmation", not is_released)
+        ) if isinstance(result, dict) else True
         out["workspace_id"] = hub_workspace_id
         return out
+
+    def ag_channel_op(
+        self,
+        *,
+        action: str = "poll",
+        body: str | None = None,
+        title: str | None = None,
+        kind: str = "message",
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        channel: str | None = None,
+        reply_to: str | None = None,
+        attachments: list[Any] | None = None,
+        since_seq: int = 0,
+        unacked_only: bool = False,
+        limit: int = 50,
+        wait_ms: int | None = None,
+        message_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self._record_activity()
+        payload: dict[str, Any] = {
+            "action": str(action or "poll").strip().lower(),
+            "kind": kind,
+            "since_seq": int(since_seq or 0),
+            "unacked_only": bool(unacked_only),
+            "limit": int(limit or 50),
+        }
+        if body is not None:
+            payload["body"] = body
+        if title is not None:
+            payload["title"] = title
+        if workspace_path is not None:
+            payload["workspace_path"] = workspace_path
+        if workspace_id is not None:
+            payload["workspace_id"] = workspace_id
+        if advisor_session_id is not None:
+            payload["advisor_session_id"] = advisor_session_id
+        if channel is not None:
+            payload["channel"] = channel
+        if reply_to is not None:
+            payload["reply_to"] = reply_to
+        if attachments is not None:
+            payload["attachments"] = attachments
+        if wait_ms is not None:
+            payload["wait_ms"] = int(wait_ms)
+        if message_ids is not None:
+            payload["message_ids"] = message_ids
+        res = self.daemon.handle_advisor_relay_op(
+            payload,
+            default_sender="gemini",
+            default_recipient="antigravity",
+        )
+        return redact_value(res)
 
     def get_boss_facts(
         self,
@@ -4809,6 +4867,53 @@ def build_remote_app(daemon: Any) -> RemoteGuardMiddleware:
             client_op_id=client_op_id,
             runtime_subdir=runtime_subdir,
             open_antigravity=open_antigravity,
+        )
+
+    @server.tool(
+        name="ag_channel_op",
+        description=(
+            "Bidirectional Antigravity <-> Gemini message bus (works from any Gemini account on web or mobile, "
+            "with NO local browser login required). "
+            "action=send posts a message directly to local Antigravity; "
+            "action=poll reads messages/reports uploaded locally by Antigravity (use since_seq cursor or unacked_only=true); "
+            "action=wait long-polls (wait_ms default 25000, max 60000) and returns the instant Antigravity uploads a message or directive report; "
+            "action=ack marks message_ids as read."
+        ),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+    )
+    def ag_channel_op(
+        action: str = "poll",
+        body: str | None = None,
+        title: str | None = None,
+        kind: str = "message",
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        channel: str | None = None,
+        reply_to: str | None = None,
+        attachments: list[Any] | None = None,
+        since_seq: int = 0,
+        unacked_only: bool = False,
+        limit: int = 50,
+        wait_ms: int | None = None,
+        message_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return service.ag_channel_op(
+            action=action,
+            body=body,
+            title=title,
+            kind=kind,
+            workspace_path=workspace_path,
+            workspace_id=workspace_id,
+            advisor_session_id=advisor_session_id,
+            channel=channel,
+            reply_to=reply_to,
+            attachments=attachments,
+            since_seq=since_seq,
+            unacked_only=unacked_only,
+            limit=limit,
+            wait_ms=wait_ms,
+            message_ids=message_ids,
         )
 
     daemon.remote_auth.register_routes(server)

@@ -1464,6 +1464,9 @@ class AdvisorDaemon:
         )
         self.kill_switch = self.remote_auth.kill_switch
         self.directive_store = DirectiveStore(self.db)
+        from daemon.relay_bus import RelayBus
+
+        self.relay_bus = RelayBus(self.db, publish_cb=self._overlay_publish)
         self.advisor_lead = AdvisorLeadManager(self)
         self.tunnel_manager = tunnel_manager or TunnelManager(
             local_port=config.local_port,
@@ -1737,6 +1740,75 @@ class AdvisorDaemon:
             return res if isinstance(res, dict) else {"registered": False}
         except Exception:
             return {"registered": False, "reason": "exception"}
+
+    def handle_advisor_relay_op(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        default_sender: str = "antigravity",
+        default_recipient: str = "gemini",
+    ) -> dict[str, Any]:
+        from daemon.config import compute_hub_workspace_id
+        from daemon.relay_bus import RelayBusError
+
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "error": "INVALID_REQUEST", "message": "payload must be an object"}
+        action = str(payload.get("action") or "poll").strip().lower()
+        ws_id = str(payload.get("workspace_id") or payload.get("workspaceId") or "").strip()
+        ws_path = str(payload.get("workspace_path") or payload.get("workspacePath") or "").strip()
+        if ws_path and not ws_id:
+            try:
+                resolved = self.config.ensure_allowed_workspace(ws_path)
+                ws_id = compute_hub_workspace_id(resolved)
+            except Exception:
+                ws_id = compute_hub_workspace_id(ws_path)
+        adv_sid = str(payload.get("advisor_session_id") or payload.get("advisorSessionId") or "").strip()
+        channel = str(payload.get("channel") or "").strip()
+        try:
+            if action in ("send", "post", "upload"):
+                msg = self.relay_bus.post(
+                    sender=str(payload.get("sender") or default_sender),
+                    recipient=str(payload.get("recipient") or default_recipient),
+                    body=str(payload.get("body") or payload.get("message") or payload.get("text") or ""),
+                    title=str(payload.get("title") or ""),
+                    kind=str(payload.get("kind") or "message"),
+                    workspace_id=ws_id,
+                    advisor_session_id=adv_sid,
+                    channel=channel or "default",
+                    reply_to=str(payload.get("reply_to") or ""),
+                    attachments=payload.get("attachments") if isinstance(payload.get("attachments"), list) else None,
+                )
+                return {"ok": True, "message": msg}
+            if action in ("poll", "read", "inbox", "list", "wait"):
+                default_wait = 25000 if action == "wait" else 0
+                raw_wait = payload.get("wait_ms")
+                wait_ms = int(raw_wait) if raw_wait is not None else default_wait
+                target_recipient = payload.get("recipient")
+                if target_recipient is None:
+                    # Readers default to messages addressed to themselves (i.e. default_sender)
+                    target_recipient = default_sender
+                return self.relay_bus.poll(
+                    since_seq=int(payload.get("since_seq") or 0),
+                    recipient=str(target_recipient) if target_recipient else None,
+                    sender=str(payload.get("sender") or "") or None,
+                    workspace_id=ws_id or None,
+                    advisor_session_id=adv_sid or None,
+                    channel=channel or None,
+                    unacked_only=bool(payload.get("unacked_only")),
+                    limit=int(payload.get("limit") or 50),
+                    wait_ms=wait_ms,
+                )
+            if action == "ack":
+                mids = payload.get("message_ids")
+                if isinstance(mids, str):
+                    mids = [mids]
+                if not isinstance(mids, list):
+                    mid_single = payload.get("message_id")
+                    mids = [str(mid_single)] if mid_single else []
+                return self.relay_bus.ack(mids)
+            return {"ok": False, "error": "INVALID_ACTION", "message": f"unsupported relay action: {action}"}
+        except RelayBusError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message, "status": exc.status_code}
 
     def handle_advisor_directive_op(
         self,
@@ -19169,6 +19241,60 @@ def create_local_app(daemon: AdvisorDaemon) -> FastAPI:
     @app.post("/api/mcp/advisor_directive_op")
     def api_mcp_advisor_directive_op(body: dict[str, Any]) -> dict[str, Any]:
         return daemon.handle_advisor_directive_op(body, origin_surface="local_bridge")
+
+    @app.post("/api/mcp/advisor_relay_op")
+    def api_mcp_advisor_relay_op(body: dict[str, Any]) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(body, default_sender="antigravity", default_recipient="gemini")
+
+    @app.post("/api/v1/relay/send")
+    def api_v1_relay_send(body: dict[str, Any]) -> dict[str, Any]:
+        res = daemon.handle_advisor_relay_op(
+            {**(body if isinstance(body, dict) else {}), "action": "send"},
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status") or 400), detail=res)
+        return res
+
+    @app.get("/api/v1/relay/messages")
+    def api_v1_relay_messages(
+        since_seq: int = 0,
+        recipient: str | None = None,
+        sender: str | None = None,
+        workspace_path: str | None = None,
+        workspace_id: str | None = None,
+        advisor_session_id: str | None = None,
+        channel: str | None = None,
+        unacked_only: bool = False,
+        limit: int = 50,
+        wait_ms: int = 0,
+    ) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(
+            {
+                "action": "wait" if wait_ms > 0 else "poll",
+                "since_seq": since_seq,
+                "recipient": recipient if recipient is not None else "all",
+                "sender": sender,
+                "workspace_path": workspace_path,
+                "workspace_id": workspace_id,
+                "advisor_session_id": advisor_session_id,
+                "channel": channel,
+                "unacked_only": unacked_only,
+                "limit": limit,
+                "wait_ms": wait_ms,
+            },
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
+
+    @app.post("/api/v1/relay/ack")
+    def api_v1_relay_ack(body: dict[str, Any]) -> dict[str, Any]:
+        return daemon.handle_advisor_relay_op(
+            {**(body if isinstance(body, dict) else {}), "action": "ack"},
+            default_sender="antigravity",
+            default_recipient="gemini",
+        )
 
     @app.post("/api/mcp/advisor_push")
     def api_mcp_advisor_push(body: PushBody) -> dict[str, Any]:
