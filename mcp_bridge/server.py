@@ -656,7 +656,8 @@ def advisor_loop_op(
         "When allow_local_agent_control=true in local config.json, also supports direct button-replacing actions: "
         "set_control_owner (params={owner:'gemini'|'local_user'}, syncs R44+R45 locks), "
         "set_kill_switch (params={paused:bool}), set_full_auto (params={enabled:bool}), "
-        "update_settings (params={remote_mcp_profile, lean_max_doc_bytes, ...}), and auto_approve_pending."
+        "update_settings (params={remote_mcp_profile, lean_max_doc_bytes, ...}), auto_approve_pending, "
+        "audit_contradictions (scan state/lock/session/config drift), and resolve_contradictions (auto-heal all drift)."
     ),
 )
 def advisor_control(

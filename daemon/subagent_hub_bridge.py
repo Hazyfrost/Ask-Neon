@@ -1216,7 +1216,11 @@ class LeadExecutionBridge:
         try:
             if executor is not None:
                 res = executor(row, channel, ev)
-            elif channel == "subagent_hub":
+            elif channel == "subagent_hub" and str(row.get("command_kind") or "") not in (
+                "list_harness_workers",
+                "abort_subagent",
+                "dispatch_subagent",
+            ):
                 res = self._dispatch_hub(row, cancel_event=ev)
             else:
                 res = self._run_builtin(row, channel=channel, cancel_event=ev)
