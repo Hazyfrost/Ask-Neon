@@ -209,7 +209,7 @@ class RelayBus:
                         "message": msg,
                         "advisor_session_id": adv_clean or None,
                     },
-                    target_session_id=adv_clean or None,
+                    target_session_id=None,
                 )
             except Exception:
                 pass

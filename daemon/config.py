@@ -256,6 +256,7 @@ class AdvisorConfig(BaseModel):
     r44_max_transient_retries: int = Field(default=1, ge=0, le=10)
     r44_receipt_max_bytes: int = Field(default=1536, ge=256, le=65536)
     # R47: read-only file analysis offload to low-cost/free external workers.
+    remote_mcp_profile: Literal["full", "lean"] = "full"
     r46_file_offload_enabled: bool = False
     r46_file_offload_allow_external_egress: bool = False
     r46_file_offload_allowed_tiers: list[Literal["free", "cheap"]] = Field(

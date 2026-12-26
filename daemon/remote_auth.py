@@ -900,6 +900,53 @@ class RemoteAuthManager:
 </html>
 """
 
+    @staticmethod
+    def _render_authorize_success_html(redirect_url: str | None = None) -> str:
+        if redirect_url:
+            escaped_url = html.escape(redirect_url, quote=True)
+            meta_refresh = f'<meta http-equiv="refresh" content="1;url={escaped_url}">'
+            action_html = (
+                f'<p>正在自动返回之前的页面…</p>'
+                f'<a class="btn" href="{escaped_url}">立即返回</a>'
+            )
+        else:
+            meta_refresh = ""
+            action_html = (
+                '<p>授权已经完成，请切回 Gemini 页面继续使用。</p>'
+                '<p><small>如需重新授权，请回到 Gemini 的 MCP 连接器设置中重新点击连接。</small></p>'
+            )
+        return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{meta_refresh}
+<title>Antigravity Advisor - 授权成功</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }}
+  main {{ width: min(440px, calc(100vw - 32px)); padding: 28px; border-radius: 16px;
+         background: #1e293b; border: 1px solid #334155; box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+         text-align: center; }}
+  h1 {{ margin: 0 0 12px; font-size: 20px; color: #4ade80; }}
+  p {{ margin: 0 0 14px; font-size: 14px; color: #cbd5e1; line-height: 1.6; }}
+  .btn {{ display: inline-block; width: 100%; box-sizing: border-box; margin-top: 8px; padding: 12px;
+          border-radius: 10px; background: #0ea5e9; color: #082f49; font-weight: 700; font-size: 15px;
+          text-decoration: none; }}
+  .btn:hover {{ background: #38bdf8; }}
+  small {{ display: block; margin-top: 10px; color: #64748b; line-height: 1.5; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>✓ 授权成功</h1>
+  {action_html}
+</main>
+</body>
+</html>
+"""
+
     # ------------------------------------------------------------------
     # Token issuance / validation
     # ------------------------------------------------------------------
@@ -1113,6 +1160,14 @@ class RemoteAuthManager:
     async def handle_authorize_get(self, request: Request) -> Response:
         try:
             data = {key: request.query_params.get(key) for key in request.query_params.keys()}
+            accept = (request.headers.get("accept") or "").lower()
+            if (
+                not data
+                and "text/html" in accept
+                and request.cookies.get("ag_oauth_done") == "1"
+            ):
+                page = self._render_authorize_success_html(None)
+                return HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
             validated = self._validate_authorize_data(data)
             page = self._render_authorize_html(validated)
             return HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
@@ -1178,7 +1233,21 @@ class RemoteAuthManager:
                     "has_state": has_state,
                 },
             )
-            return RedirectResponse(location, status_code=303, headers=SECURITY_HEADERS)
+            accept = (request.headers.get("accept") or "").lower()
+            if "text/html" in accept:
+                page = self._render_authorize_success_html(location)
+                resp: Response = HTMLResponse(page, status_code=200, headers=SECURITY_HEADERS)
+            else:
+                resp = RedirectResponse(location, status_code=303, headers=SECURITY_HEADERS)
+            resp.set_cookie(
+                "ag_oauth_done",
+                "1",
+                max_age=120,
+                path="/oauth/authorize",
+                httponly=True,
+                samesite="lax",
+            )
+            return resp
         except OAuthError as exc:
             return JSONResponse(exc.to_dict(), status_code=exc.status_code, headers=NO_STORE_HEADERS)
 

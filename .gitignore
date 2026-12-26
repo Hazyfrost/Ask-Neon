@@ -21,3 +21,6 @@ ag_env_report.json
 # Machine-specific configuration (use config.example.json as the template)
 config.json
 .claude/settings.local.json
+
+# Local Claude-Cage import archives
+.claude-cage-imports/

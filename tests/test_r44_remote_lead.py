@@ -314,3 +314,44 @@ def test_kill_switch_blocks_remote_dispatch(tmp_path: Path) -> None:
         client_cmd_id="k1",
     )
     assert res["ok"] is False
+
+
+def test_create_session_reuse_backfills_gemini_chat_id_for_lead_command(tmp_path: Path) -> None:
+    d = _StubDaemon(tmp_path)
+    d.config = d.config.model_copy(update={"r45_desktop_lead_enabled": True})
+    ws = str(d.workspace)
+    ws_id = d.config.workspace_id_for(d.workspace)
+    d.db.create_session(
+        advisor_session_id="adv_existing",
+        ag_session_id="53c681aa-0000-4000-8000-000000000001",
+        workspace_id=ws_id,
+        workspace_path=ws,
+        session_nonce="nonce_existing",
+        gemini_chat_id=None,
+    )
+    remote = RemoteToolService(d)
+
+    created = remote.project_session_op(
+        action="create_session",
+        workspace_path=ws,
+        ag_session_id="53c681aa-0000-4000-8000-000000000001",
+    )
+    assert created["ok"] is True, created
+    assert created["advisor_session_id"] == "adv_existing"
+    assert created["gemini_chat_id"]
+    persisted = d.db.get_session("adv_existing")
+    assert persisted is not None
+    assert persisted["gemini_chat_id"] == created["gemini_chat_id"]
+
+    dispatched = remote.lead_command_op(
+        "dispatch",
+        ws,
+        advisor_session_id=created["advisor_session_id"],
+        ag_session_id=created["ag_session_id"],
+        session_nonce=created["session_nonce"],
+        gemini_chat_id=created["gemini_chat_id"],
+        command_kind="list_harness_workers",
+        client_cmd_id="reused-chat-id-1",
+    )
+    assert dispatched.get("error_code") != "SESSION_BINDING_MISMATCH", dispatched
+    assert dispatched["ok"] is True, dispatched

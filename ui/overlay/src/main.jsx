@@ -4070,6 +4070,76 @@ function OverlayApp() {
         }
         return;
       }
+      if (type === "relay_message" || type === "directive_released") {
+        const sender = String(msg.sender || msg.message?.sender || "").toLowerCase();
+        if (type === "relay_message" && sender === "antigravity") {
+          return;
+        }
+        const dirId = String(msg.directive_id || msg.directive?.directiveId || "").trim();
+        const seqNum = msg.message?.seq;
+        const msgId = String(msg.message?.message_id || msg.message?.id || dirId || Date.now());
+        const summaryText = String(
+          msg.summary ||
+            msg.message?.title ||
+            msg.message?.body ||
+            msg.message?.text ||
+            msg.directive?.objective ||
+            (dirId ? `新指令 ${dirId}` : "收到 Gemini 新消息")
+        )
+          .trim()
+          .slice(0, 140);
+        const notifyKey = `relay:${msgId}`;
+        notifyOrbMessage(notifyKey);
+        showToast(dirId ? `Gemini 指令到达（${dirId}）：${summaryText}` : `Gemini 消息：${summaryText}`);
+        try {
+          const autoWakeOn = localStorage.getItem("ag_advisor_auto_wake_ag_chat") === "1";
+          const fullAutoOn = Boolean(advisorLeadRef?.current?.full_auto_mode ?? advisorLead?.full_auto_mode);
+          const dedupeKey = dirId || msgId;
+          if (autoWakeOn && fullAutoOn && dedupeKey) {
+            const w = window;
+            const nowMs = Date.now();
+            const seen = (w.__agAutoWakeSeen = w.__agAutoWakeSeen || new Set());
+            const lastAt = Number(w.__agAutoWakeLastAt || 0);
+            if (!seen.has(dedupeKey) && nowMs - lastAt >= 10000) {
+              const box = document.querySelector(
+                '[data-testid="agent-input-box"], .no-focus-agent-input, [role="combobox"][contenteditable="true"][aria-label="Message input"]'
+              );
+              const currentText = box ? String(box.textContent || box.value || "").trim() : "busy";
+              if (box && !currentText) {
+                seen.add(dedupeKey);
+                w.__agAutoWakeLastAt = nowMs;
+                const wakePrompt = dirId
+                  ? `拉取并执行 ${dirId}`
+                  : `读取并执行 ag_channel 最新消息${seqNum ? `（seq=${seqNum}）` : ""}`;
+                if ("value" in box && typeof box.value === "string") {
+                  box.focus();
+                  box.value = wakePrompt;
+                  box.dispatchEvent(new Event("input", { bubbles: true }));
+                } else {
+                  box.focus();
+                  let inserted = false;
+                  try {
+                    inserted = document.execCommand("insertText", false, wakePrompt);
+                  } catch (_e) {}
+                  if (!inserted) {
+                    box.textContent = wakePrompt;
+                    box.dispatchEvent(new InputEvent("input", { bubbles: true, data: wakePrompt, inputType: "insertText" }));
+                  }
+                }
+                const sendBtn = document.querySelector(
+                  'button[data-testid="send-button"], button[aria-label*="Send" i], button[aria-label*="发送"]'
+                );
+                if (sendBtn && !sendBtn.disabled) {
+                  sendBtn.click();
+                } else {
+                  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+                }
+              }
+            }
+          }
+        } catch (e) {}
+        return;
+      }
       if (type === "advisor_lead_updated" || type === "directive_reported") {
         if (msg.advisor_lead && typeof msg.advisor_lead === "object") {
           setAdvisorLead(msg.advisor_lead);

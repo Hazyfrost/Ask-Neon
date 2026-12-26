@@ -3055,6 +3055,96 @@ class AdvisorDaemon:
             )
         return True, None, None
 
+    def request_gemini_ui_switch(
+        self,
+        advisor_session_id: str,
+        *,
+        model: str | None = None,
+        thinking: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist and push a merged silent set_gemini_ui command to pwa_bridge (zero focus steal)."""
+        from daemon.model_policy import normalize_model_name, normalize_thinking_level
+
+        sid = str(advisor_session_id or "").strip()
+        if not sid:
+            return {"ok": False, "code": "SESSION_REQUIRED", "message": "advisor_session_id is required"}
+        session = self.db.get_session(sid)
+        if session is None:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": f"unknown advisor_session_id: {sid}"}
+        req_model: str | None = None
+        if isinstance(model, str) and model.strip():
+            norm_m = normalize_model_name(model.strip())
+            req_model = (norm_m or model.strip())[:80]
+        req_thinking: str | None = None
+        if isinstance(thinking, str) and thinking.strip():
+            norm_t = normalize_thinking_level(thinking.strip())
+            req_thinking = (norm_t or thinking.strip())[:40]
+        if not req_model and not req_thinking:
+            return {"ok": False, "code": "INVALID_REQUEST", "message": "model or thinking_level is required"}
+
+        with self._gemini_ui_lock:
+            prefs = dict(self._gemini_ui_prefs.get(sid) or {})
+            if req_model:
+                prefs["model"] = req_model
+            if req_thinking:
+                prefs["thinking"] = req_thinking
+            self._gemini_ui_prefs[sid] = prefs
+        try:
+            fresh = self.db.get_session(sid)
+            if fresh is not None:
+                upd: dict[str, Any] = {}
+                if req_model:
+                    upd["preferred_model"] = req_model
+                if req_thinking:
+                    upd["preferred_thinking"] = req_thinking
+                if upd:
+                    self.db.update_session_fields(sid, expected_version=int(fresh["version"]), **upd)
+        except Exception:
+            pass
+
+        ag_id = str(session.get("ag_session_id") or "")
+        gemini_url = session.get("gemini_chat_url")
+        cmd = {
+            "type": "set_gemini_ui",
+            "advisor_session_id": sid,
+            "ag_session_id": ag_id,
+            "gemini_chat_url": gemini_url,
+            "model": req_model,
+            "thinking": req_thinking,
+            "inspect": True,
+            "silent": True,
+            "created_at": overlay_now_iso(),
+        }
+        bridge_connected = bool(self.ws_hub.has_role("pwa_bridge"))
+        if bridge_connected:
+            try:
+                self.ws_hub.publish(cmd, roles={"pwa_bridge"})
+            except Exception:
+                bridge_connected = False
+        if not bridge_connected:
+            pending = getattr(self, "_pending_ui_switches", None)
+            if not isinstance(pending, dict):
+                pending = {}
+                setattr(self, "_pending_ui_switches", pending)
+            pending[sid] = cmd
+        current_ui_state = None
+        try:
+            with self._gemini_ui_lock:
+                current_ui_state = dict(self._gemini_ui_state.get(sid) or {})
+        except Exception:
+            current_ui_state = None
+        return {
+            "ok": True,
+            "advisor_session_id": sid,
+            "requested_model": req_model,
+            "requested_thinking": req_thinking,
+            "dispatched": bridge_connected,
+            "deferred": not bridge_connected,
+            "queued": not bridge_connected,
+            "bridge_connected": bridge_connected,
+            "current_ui_state": current_ui_state,
+        }
+
     def _update_shell_anchor(self, anchor: dict[str, Any]) -> dict[str, Any]:
         with self._shell_lock:
             state = dict(self._shell_state)

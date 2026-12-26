@@ -251,7 +251,14 @@ class DesktopLeadService:
                     "USER_TAKEN_OVER",
                     "the local user has taken over this workspace",
                     423,
-                    {"binding_id": binding.get("binding_id"), "active_writer": "local_user"},
+                    {
+                        "binding_id": binding.get("binding_id"),
+                        "advisor_session_id": binding.get("advisor_session_id"),
+                        "ag_session_id": binding.get("ag_session_id"),
+                        "taken_over_at": binding.get("updated_at"),
+                        "active_writer": "local_user",
+                        "recovery_hint": "Release local takeover in the Overlay or POST /api/desktop/bindings/{binding_id}/release.",
+                    },
                 )
 
     def _check_writer_gate(self, resolved: Path, advisor_session_id: str = "") -> dict[str, Any] | None:

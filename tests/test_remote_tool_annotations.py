@@ -168,6 +168,12 @@ EXPECTED_ANNOTATIONS: dict[str, dict[str, bool]] = {
         "idempotentHint": False,
         "openWorldHint": False,
     },
+    "ag_channel_op": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
 }
 
 
@@ -374,3 +380,41 @@ def test_request_more_data_is_kill_switch_blocked_write() -> None:
         }
     )
     assert allowed is None
+
+
+def test_remote_mcp_lean_profile_exposes_only_high_level_tools(tmp_path: Path) -> None:
+    from daemon.remote_mcp import LEAN_REMOTE_MCP_TOOLS
+
+    with open_remote_daemon(tmp_path) as daemon:
+        daemon.config = daemon.config.model_copy(update={"remote_mcp_profile": "lean"})
+        app = create_remote_app(daemon)
+        with TestClient(app, base_url="http://127.0.0.1:28801") as client:
+            access_token = obtain_access_token(daemon, client)
+            session_id = initialize_mcp_session(client, access_token)
+
+            response = client.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-03-26",
+                    "Mcp-Session-Id": session_id,
+                },
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            )
+            assert response.status_code == 200, response.text
+            payload = parse_mcp_json_rpc(response, expected_id=3)
+            tools = payload["result"]["tools"]
+            names = {tool["name"] for tool in tools}
+            assert names == set(LEAN_REMOTE_MCP_TOOLS)
+            for forbidden in (
+                "read_workspace_file",
+                "search_workspace",
+                "workspace_read_op",
+                "workspace_edit_op",
+                "lead_command_op",
+                "loop_read_op",
+                "loop_write_op",
+            ):
+                assert forbidden not in names

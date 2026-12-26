@@ -1,12 +1,21 @@
-# Antigravity Advisor
+# Ask-Neon / Antigravity Advisor
 
-本机 **Antigravity × Gemini PWA** 协作与代码审阅桥接：通过 SQLite 持久化会话/任务，以 FastAPI Daemon 提供本地协议端点与 UI 通道，搭配 Chrome/Edge 伴生扩展，实现「在 Gemini 网页与 Antigravity 之间自动派发提示词、回传思考/回答、提交审阅裁决」。
+> **把 Gemini 客户端（网页 / 桌面 / 手机）直接当作主 Agent（BOSS 模式），指挥本地 Antigravity，并与 [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects)（Subject Harness）深度联动，直接命令底层 Subagents 完成开发、测试与维护。**
 
-## 核心理念与边界
+## 核心定位：Gemini 主导 × Antigravity × Subject Harness
 
-- **零 Gemini API Key**：使用独立 Gemini PWA（<https://gemini.google.com/app>）+ `/ag-advisor` Skill + Remote MCP，不改变 Gemini 登录方式。
-- **双端口物理隔离**：`127.0.0.1:28799` 仅本机（UI、伴生扩展、Stdio MCP、Hooks、管理接口）；`127.0.0.1:28800` 仅暴露 `/mcp` 与 OAuth 2.1 端点，供隧道转发。
-- **SQLite 单写者**：只有 Daemon 进程访问 SQLite；浏览器扩展与内嵌悬浮层均通过 `127.0.0.1:28799` 的 HTTP/WebSocket 通信，不直接读写磁盘或数据库。
+本项目不仅是一个代码审阅桥接，更是一套**跨端主从多 Agent 指挥体系**：
+
+1. **Gemini 客户端即主 Agent（BOSS / Gemini-Lead 模式）**
+   - 直接在 Gemini 官方网页版、桌面客户端或手机端，通过 Remote MCP（OAuth 2.1 + Tailscale/公网隧道）下达高层方案、阶段任务与验收标准，**无需 Gemini API Key**，也支持多账号无缝切换接力。
+   - **精简架构师模式（`remote_mcp_profile: "lean"`）**：仅向 Gemini 暴露 8 个核心高层工具（`ag_channel_op`、`propose_ag_directive`、`get_boss_facts`、`project_session_op`、`get_project_context`、`write_planning_doc`、`memory_read_op`、`memory_write_op`），Schema 底噪直降 **72.9%**。Gemini 只负责审阅大方案、阶段性方案、需求与简短实现汇报，避免亲自翻源码消耗 5 小时额度。
+2. **与 Queengravity's Subjects（Subject Harness）联动，直接指挥 Subagents**
+   - Gemini 通过 `propose_ag_directive` / `ag_channel_op` 下发任务后，本地 Antigravity 作为中间管理者（Middle Manager）接管指令，将其拆解为隔离写域的 Contract v1 TaskPacket，交由 **[Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects)** 调度底层多源 Subagents（WorkBuddy、Trae、Qoder、Google Gemini、OpenRouter 等）执行编码、单测与回归校验。
+   - 执行结果与验证报告通过 `boss_manager_report` 和双向消息总线 `ag_channel` 自动回传给 Gemini，形成「**Gemini 决策/审阅 → Antigravity 编排/把关 → Subject Harness 调度 Subagents 落地**」的完整闭环。
+3. **双向通道 & 安全边界**
+   - **双向 `ag_channel`**：支持任意 Gemini 账号在网页/手机端与本机 Antigravity 实时收发消息，不依赖本地浏览器登录状态。
+   - **双端口物理隔离**：`127.0.0.1:28799` 仅本机（UI、伴生扩展、Stdio MCP、Hooks、管理接口）；`127.0.0.1:28800` 仅暴露 `/mcp` 与 OAuth 2.1 端点，供隧道转发。
+   - **强安全门禁**：支持本地 Kill Switch（`paused_writes` 一键熔断所有远程写操作）、本地人工接管锁（`423 USER_TAKEN_OVER`）、工作区白名单以及 SQLite 单写者一致性保护。
 
 ## 目录结构
 

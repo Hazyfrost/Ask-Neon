@@ -1,2 +1,19 @@
 # Normalize line endings in the repository; working copies keep their own.
 * text=auto
+
+# Exclude non-runtime / dev / test / planning files from git archive exports
+tests/ export-ignore
+docs/ export-ignore
+ui/overlay/src/ export-ignore
+.github/ export-ignore
+.agent/ export-ignore
+.claude/ export-ignore
+.claude-cage-imports/ export-ignore
+_build_contracts/ export-ignore
+handoff.md export-ignore
+HANDOFF_OPUS.md export-ignore
+MASTER_PLAN.md export-ignore
+SPEC_V3_1.md export-ignore
+requirements.md export-ignore
+ag_env_report.json export-ignore
+config.json export-ignore
