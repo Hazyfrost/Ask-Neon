@@ -174,6 +174,12 @@ EXPECTED_ANNOTATIONS: dict[str, dict[str, bool]] = {
         "idempotentHint": True,
         "openWorldHint": False,
     },
+    "read_report_or_image": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
 }
 
 
@@ -418,3 +424,86 @@ def test_remote_mcp_lean_profile_exposes_only_high_level_tools(tmp_path: Path) -
                 "loop_write_op",
             ):
                 assert forbidden not in names
+            assert "read_report_or_image" in names
+
+
+def test_read_report_or_image_allows_small_docs_and_images_blocks_large_and_code(tmp_path: Path) -> None:
+    import base64
+
+    with open_remote_daemon(tmp_path) as daemon:
+        daemon.config = daemon.config.model_copy(
+            update={
+                "remote_mcp_profile": "lean",
+                "lean_max_doc_bytes": 2048,
+                "lean_max_image_bytes": 16384,
+            }
+        )
+        ws = Path(daemon.config.allowed_workspaces[0])
+        (ws / "report.md").write_text("# Summary\nAll checks passed.\n", encoding="utf-8")
+        (ws / "big_report.md").write_text("x" * 4096, encoding="utf-8")
+        (ws / "app.py").write_text("print('secret code')\n", encoding="utf-8")
+        (ws / "config.json").write_text('{"secret": "abc"}', encoding="utf-8")
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+            b"\x00\x01\x01\x00\x05\x18\xd4n\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (ws / "shot.png").write_bytes(png_bytes)
+        (ws / "huge.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20000)
+
+        app = create_remote_app(daemon)
+        with TestClient(app, base_url="http://127.0.0.1:28801") as client:
+            access_token = obtain_access_token(daemon, client)
+            session_id = initialize_mcp_session(client, access_token)
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-03-26",
+                "Mcp-Session-Id": session_id,
+            }
+
+            def _call(req_id: int, rel_path: str) -> dict:
+                r = client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "read_report_or_image",
+                            "arguments": {"workspace_path": str(ws), "relative_path": rel_path},
+                        },
+                    },
+                )
+                assert r.status_code == 200, r.text
+                return parse_mcp_json_rpc(r, expected_id=req_id)["result"]
+
+            # 1. Small markdown report -> allowed
+            res_doc = _call(10, "report.md")
+            doc_json = json.loads(res_doc["content"][0]["text"])
+            assert doc_json["ok"] is True and doc_json["kind"] == "document"
+            assert "All checks passed." in doc_json["content"]
+
+            # 2. Small PNG image -> allowed, returns ImageContent
+            res_img = _call(11, "shot.png")
+            assert any(c.get("type") == "image" and c.get("mimeType") == "image/png" for c in res_img["content"]), res_img
+            img_block = next(c for c in res_img["content"] if c.get("type") == "image")
+            assert base64.b64decode(img_block["data"]) == png_bytes
+
+            # 3. Large doc -> blocked 413 FILE_TOO_LARGE
+            res_big_doc = json.loads(_call(12, "big_report.md")["content"][0]["text"])
+            assert res_big_doc["ok"] is False and res_big_doc["error_code"] == "FILE_TOO_LARGE"
+
+            # 4. Large image -> blocked 413 FILE_TOO_LARGE
+            res_big_img = json.loads(_call(13, "huge.png")["content"][0]["text"])
+            assert res_big_img["ok"] is False and res_big_img["error_code"] == "FILE_TOO_LARGE"
+
+            # 5. Source code (.py) -> blocked 403 FILE_TYPE_FORBIDDEN
+            res_code = json.loads(_call(14, "app.py")["content"][0]["text"])
+            assert res_code["ok"] is False and res_code["error_code"] == "FILE_TYPE_FORBIDDEN"
+
+            # 6. Sensitive config.json -> blocked 403 SENSITIVE_FILE
+            res_sec = json.loads(_call(15, "config.json")["content"][0]["text"])
+            assert res_sec["ok"] is False and res_sec["error_code"] == "SENSITIVE_FILE"

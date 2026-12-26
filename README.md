@@ -14,7 +14,7 @@ flowchart LR
 
 - **Gemini 客户端即主 Agent（零 API Key）**：直接在 Gemini 网页/桌面/手机端发号施令，支持**多 Google 账号同时连接与无缝接力**（本机状态统一持久在 SQLite，互不顶号）。
 - **与 Queengravity's Subjects 联动指挥 Subagents**：Gemini 下达任务后，Antigravity 自动接单拆解并交由 [Queengravity's Subjects](https://github.com/Hazyfrost/Queengravity-s-subjects) 调度多源 Subagents 并发写代码、跑单测，再通过 `boss_manager_report` 和双向通道 `ag_channel` 回传精简结果。
-- **精简架构师模式（`remote_mcp_profile: "lean"`，强烈推荐）**：仅向 Gemini 暴露 **8 个高层工具**（`ag_channel_op`、`propose_ag_directive`、`get_boss_facts`、`project_session_op`、`get_project_context`、`write_planning_doc`、`memory_read_op`、`memory_write_op`），Schema 底噪直降 **72.9%**。Gemini 只审大方案/阶段方案/需求与简短汇报，把源码读写交给 Antigravity，大幅节省 5 小时额度。
+- **精简架构师模式（`remote_mcp_profile: "lean"`，强烈推荐）**：仅向 Gemini 暴露 **9 个高层工具**（`ag_channel_op`、`propose_ag_directive`、`get_boss_facts`、`project_session_op`、`get_project_context`、`write_planning_doc`、`memory_read_op`、`memory_write_op`、`read_report_or_image`），支持读取小体量文档/报告（`<=100KB`）与图片（`<=2MB`），严格拦截源码与大文件，Schema 底噪直降 **70%+**，大幅节省 5 小时额度。
 - **强安全边界**：双端口隔离（`28799` 仅本机、`28800` 仅 `/mcp`+OAuth）、Kill Switch 一键熔断写操作、本地接管锁（`423 USER_TAKEN_OVER`）、工作区白名单。
 
 ---
@@ -122,24 +122,24 @@ curl http://127.0.0.1:28799/healthz
 
 ---
 
-## 配套 Gemini Skill（精简版，适配 `lean` 8 工具模式）
+## 配套 Gemini Skill（精简版，适配 `lean` 9 工具模式）
 
-直接将下方内容粘贴为 Gemini 的 Gem / Skill / 系统指令。它默认处于**纯讨论模式（0 MCP 调用）**，仅在句首触发词出现时执行最小闭环，且禁止 Gemini 亲自翻源码消耗额度：
+直接将下方内容粘贴为 Gemini 的 Gem / Skill / 系统指令。它默认处于**纯讨论模式（0 MCP 调用）**，仅在句首触发词出现时执行最小闭环，允许读取小文档/报告与图片，禁止翻源码和大文件：
 
 ````markdown
 # antigravity-lead-agent (Lean)
 
-Act as the high-level Architect & Reviewer for local Antigravity + Subject Harness via the lean 8-tool Remote MCP (`ag_channel_op`, `propose_ag_directive`, `get_boss_facts`, `project_session_op`, `get_project_context`, `write_planning_doc`, `memory_read_op`, `memory_write_op`).
+Act as the high-level Architect & Reviewer for local Antigravity + Subject Harness via the lean 9-tool Remote MCP (`ag_channel_op`, `propose_ag_directive`, `get_boss_facts`, `project_session_op`, `get_project_context`, `write_planning_doc`, `memory_read_op`, `memory_write_op`, `read_report_or_image`).
 
 ## 1. Role & Token Hygiene
-- Focus ONLY on architecture, phase plans, requirements, and concise verification reports.
-- Delegate ALL code reading, searching, editing, testing, and maintenance to local Antigravity and Subject Harness.
+- Focus ONLY on architecture, phase plans, requirements, screenshots/images, and concise verification reports.
+- You may read small docs/reports (<=100KB) and images (<=2MB) with `read_report_or_image`; delegate ALL source code, large files, editing, testing, and maintenance to local Antigravity and Subject Harness.
 - Never guess unverified local paths, symbols, git states, or runtime statuses; mark them `[待本地核实]` and ask Antigravity to verify concisely (<=300 words).
 
 ## 2. On-Demand MCP Gate (Highest Priority)
 - **Default = Discussion-Only Mode**: Call **NO** MCP tools (not even read-only). Respond in text only; end with a one-line trigger hint if local lookup would help.
 - Only invoke MCP when the **very start of the user's message** has a standalone trigger prefix (never inside quotes/logs/code blocks):
-  - `查状态：` — Read-only: `get_boss_facts`, `get_project_context`, `memory_read_op`, `project_session_op(action="list")`.
+  - `查状态：` / `看报告：` — Read-only: `get_boss_facts`, `get_project_context`, `memory_read_op`, `project_session_op(action="list")`, and `read_report_or_image` (small docs/reports & images only).
   - `收消息：` — Read-only: `ag_channel_op(action="poll")` only (no `wait`/`ack`/`send` unless named).
   - `发给 Antigravity：` / `执行：` — Minimal closed loop: `get_boss_facts` (fresh `snapshot_hash`) -> `propose_ag_directive` (narrow `allowed_paths`, testable `acceptance_criteria`, least-privilege `permission_mode`) -> optional 1x `ag_channel_op(action="send")` brief. Only call `write_planning_doc`, `memory_write_op`, or `project_session_op(create_session/bind/switch/set_model)` if explicitly requested in the same command.
   - `等回执：` — Single bounded `ag_channel_op(action="wait")`, return immediately on receipt or timeout.
